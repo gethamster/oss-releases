@@ -41,10 +41,32 @@ The Cloud Run project, region, service, image repository prefix, build identity,
 
 The Adam acceptance is a separate signed JSON payload with the same tenant, project, Thread, Brief, Run, branch, commit, validation ID, preview ID, and digest. It also carries `decision: "accept"`, actor ID, and RFC3339 acceptance time. Its signature covers `adam-run-acceptance-v1\0` plus the exact decoded bytes. Releases rejects absent, invalid, rejected, or mismatched acceptance before any Git write. Signals must obtain acceptance through Adam's policy rather than hold the Releases promotion credential.
 
-The response and `GET /v1/releases/{idempotency_key}` return schema version 1, tenant/project/Thread/Brief/Run/branch/validation/preview IDs, accepting actor ID, state, accepted commit and digest, update time, and any hold or retry reason. Mutating and status routes require `Authorization: Bearer <RELEASES_API_TOKEN>`. Keep this token only in the trusted Adam backend; public clients and Signals do not receive it. Use the same idempotency key when retrying an uncertain response; a changed request under that key is rejected. `held` means the Run or `main` changed, the update cannot fast-forward, or policy blocked promotion. `retryable_failure` means an external operation failed and the same request may be retried. A release is `succeeded` only after Cloud Run reports the exact ready revision and image, all traffic targets that revision, and the service's HTTPS health URL succeeds.
+The response and `GET /v1/releases/{idempotency_key}?tenant_id=<tenant>&project_id=<project>` return schema version 1, tenant/project/Thread/Brief/Run/branch/validation/preview IDs, accepting actor ID, state, accepted commit and digest, update time, and any hold or retry reason. Idempotency and status lookup are scoped by tenant and project; the same caller key may be used in another project without collision. Mutating and status routes require `Authorization: Bearer <RELEASES_API_TOKEN>`. Keep this token only in the trusted Adam backend; public clients and Signals do not receive it. Use the same idempotency key when retrying an uncertain response; a changed request under that key is rejected. `held` means the Run or `main` changed, the update cannot fast-forward, or policy blocked promotion. `retryable_failure` means an external operation failed and the same request may be retried. A release is `succeeded` only after Cloud Run reports the exact ready revision and image, all traffic targets that revision, and the service's HTTPS health URL succeeds.
 
 The Git update uses an old-SHA lease after verifying ancestry. That makes the expected-head comparison atomic while guaranteeing that the update is a fast-forward. A source host that requires PR-only updates will reject the write; Releases does not bypass its policy. A completed Git update followed by deployment failure is retained as a retryable partial release. A Run branch moving after that Git update does not erase the accepted checkpoint or stop its deployment; a subsequent `main` move still requires operator reconciliation.
 
+## Release events
+
+Each release state change is written to the same SQLite transaction as its release record. `GET /v1/events?tenant_id=<tenant>&project_id=<project>&cursor=0&limit=50` returns `{events, next_cursor}` for that tenant and project in insertion order, with a maximum page size of 100. Pass `next_cursor` with the same scope on the next request; replaying a cursor returns the same event IDs. Events from other projects never enter the page or its cursor calculation. Each event uses the system v1 envelope, `event_type: "release.state_changed"`, and includes tenant, project, Thread, Brief, Run, branch, commit, artifact digest, release ID, idempotency key, state, and reason. The endpoint requires the private Releases bearer token and is intended for Adam's backend, not public clients.
+
+## Publish the Releases image explicitly
+
+The Releases service has no GitHub-triggered publish or deploy workflow. An operator invokes the native CLI after the selected commit reaches `origin/main`. Configure a GAR Docker repository with **immutable tags** and the required Cloud Build and Artifact Registry permissions, then run:
+
+```sh
+cargo run --locked --bin release-image -- \
+  --commit-sha "$(git rev-parse HEAD)" \
+  --version v0.1.0 \
+  --image us-central1-docker.pkg.dev/PROJECT/apps/releases \
+  --project PROJECT \
+  --location us-central1 \
+  --repository apps \
+  --builder-service-account builder@PROJECT.iam.gserviceaccount.com \
+  --submitter-service-account submitter@PROJECT.iam.gserviceaccount.com
+```
+
+The CLI requires a clean checkout whose HEAD and remote `main` both match `--commit-sha`. It archives that exact commit, confirms the GAR repository enforces immutable tags and the version is unused, and asks Cloud Build to build a candidate image. After checking remote `main` again, it adds the immutable version tag to the built digest, verifies the tag, and prints a JSON receipt with commit, version, build ID, and `image@sha256:...`. Record that digest in the system installation's version lock. If the command loses a response after publication, inspect GAR before retrying; the immutable tag will prevent overwriting an existing version. A Git tag may mark the checkpoint, but creating one does not trigger publication.
+
 ## Validation and limits
 
-Run `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked`. Tests use temporary bare Git repositories and mock external deploys. Cloud Run and WALGIT live paths require separately configured infrastructure and have not been exercised by the local suite. Checkpoint and acceptance HMAC keys must be kept in their respective trusted runtimes; Releases only verifies them and has no signing command. Cloud Build previews require a Dockerfile at the validated checkpoint. SQLite and the in-process promotion lock require one active Releases replica in this version.
+Run `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked`. Tests use temporary bare Git repositories and mock external writes. Cloud Run, GAR publication, and WALGIT live paths require separately configured infrastructure and have not been exercised by the local suite. Checkpoint and acceptance HMAC keys must be kept in their respective trusted runtimes; Releases only verifies them and has no signing command. Cloud Build previews and explicit self-publication require a Dockerfile at the validated checkpoint. SQLite and the in-process promotion lock require one active Releases replica in this version.

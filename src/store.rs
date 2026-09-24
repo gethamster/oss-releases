@@ -1,10 +1,22 @@
-use crate::model::{PreviewRecord, PreviewState, ReleaseRecord, ReleaseRequest};
+use crate::model::{
+    PreviewRecord, PreviewState, ReleaseEvent, ReleaseEventPage, ReleaseEventPayload,
+    ReleaseRecord, ReleaseRequest,
+};
 use rusqlite::{Connection, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{error::Error, path::Path};
 
 pub struct Store {
     conn: Connection,
+}
+
+fn scoped_release_id(tenant: &str, project: &str, key: &str) -> String {
+    let mut hasher = Sha256::new();
+    for part in [tenant, project, key] {
+        hasher.update(part.as_bytes());
+        hasher.update([0]);
+    }
+    hex::encode(hasher.finalize())
 }
 
 impl Store {
@@ -20,20 +32,121 @@ impl Store {
             CREATE TABLE IF NOT EXISTS previews (
                 preview_id TEXT PRIMARY KEY,
                 record_json TEXT NOT NULL
+            );
+            CREATE TABLE IF NOT EXISTS release_events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                event_id TEXT NOT NULL UNIQUE,
+                release_id TEXT NOT NULL,
+                tenant_id TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                event_json TEXT NOT NULL
             );",
         )?;
+        let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+        if schema_version < 1 {
+            // Existing v1 databases used the caller key as the primary key. Re-key them to
+            // tenant/project scope before serving reads; the signed record supplies that scope.
+            let mut stmt = conn.prepare("SELECT idempotency_key,record_json FROM releases")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut migrations = Vec::new();
+            for row in rows {
+                let (stored_key, json) = row?;
+                let record: ReleaseRecord = serde_json::from_str(&json)?;
+                let scoped = scoped_release_id(
+                    &record.tenant_id,
+                    &record.project_id,
+                    &record.idempotency_key,
+                );
+                if stored_key != scoped {
+                    migrations.push((stored_key, scoped));
+                }
+            }
+            drop(stmt);
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let result = (|| -> Result<(), Box<dyn Error>> {
+                for (old, new) in migrations {
+                    conn.execute(
+                        "UPDATE releases SET idempotency_key=?2 WHERE idempotency_key=?1",
+                        params![old, new],
+                    )?;
+                }
+                conn.execute_batch("PRAGMA user_version=1")?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => conn.execute_batch("COMMIT")?,
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(err);
+                }
+            }
+        }
+        if schema_version < 2 {
+            let mut columns = Vec::new();
+            let mut stmt = conn.prepare("PRAGMA table_info(release_events)")?;
+            for row in stmt.query_map([], |row| row.get::<_, String>(1))? {
+                columns.push(row?);
+            }
+            drop(stmt);
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let result = (|| -> Result<(), Box<dyn Error>> {
+                if !columns.iter().any(|name| name == "tenant_id") {
+                    conn.execute_batch(
+                        "ALTER TABLE release_events ADD COLUMN tenant_id TEXT NOT NULL DEFAULT ''",
+                    )?;
+                }
+                if !columns.iter().any(|name| name == "project_id") {
+                    conn.execute_batch(
+                        "ALTER TABLE release_events ADD COLUMN project_id TEXT NOT NULL DEFAULT ''",
+                    )?;
+                }
+                let mut stmt = conn.prepare(
+                    "SELECT seq,event_json FROM release_events WHERE tenant_id='' OR project_id=''",
+                )?;
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut updates = Vec::new();
+                for row in rows {
+                    let (seq, json) = row?;
+                    let event: ReleaseEvent = serde_json::from_str(&json)?;
+                    updates.push((seq, event.tenant_id, event.project_id));
+                }
+                drop(stmt);
+                for (seq, tenant, project) in updates {
+                    conn.execute(
+                        "UPDATE release_events SET tenant_id=?2,project_id=?3 WHERE seq=?1",
+                        params![seq, tenant, project],
+                    )?;
+                }
+                conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_release_events_scope_seq ON release_events(tenant_id,project_id,seq); PRAGMA user_version=2")?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => conn.execute_batch("COMMIT")?,
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(err);
+                }
+            }
+        }
         Ok(Self { conn })
     }
 
     pub fn find_release(
         &self,
+        tenant: &str,
+        project: &str,
         key: &str,
     ) -> Result<Option<(String, ReleaseRecord)>, Box<dyn Error>> {
+        let scoped = scoped_release_id(tenant, project, key);
         let row: Option<(String, String)> = self
             .conn
             .query_row(
                 "SELECT request_hash, record_json FROM releases WHERE idempotency_key = ?1",
-                [key],
+                [scoped],
                 |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()?;
@@ -48,11 +161,130 @@ impl Store {
     ) -> Result<(), Box<dyn Error>> {
         let hash = hex::encode(Sha256::digest(serde_json::to_vec(req)?));
         let json = serde_json::to_string(record)?;
-        self.conn.execute("INSERT INTO releases (idempotency_key,request_hash,record_json)
-            VALUES (?1,?2,?3) ON CONFLICT(idempotency_key) DO UPDATE SET record_json=excluded.record_json
-            WHERE releases.request_hash=excluded.request_hash",
-            params![req.idempotency_key, hash, json])?;
-        Ok(())
+        let scoped = scoped_release_id(&record.tenant_id, &record.project_id, &req.idempotency_key);
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<(), Box<dyn Error>> {
+            let prior: Option<(String, String)> = self
+                .conn
+                .query_row(
+                    "SELECT request_hash,record_json FROM releases WHERE idempotency_key=?1",
+                    [&scoped],
+                    |row| Ok((row.get(0)?, row.get(1)?)),
+                )
+                .optional()?;
+            if prior
+                .as_ref()
+                .is_some_and(|(old_hash, _)| old_hash != &hash)
+            {
+                return Err("idempotency key already used for a different release".into());
+            }
+            let changed = prior
+                .as_ref()
+                .map(|(_, old)| -> Result<bool, Box<dyn Error>> {
+                    let old: ReleaseRecord = serde_json::from_str(old)?;
+                    Ok(old.state != record.state || old.reason != record.reason)
+                })
+                .transpose()?
+                .unwrap_or(true);
+            self.conn.execute("INSERT INTO releases (idempotency_key,request_hash,record_json)
+                VALUES (?1,?2,?3) ON CONFLICT(idempotency_key) DO UPDATE SET record_json=excluded.record_json",
+                params![scoped, hash, json])?;
+            if changed {
+                let count: i64 = self.conn.query_row(
+                    "SELECT COUNT(*) FROM release_events WHERE release_id=?1",
+                    [&scoped],
+                    |row| row.get(0),
+                )?;
+                let mut hasher = Sha256::new();
+                hasher.update(b"release-state-v1\0");
+                hasher.update(scoped.as_bytes());
+                hasher.update([0]);
+                hasher.update(count.to_be_bytes());
+                let event = ReleaseEvent {
+                    schema_version: 1,
+                    event_id: hex::encode(hasher.finalize()),
+                    event_type: "release.state_changed".into(),
+                    occurred_at: record.updated_at.clone(),
+                    tenant_id: record.tenant_id.clone(),
+                    project_id: record.project_id.clone(),
+                    thread_id: record.thread_id.clone(),
+                    brief_id: record.brief_id.clone(),
+                    run_id: record.run_id.clone(),
+                    idempotency_key: record.idempotency_key.clone(),
+                    release_id: scoped.clone(),
+                    branch_ref: record.branch_ref.clone(),
+                    commit_sha: record.commit_sha.clone(),
+                    artifact_digest: record.artifact_digest.clone(),
+                    payload: ReleaseEventPayload {
+                        branch_ref: record.branch_ref.clone(),
+                        commit_sha: record.commit_sha.clone(),
+                        artifact_digest: record.artifact_digest.clone(),
+                        validation_id: record.validation_id.clone(),
+                        preview_id: record.preview_id.clone(),
+                        actor_id: record.actor_id.clone(),
+                        state: record.state,
+                        reason: record.reason.clone(),
+                    },
+                };
+                self.conn.execute(
+                    "INSERT INTO release_events (event_id,release_id,tenant_id,project_id,event_json) VALUES (?1,?2,?3,?4,?5)",
+                    params![event.event_id, scoped, event.tenant_id, event.project_id, serde_json::to_string(&event)?],
+                )?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
+    }
+
+    pub fn list_events(
+        &self,
+        tenant: &str,
+        project: &str,
+        after: u64,
+        limit: u32,
+    ) -> Result<ReleaseEventPage, Box<dyn Error>> {
+        if tenant.is_empty() || project.is_empty() {
+            return Err("tenant and project are required for event feed".into());
+        }
+        if !(1..=100).contains(&limit) {
+            return Err("event limit must be 1..100".into());
+        }
+        let after = i64::try_from(after).map_err(|_| "event cursor is out of range")?;
+        let mut statement = self.conn.prepare(
+            "SELECT seq,event_json FROM release_events WHERE tenant_id=?1 AND project_id=?2 AND seq>?3 ORDER BY seq LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![tenant, project, after, i64::from(limit) + 1],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?;
+        let mut page = Vec::new();
+        for row in rows {
+            page.push(row?);
+        }
+        let has_more = page.len() > limit as usize;
+        page.truncate(limit as usize);
+        let next_cursor = if has_more {
+            page.last().map(|(seq, _)| seq.to_string())
+        } else {
+            None
+        };
+        let events = page
+            .into_iter()
+            .map(|(_, json)| serde_json::from_str(&json))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok(ReleaseEventPage {
+            events,
+            next_cursor,
+        })
     }
 
     pub fn hash_request(req: &ReleaseRequest) -> Result<String, Box<dyn Error>> {
@@ -186,12 +418,237 @@ mod tests {
         let reopened = Store::open(&path).unwrap();
         assert_eq!(
             reopened
-                .find_release("release-123")
+                .find_release("tenant", "project", "release-123")
                 .unwrap()
                 .unwrap()
                 .1
                 .state,
             ReleaseState::Pending
+        );
+        let first = reopened.list_events("tenant", "project", 0, 1).unwrap();
+        assert_eq!(first.events.len(), 1);
+        assert_eq!(first.events[0].event_type, "release.state_changed");
+        assert_eq!(first.events[0].payload.state, ReleaseState::Pending);
+        assert!(first.next_cursor.is_none());
+        let record = reopened
+            .find_release("tenant", "project", "release-123")
+            .unwrap()
+            .unwrap()
+            .1;
+        reopened.put_release(&req, &record).unwrap();
+        assert_eq!(
+            reopened
+                .list_events("tenant", "project", 0, 100)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+        let mut changed = record.clone();
+        changed.state = ReleaseState::RetryableFailure;
+        changed.reason = Some("temporary deployment failure".into());
+        reopened.put_release(&req, &changed).unwrap();
+        let page_one = reopened.list_events("tenant", "project", 0, 1).unwrap();
+        assert!(page_one.next_cursor.is_some());
+        let cursor = page_one.next_cursor.unwrap().parse().unwrap();
+        let page_two = reopened
+            .list_events("tenant", "project", cursor, 1)
+            .unwrap();
+        assert_eq!(
+            page_two.events[0].payload.state,
+            ReleaseState::RetryableFailure
+        );
+        assert_ne!(page_one.events[0].event_id, page_two.events[0].event_id);
+        assert_eq!(
+            reopened
+                .list_events("tenant", "project", cursor, 1)
+                .unwrap()
+                .events[0]
+                .event_id,
+            page_two.events[0].event_id
+        );
+    }
+
+    #[test]
+    fn same_idempotency_key_is_isolated_by_tenant_and_project() {
+        let dir = tempfile::tempdir().unwrap();
+        let store = Store::open(dir.path().join("releases.db")).unwrap();
+        let req = ReleaseRequest {
+            idempotency_key: "shared-key".into(),
+            expected_main_head: "a".repeat(40),
+            checkpoint_payload_b64: "payload".into(),
+            checkpoint_signature_hex: "signature".into(),
+            preview_id: "preview".into(),
+            artifact_digest: "digest".into(),
+            acceptance_payload_b64: "acceptance".into(),
+            acceptance_signature_hex: "signature".into(),
+        };
+        let base = ReleaseRecord {
+            schema_version: 1,
+            idempotency_key: req.idempotency_key.clone(),
+            tenant_id: "tenant-one".into(),
+            project_id: "project-one".into(),
+            thread_id: "thread".into(),
+            brief_id: "brief".into(),
+            run_id: "run".into(),
+            branch_ref: "refs/heads/horde/run".into(),
+            validation_id: "validation".into(),
+            preview_id: "preview".into(),
+            actor_id: "actor".into(),
+            state: ReleaseState::Pending,
+            commit_sha: "b".repeat(40),
+            artifact_digest: "digest".into(),
+            reason: None,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        store.put_release(&req, &base).unwrap();
+        let mut second = base.clone();
+        second.tenant_id = "tenant-two".into();
+        store.put_release(&req, &second).unwrap();
+        assert_eq!(
+            store
+                .find_release("tenant-one", "project-one", "shared-key")
+                .unwrap()
+                .unwrap()
+                .1
+                .tenant_id,
+            "tenant-one"
+        );
+        assert_eq!(
+            store
+                .find_release("tenant-two", "project-one", "shared-key")
+                .unwrap()
+                .unwrap()
+                .1
+                .tenant_id,
+            "tenant-two"
+        );
+        assert!(
+            store
+                .find_release("tenant-one", "project-two", "shared-key")
+                .unwrap()
+                .is_none()
+        );
+        assert_eq!(
+            store
+                .list_events("tenant-one", "project-one", 0, 100)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_events("tenant-two", "project-one", 0, 100)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+        let mut first_update = base.clone();
+        first_update.state = ReleaseState::RetryableFailure;
+        first_update.reason = Some("temporary deployment failure".into());
+        store.put_release(&req, &first_update).unwrap();
+        let page_one = store
+            .list_events("tenant-one", "project-one", 0, 1)
+            .unwrap();
+        assert_eq!(page_one.events.len(), 1);
+        assert!(page_one.next_cursor.is_some());
+        let cursor: u64 = page_one.next_cursor.unwrap().parse().unwrap();
+        let page_two = store
+            .list_events("tenant-one", "project-one", cursor, 1)
+            .unwrap();
+        assert_eq!(page_two.events.len(), 1);
+        assert_eq!(
+            page_two.events[0].payload.state,
+            ReleaseState::RetryableFailure
+        );
+        assert!(
+            page_two
+                .events
+                .iter()
+                .all(|event| event.tenant_id == "tenant-one")
+        );
+        let other_page = store
+            .list_events("tenant-two", "project-one", cursor, 100)
+            .unwrap();
+        assert_eq!(other_page.events.len(), 1);
+        assert_eq!(other_page.events[0].tenant_id, "tenant-two");
+        assert!(
+            store
+                .list_events("tenant-one", "project-two", 0, 100)
+                .unwrap()
+                .events
+                .is_empty()
+        );
+        assert_ne!(
+            store
+                .list_events("tenant-one", "project-one", 0, 100)
+                .unwrap()
+                .events[0]
+                .release_id,
+            store
+                .list_events("tenant-two", "project-one", 0, 100)
+                .unwrap()
+                .events[0]
+                .release_id
+        );
+    }
+
+    #[test]
+    fn legacy_unscoped_release_is_migrated_on_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("legacy.db");
+        let conn = Connection::open(&path).unwrap();
+        conn.execute_batch("CREATE TABLE releases (idempotency_key TEXT PRIMARY KEY, request_hash TEXT NOT NULL, record_json TEXT NOT NULL);").unwrap();
+        let record = ReleaseRecord {
+            schema_version: 1,
+            idempotency_key: "shared-key".into(),
+            tenant_id: "tenant-one".into(),
+            project_id: "project-one".into(),
+            thread_id: "thread".into(),
+            brief_id: "brief".into(),
+            run_id: "run".into(),
+            branch_ref: "refs/heads/horde/run".into(),
+            validation_id: "validation".into(),
+            preview_id: "preview".into(),
+            actor_id: "actor".into(),
+            state: ReleaseState::Pending,
+            commit_sha: "b".repeat(40),
+            artifact_digest: "digest".into(),
+            reason: None,
+            updated_at: chrono::Utc::now().to_rfc3339(),
+        };
+        conn.execute(
+            "INSERT INTO releases VALUES (?1,?2,?3)",
+            params![
+                "shared-key",
+                "hash",
+                serde_json::to_string(&record).unwrap()
+            ],
+        )
+        .unwrap();
+        drop(conn);
+        let migrated = Store::open(&path).unwrap();
+        assert!(
+            migrated
+                .find_release("tenant-one", "project-one", "shared-key")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            migrated
+                .find_release("tenant-two", "project-one", "shared-key")
+                .unwrap()
+                .is_none()
+        );
+        drop(migrated);
+        assert!(
+            Store::open(&path)
+                .unwrap()
+                .find_release("tenant-one", "project-one", "shared-key")
+                .unwrap()
+                .is_some()
         );
     }
 }

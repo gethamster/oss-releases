@@ -290,6 +290,12 @@ fn valid_digest(digest: &str) -> bool {
         .is_some_and(|hash| hash.len() == 64 && hash.bytes().all(|byte| byte.is_ascii_hexdigit()))
 }
 
+fn valid_image_ref(image_ref: &str, project: &ProjectConfig) -> bool {
+    image_ref
+        .strip_prefix(&format!("{}@", project.allowed_image_prefix))
+        .is_some_and(valid_digest)
+}
+
 fn preview_service_name(project: &ProjectConfig, checkpoint: &Checkpoint) -> PreviewResult<String> {
     let prefix = &project.cloud_run.preview_service_prefix;
     if prefix.len() > 40
@@ -493,7 +499,7 @@ pub fn build_preview_with_ops(
         if record
             .artifact_digest
             .as_deref()
-            .is_none_or(|digest| !valid_digest(digest))
+            .is_none_or(|digest| !valid_image_ref(digest, project))
             || record.build_id.as_deref().is_none_or(str::is_empty)
             || record
                 .url
@@ -539,7 +545,7 @@ pub fn build_preview_with_ops(
             store.put_preview(&record)?;
             return Err("trusted builder returned incomplete provenance".into());
         }
-        record.artifact_digest = Some(build.digest);
+        record.artifact_digest = Some(format!("{}@{}", project.allowed_image_prefix, build.digest));
         record.build_id = Some(build.build_id);
         record.state = PreviewState::Built;
         record.reason = None;
@@ -547,14 +553,14 @@ pub fn build_preview_with_ops(
         store.put_preview(&record)?;
     }
 
-    let digest = record
+    let image_ref = record
         .artifact_digest
         .as_deref()
         .ok_or("built preview has no digest")?;
-    if !valid_digest(digest) || record.build_id.as_deref().is_none_or(str::is_empty) {
+    if !valid_image_ref(image_ref, project) || record.build_id.as_deref().is_none_or(str::is_empty)
+    {
         return Err("stored preview has incomplete build provenance".into());
     }
-    let image_ref = format!("{}@{digest}", project.allowed_image_prefix);
     let service = preview_service_name(project, checkpoint)?;
     record.state = PreviewState::Deploying;
     record.reason = None;
@@ -568,7 +574,7 @@ pub fn build_preview_with_ops(
         &checkpoint.run_id,
         preview_id,
     )?;
-    let url = match ops.deploy(&service, &image_ref, project) {
+    let url = match ops.deploy(&service, image_ref, project) {
         Ok(url) => url,
         Err(_) => {
             save_failure(store, &mut record, "preview deployment or readback failed")?;
