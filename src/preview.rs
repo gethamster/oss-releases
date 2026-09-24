@@ -130,23 +130,133 @@ impl PreviewOperations for GcloudPreviewOperations {
                 .arg("--quiet"),
             "Cloud Run preview deploy",
         )?;
-        let url = run_command(
+        let service_before = describe_preview_service(service_name, project)?;
+        let revision_name = ready_revision(&service_before, service_name)?.name;
+        let revision = run_command(
             Command::new("gcloud")
-                .args(["run", "services", "describe", service_name])
+                .args(["run", "revisions", "describe", &revision_name])
                 .arg(format!("--project={}", project.cloud_run.project))
                 .arg(format!("--region={}", project.cloud_run.region))
                 .arg(format!(
                     "--impersonate-service-account={}",
                     project.cloud_run.deployer_service_account
                 ))
-                .arg("--format=value(status.url)"),
-            "Cloud Run preview URL lookup",
+                .arg("--format=json"),
+            "Cloud Run preview revision readback",
         )?;
-        if !url.starts_with("https://") {
-            return Err("Cloud Run did not return an HTTPS preview URL".into());
-        }
-        Ok(url)
+        let revision: Value = serde_json::from_str(&revision)?;
+        let service_after = describe_preview_service(service_name, project)?;
+        verify_cloud_run_deployment(
+            &service_before,
+            &revision,
+            &service_after,
+            service_name,
+            image_ref,
+        )
     }
+}
+
+fn describe_preview_service(service_name: &str, project: &ProjectConfig) -> PreviewResult<Value> {
+    let output = run_command(
+        Command::new("gcloud")
+            .args(["run", "services", "describe", service_name])
+            .arg(format!("--project={}", project.cloud_run.project))
+            .arg(format!("--region={}", project.cloud_run.region))
+            .arg(format!(
+                "--impersonate-service-account={}",
+                project.cloud_run.deployer_service_account
+            ))
+            .arg("--format=json"),
+        "Cloud Run preview service readback",
+    )?;
+    Ok(serde_json::from_str(&output)?)
+}
+
+#[derive(PartialEq, Eq)]
+struct ReadyRevision {
+    name: String,
+    url: String,
+}
+
+fn ready_revision(service: &Value, service_name: &str) -> PreviewResult<ReadyRevision> {
+    if service.pointer("/metadata/name").and_then(Value::as_str) != Some(service_name) {
+        return Err("Cloud Run returned a different preview service".into());
+    }
+    let status = service
+        .get("status")
+        .ok_or("Cloud Run service has no status")?;
+    let name = status
+        .get("latestReadyRevisionName")
+        .and_then(Value::as_str)
+        .filter(|name| !name.is_empty())
+        .ok_or("Cloud Run has no latest ready preview revision")?;
+    let url = status
+        .get("url")
+        .and_then(Value::as_str)
+        .filter(|url| url.starts_with("https://"))
+        .ok_or("Cloud Run did not return an HTTPS preview URL")?;
+    let traffic = status
+        .get("traffic")
+        .and_then(Value::as_array)
+        .ok_or("Cloud Run returned no preview traffic status")?;
+    let serving: Vec<&Value> = traffic
+        .iter()
+        .filter(|target| {
+            target
+                .get("percent")
+                .and_then(Value::as_u64)
+                .is_some_and(|percent| percent > 0)
+        })
+        .collect();
+    if serving.len() != 1
+        || serving[0].get("percent").and_then(Value::as_u64) != Some(100)
+        || serving[0].get("revisionName").and_then(Value::as_str) != Some(name)
+    {
+        return Err(
+            "Cloud Run is not sending all preview traffic to the latest ready revision".into(),
+        );
+    }
+    Ok(ReadyRevision {
+        name: name.into(),
+        url: url.into(),
+    })
+}
+
+fn verify_cloud_run_deployment(
+    service_before: &Value,
+    revision: &Value,
+    service_after: &Value,
+    service_name: &str,
+    image_ref: &str,
+) -> PreviewResult<String> {
+    let before = ready_revision(service_before, service_name)?;
+    let after = ready_revision(service_after, service_name)?;
+    if before != after {
+        return Err("Cloud Run preview traffic changed during readback".into());
+    }
+    if revision.pointer("/metadata/name").and_then(Value::as_str) != Some(before.name.as_str()) {
+        return Err("Cloud Run returned a different preview revision".into());
+    }
+    if revision
+        .pointer("/status/imageDigest")
+        .and_then(Value::as_str)
+        != Some(image_ref)
+    {
+        return Err("Cloud Run preview revision image digest differs from built artifact".into());
+    }
+    let ready = revision
+        .pointer("/status/conditions")
+        .and_then(Value::as_array)
+        .is_some_and(|conditions| {
+            conditions.iter().any(|condition| {
+                condition.get("type").and_then(Value::as_str) == Some("Ready")
+                    && condition.get("status").and_then(Value::as_str) == Some("True")
+            })
+        });
+    if !ready {
+        return Err("Cloud Run preview revision is not Ready".into());
+    }
+    Ok(after.url)
 }
 
 pub fn preview_id_for(checkpoint: &Checkpoint) -> String {
@@ -463,4 +573,74 @@ pub fn build_preview_with_ops(
     record.updated_at = chrono::Utc::now().to_rfc3339();
     store.put_preview(&record)?;
     Ok(record)
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::verify_cloud_run_deployment;
+
+    const IMAGE: &str = "us-docker.pkg.dev/tenant/builds/app@sha256:aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";
+
+    fn service() -> Value {
+        json!({
+            "metadata": {"name": "preview-run"},
+            "status": {
+                "url": "https://preview-run-abc.a.run.app",
+                "latestReadyRevisionName": "preview-run-00002-abc",
+                "traffic": [{"revisionName": "preview-run-00002-abc", "percent": 100}]
+            }
+        })
+    }
+
+    fn revision() -> Value {
+        json!({
+            "metadata": {"name": "preview-run-00002-abc"},
+            "status": {
+                "imageDigest": IMAGE,
+                "conditions": [{"type": "Ready", "status": "True"}]
+            }
+        })
+    }
+
+    #[test]
+    fn accepts_exact_digest_on_ready_revision_with_all_traffic() {
+        let service = service();
+        assert_eq!(
+            verify_cloud_run_deployment(&service, &revision(), &service, "preview-run", IMAGE)
+                .unwrap(),
+            "https://preview-run-abc.a.run.app"
+        );
+    }
+
+    #[test]
+    fn rejects_ready_revision_with_different_digest() {
+        let service = service();
+        let mut revision = revision();
+        revision["status"]["imageDigest"] = json!(
+            "us-docker.pkg.dev/tenant/builds/app@sha256:bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb"
+        );
+        assert!(
+            verify_cloud_run_deployment(&service, &revision, &service, "preview-run", IMAGE)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_split_or_changed_traffic() {
+        let service = service();
+        let mut split = service.clone();
+        split["status"]["traffic"] = json!([
+            {"revisionName": "preview-run-00002-abc", "percent": 50},
+            {"revisionName": "preview-run-00001-xyz", "percent": 50}
+        ]);
+        assert!(
+            verify_cloud_run_deployment(&split, &revision(), &split, "preview-run", IMAGE).is_err()
+        );
+        assert!(
+            verify_cloud_run_deployment(&service, &revision(), &split, "preview-run", IMAGE)
+                .is_err()
+        );
+    }
 }
