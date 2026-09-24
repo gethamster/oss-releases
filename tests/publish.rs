@@ -58,6 +58,7 @@ impl PublishOperations for MockCloud {
                 }
             }
             Some("submit") => {
+                assert!(args.iter().any(|arg| arg == "--service-account=projects/p/serviceAccounts/builder@p.iam.gserviceaccount.com"));
                 assert!(args.iter().any(|arg| arg
                     == "--gcs-source-staging-dir=gs://horde-fleet-system-releases-builds/source"));
                 assert!(
@@ -121,7 +122,8 @@ fn fixture() -> (tempfile::TempDir, PublishRequest) {
             location: "us-central1".into(),
             repository: "apps".into(),
             build_bucket: "horde-fleet-system-releases-builds".into(),
-            builder_service_account: "builder@p.iam.gserviceaccount.com".into(),
+            builder_service_account: "projects/p/serviceAccounts/builder@p.iam.gserviceaccount.com"
+                .into(),
             submitter_service_account: "submitter@p.iam.gserviceaccount.com".into(),
         },
     )
@@ -172,6 +174,16 @@ fn refuses_mutable_repository_existing_version_and_moved_main() {
     let mut wrong_bucket = req.clone();
     wrong_bucket.build_bucket = "gs://other-project/bucket".into();
     assert!(publish(&wrong_bucket, &existing).is_err());
+    let mut wrong_builder = req.clone();
+    wrong_builder.builder_service_account = "builder@p.iam.gserviceaccount.com".into();
+    let builder_cloud = MockCloud {
+        calls: Mutex::new(Vec::new()),
+        immutable: true,
+        existing: false,
+        advance_main_on_build: None,
+    };
+    assert!(publish(&wrong_builder, &builder_cloud).is_err());
+    assert!(builder_cloud.calls.lock().unwrap().is_empty());
     std::fs::write(req.source.join("file"), "dirty\n").unwrap();
     assert!(publish(&req, &existing).is_err());
 }

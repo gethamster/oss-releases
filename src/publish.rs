@@ -176,6 +176,22 @@ pub fn publish(
     {
         return Err("build bucket must be a valid GCS bucket name".into());
     }
+    let builder_prefix = format!("projects/{}/serviceAccounts/", req.project);
+    let builder_suffix = format!("@{}.iam.gserviceaccount.com", req.project);
+    let builder_id = req
+        .builder_service_account
+        .strip_prefix(&builder_prefix)
+        .and_then(|email| email.strip_suffix(&builder_suffix))
+        .ok_or(
+            "builder service account must be a full Cloud Build resource name in this project",
+        )?;
+    if builder_id.is_empty()
+        || !builder_id
+            .bytes()
+            .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-')
+    {
+        return Err("builder service account resource name is invalid".into());
+    }
     let image_prefix = format!(
         "{}-docker.pkg.dev/{}/{}/",
         req.location, req.project, req.repository
