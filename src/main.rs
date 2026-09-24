@@ -1,0 +1,155 @@
+use std::{net::SocketAddr, path::PathBuf, sync::Arc};
+
+use axum::{
+    Json, Router,
+    extract::{Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::{get, post},
+};
+use base64::{Engine as _, engine::general_purpose::STANDARD};
+use clap::{Parser, Subcommand};
+use releases::{
+    Config, Engine, ReleaseRecord, ReleaseRequest,
+    model::{PreviewRecord, PreviewRequest},
+    store::Store,
+};
+use tokio::sync::Mutex;
+
+#[derive(Parser)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
+
+#[derive(Subcommand)]
+enum Command {
+    Serve,
+    Promote { request: PathBuf },
+}
+
+#[derive(Clone)]
+struct AppState {
+    engine: Arc<Mutex<Engine>>,
+    token: String,
+    db_path: String,
+}
+
+#[tokio::main]
+async fn main() -> Result<(), Box<dyn std::error::Error>> {
+    let cli = Cli::parse();
+    let config = Config::load(&std::env::var("RELEASES_CONFIG")?)?;
+    let db_path = std::env::var("RELEASES_DB")?;
+    let attestation_key = STANDARD.decode(std::env::var("RELEASES_HORDE_ATTESTATION_KEY")?)?;
+    if attestation_key.len() != 32 {
+        return Err("RELEASES_HORDE_ATTESTATION_KEY must decode to 32 bytes".into());
+    }
+    let acceptance_key = STANDARD.decode(std::env::var("RELEASES_ADAM_ACCEPTANCE_KEY")?)?;
+    if acceptance_key.len() != 32 {
+        return Err("RELEASES_ADAM_ACCEPTANCE_KEY must decode to 32 bytes".into());
+    }
+    let engine = Engine::new(
+        config,
+        Store::open(&db_path)?,
+        attestation_key,
+        acceptance_key,
+    );
+    match cli.command {
+        Command::Promote { request } => {
+            let req = serde_json::from_slice(&std::fs::read(request)?)?;
+            println!("{}", serde_json::to_string_pretty(&engine.promote(req)?)?);
+        }
+        Command::Serve => {
+            let token = std::env::var("RELEASES_API_TOKEN")?;
+            if token.len() < 32 {
+                return Err("RELEASES_API_TOKEN must contain at least 32 bytes".into());
+            }
+            let state = AppState {
+                engine: Arc::new(Mutex::new(engine)),
+                token,
+                db_path,
+            };
+            let app = Router::new()
+                .route("/healthz", get(|| async { StatusCode::OK }))
+                .route("/v1/releases", post(promote))
+                .route("/v1/releases/{key}", get(status))
+                .route("/v1/previews", post(preview))
+                .route("/v1/previews/{id}", get(preview_status))
+                .with_state(state);
+            let bind: SocketAddr = std::env::var("RELEASES_BIND")
+                .unwrap_or_else(|_| "127.0.0.1:8082".into())
+                .parse()?;
+            let listener = tokio::net::TcpListener::bind(bind).await?;
+            axum::serve(listener, app).await?;
+        }
+    }
+    Ok(())
+}
+
+async fn preview(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<PreviewRequest>,
+) -> Result<Json<PreviewRecord>, (StatusCode, String)> {
+    if !authorized(&headers, &state.token) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    let engine = state.engine.lock().await;
+    let result = tokio::task::block_in_place(|| engine.preview(req));
+    result
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+async fn preview_status(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<PreviewRecord>, (StatusCode, String)> {
+    if !authorized(&headers, &state.token) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    Store::open(&state.db_path)
+        .and_then(|store| store.get_preview(&id))
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "preview not found".into()))
+}
+
+fn authorized(headers: &HeaderMap, token: &str) -> bool {
+    use subtle::ConstantTimeEq;
+    let expected = format!("Bearer {token}");
+    headers
+        .get("authorization")
+        .and_then(|h| h.to_str().ok())
+        .is_some_and(|actual| actual.as_bytes().ct_eq(expected.as_bytes()).into())
+}
+
+async fn promote(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Json(req): Json<ReleaseRequest>,
+) -> Result<Json<ReleaseRecord>, (StatusCode, String)> {
+    if !authorized(&headers, &state.token) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    let engine = state.engine.lock().await;
+    let result = tokio::task::block_in_place(|| engine.promote(req));
+    result
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
+async fn status(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+) -> Result<Json<ReleaseRecord>, (StatusCode, String)> {
+    if !authorized(&headers, &state.token) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    Store::open(&state.db_path)
+        .and_then(|store| Ok(store.find_release(&key)?.map(|(_, record)| record)))
+        .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?
+        .map(Json)
+        .ok_or((StatusCode::NOT_FOUND, "release not found".into()))
+}

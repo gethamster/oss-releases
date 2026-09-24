@@ -1,0 +1,23 @@
+{
+  "projects": [
+    {
+      "tenant_id": "example-tenant",
+      "project_id": "example-project",
+      "git_remote": "https://git.example.com/example/project.git",
+      "main_branch": "main",
+      "required_checks": [["cargo", "test", "--locked"]],
+      "allowed_image_prefix": "us-central1-docker.pkg.dev/example-project/apps/example-app",
+      "cloud_run": {
+        "project": "example-project",
+        "region": "us-central1",
+        "service": "example-app",
+        "preview_service_prefix": "example-preview",
+        "builder_service_account": "builder@example-project.iam.gserviceaccount.com",
+        "deployer_service_account": "deployer@example-project.iam.gserviceaccount.com",
+        "runtime_service_account": "app@example-project.iam.gserviceaccount.com",
+        "preview_runtime_service_account": "preview@example-project.iam.gserviceaccount.com",
+        "health_url": "https://example-app-abc123-uc.a.run.app/health"
+      }
+    }
+  ]
+}
