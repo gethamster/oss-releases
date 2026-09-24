@@ -20,6 +20,7 @@ struct MockCloud {
     calls: Mutex<Vec<Vec<String>>>,
     immutable: bool,
     existing: bool,
+    candidate_tag: Option<String>,
     advance_main_on_build: Option<std::path::PathBuf>,
 }
 
@@ -30,7 +31,7 @@ impl PublishOperations for MockCloud {
             Some("repositories") => Ok(json!({"dockerConfig":{"immutableTags":self.immutable}})),
             Some("docker") => {
                 if args.get(2).map(String::as_str) == Some("images") {
-                    return Ok(if self.existing {
+                    return Ok(if self.existing || self.candidate_tag.is_some() {
                         json!([{"package":"release"}])
                     } else {
                         json!([])
@@ -46,11 +47,16 @@ impl PublishOperations for MockCloud {
                     .iter()
                     .any(|call| call.get(1).map(String::as_str) == Some("submit"));
                 if !self.existing && !built {
+                    if let Some(candidate) = &self.candidate_tag {
+                        return Ok(
+                            json!([{"tag":format!("projects/p/locations/us-central1/repositories/apps/packages/release/tags/{candidate}")}]),
+                        );
+                    }
                     return Err("NOT_FOUND: image package does not exist".into());
                 }
                 if self.existing || built {
                     Ok(
-                        json!([{"name":"projects/p/locations/us-central1/repositories/apps/packages/release/tags/v0.1.0",
+                        json!([{"tag":"projects/p/locations/us-central1/repositories/apps/packages/release/tags/v0.1.0",
                         "version":format!("projects/p/locations/us-central1/repositories/apps/packages/release/versions/sha256:{}", "a".repeat(64))}]),
                     )
                 } else {
@@ -58,6 +64,7 @@ impl PublishOperations for MockCloud {
                 }
             }
             Some("submit") => {
+                assert!(args.iter().any(|arg| arg == "--suppress-logs"));
                 assert!(args.iter().any(|arg| arg == "--service-account=projects/p/serviceAccounts/builder@p.iam.gserviceaccount.com"));
                 assert!(args.iter().any(|arg| arg
                     == "--gcs-source-staging-dir=gs://horde-fleet-system-releases-builds/source"));
@@ -136,6 +143,7 @@ fn publishes_exact_remote_main_to_immutable_tag_and_receipts_digest() {
         calls: Mutex::new(Vec::new()),
         immutable: true,
         existing: false,
+        candidate_tag: None,
         advance_main_on_build: None,
     };
     let receipt = publish(&req, &cloud).unwrap();
@@ -156,6 +164,7 @@ fn refuses_mutable_repository_existing_version_and_moved_main() {
         calls: Mutex::new(Vec::new()),
         immutable: false,
         existing: false,
+        candidate_tag: None,
         advance_main_on_build: None,
     };
     assert!(publish(&req, &mutable).is_err());
@@ -164,6 +173,7 @@ fn refuses_mutable_repository_existing_version_and_moved_main() {
         calls: Mutex::new(Vec::new()),
         immutable: true,
         existing: true,
+        candidate_tag: None,
         advance_main_on_build: None,
     };
     assert!(publish(&req, &existing).is_err());
@@ -180,6 +190,7 @@ fn refuses_mutable_repository_existing_version_and_moved_main() {
         calls: Mutex::new(Vec::new()),
         immutable: true,
         existing: false,
+        candidate_tag: None,
         advance_main_on_build: None,
     };
     assert!(publish(&wrong_builder, &builder_cloud).is_err());
@@ -195,6 +206,7 @@ fn moving_main_during_build_does_not_publish_version_tag() {
         calls: Mutex::new(Vec::new()),
         immutable: true,
         existing: false,
+        candidate_tag: None,
         advance_main_on_build: Some(req.source.clone()),
     };
     assert!(publish(&req, &cloud).is_err());
@@ -205,5 +217,26 @@ fn moving_main_during_build_does_not_publish_version_tag() {
             .unwrap()
             .iter()
             .any(|args| args.get(3).map(String::as_str) == Some("add"))
+    );
+}
+
+#[test]
+fn existing_candidate_requires_operator_reconciliation_before_rebuild() {
+    let (_temp, req) = fixture();
+    let cloud = MockCloud {
+        calls: Mutex::new(Vec::new()),
+        immutable: true,
+        existing: false,
+        candidate_tag: Some(format!("build-v0.1.0-{}", &req.commit_sha[..20])),
+        advance_main_on_build: None,
+    };
+    assert!(publish(&req, &cloud).is_err());
+    assert!(
+        !cloud
+            .calls
+            .lock()
+            .unwrap()
+            .iter()
+            .any(|call| { call.get(1).map(String::as_str) == Some("submit") })
     );
 }

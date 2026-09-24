@@ -56,7 +56,7 @@ The Releases service has no GitHub-triggered publish or deploy workflow. An oper
 ```sh
 cargo run --locked --bin release-image -- \
   --commit-sha "$(git rev-parse HEAD)" \
-  --version v0.1.0 \
+  --version v0.1.1 \
   --image us-central1-docker.pkg.dev/PROJECT/apps/releases \
   --project PROJECT \
   --location us-central1 \

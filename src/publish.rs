@@ -86,7 +86,7 @@ fn tag_present(tags: &Value, version: &str) -> Result<bool, Box<dyn Error>> {
         .as_array()
         .ok_or("Artifact Registry tag listing was not an array")?;
     Ok(tags.iter().any(|tag| {
-        tag.get("name")
+        tag.get("tag")
             .and_then(Value::as_str)
             .is_some_and(|name| name.ends_with(&format!("/tags/{version}")))
     }))
@@ -97,7 +97,7 @@ fn tag_points_to(tags: &Value, version: &str, digest: &str) -> Result<bool, Box<
         .as_array()
         .ok_or("Artifact Registry tag listing was not an array")?;
     Ok(tags.iter().any(|tag| {
-        tag.get("name")
+        tag.get("tag")
             .and_then(Value::as_str)
             .is_some_and(|name| name.ends_with(&format!("/tags/{version}")))
             && tag
@@ -265,16 +265,22 @@ pub fn publish(
     let images = images
         .as_array()
         .ok_or("Artifact Registry image listing was not an array")?;
-    if !images.is_empty() && tag_present(&ops.gcloud(&tag_args)?, &req.version)? {
+    let tags = if images.is_empty() {
+        Value::Array(Vec::new())
+    } else {
+        ops.gcloud(&tag_args)?
+    };
+    if tag_present(&tags, &req.version)? {
         return Err("release version already exists in Artifact Registry".into());
     }
+    let candidate = format!("build-{}-{}", req.version, &req.commit_sha[..20]);
+    if tag_present(&tags, &candidate)? {
+        return Err(
+            "candidate image already exists; inspect the prior Cloud Build before retrying".into(),
+        );
+    }
     let archive = archive_exact_commit(&req.source, &req.commit_sha)?;
-    let tag = format!(
-        "{}:build-{}-{}",
-        req.image,
-        req.version,
-        &req.commit_sha[..20]
-    );
+    let tag = format!("{}:{candidate}", req.image);
     let build = ops.gcloud(&[
         "builds".into(),
         "submit".into(),
@@ -287,6 +293,7 @@ pub fn publish(
         format!("--gcs-log-dir=gs://{}/logs", req.build_bucket),
         common[1].clone(),
         common[2].clone(),
+        "--suppress-logs".into(),
         "--quiet".into(),
     ])?;
     if build.get("status").and_then(Value::as_str) != Some("SUCCESS") {
