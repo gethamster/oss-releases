@@ -37,49 +37,99 @@ impl Store {
                 seq INTEGER PRIMARY KEY AUTOINCREMENT,
                 event_id TEXT NOT NULL UNIQUE,
                 release_id TEXT NOT NULL,
+                tenant_id TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
                 event_json TEXT NOT NULL
             );",
         )?;
         let schema_version: i64 = conn.query_row("PRAGMA user_version", [], |row| row.get(0))?;
-        if schema_version >= 1 {
-            return Ok(Self { conn });
-        }
-        // Existing v1 databases used the caller key as the primary key. Re-key them to
-        // tenant/project scope before serving reads; the signed record supplies that scope.
-        let mut stmt = conn.prepare("SELECT idempotency_key,record_json FROM releases")?;
-        let rows = stmt.query_map([], |row| {
-            Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
-        })?;
-        let mut migrations = Vec::new();
-        for row in rows {
-            let (stored_key, json) = row?;
-            let record: ReleaseRecord = serde_json::from_str(&json)?;
-            let scoped = scoped_release_id(
-                &record.tenant_id,
-                &record.project_id,
-                &record.idempotency_key,
-            );
-            if stored_key != scoped {
-                migrations.push((stored_key, scoped));
+        if schema_version < 1 {
+            // Existing v1 databases used the caller key as the primary key. Re-key them to
+            // tenant/project scope before serving reads; the signed record supplies that scope.
+            let mut stmt = conn.prepare("SELECT idempotency_key,record_json FROM releases")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut migrations = Vec::new();
+            for row in rows {
+                let (stored_key, json) = row?;
+                let record: ReleaseRecord = serde_json::from_str(&json)?;
+                let scoped = scoped_release_id(
+                    &record.tenant_id,
+                    &record.project_id,
+                    &record.idempotency_key,
+                );
+                if stored_key != scoped {
+                    migrations.push((stored_key, scoped));
+                }
+            }
+            drop(stmt);
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let result = (|| -> Result<(), Box<dyn Error>> {
+                for (old, new) in migrations {
+                    conn.execute(
+                        "UPDATE releases SET idempotency_key=?2 WHERE idempotency_key=?1",
+                        params![old, new],
+                    )?;
+                }
+                conn.execute_batch("PRAGMA user_version=1")?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => conn.execute_batch("COMMIT")?,
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(err);
+                }
             }
         }
-        drop(stmt);
-        conn.execute_batch("BEGIN IMMEDIATE")?;
-        let result = (|| -> Result<(), Box<dyn Error>> {
-            for (old, new) in migrations {
-                conn.execute(
-                    "UPDATE releases SET idempotency_key=?2 WHERE idempotency_key=?1",
-                    params![old, new],
+        if schema_version < 2 {
+            let mut columns = Vec::new();
+            let mut stmt = conn.prepare("PRAGMA table_info(release_events)")?;
+            for row in stmt.query_map([], |row| row.get::<_, String>(1))? {
+                columns.push(row?);
+            }
+            drop(stmt);
+            conn.execute_batch("BEGIN IMMEDIATE")?;
+            let result = (|| -> Result<(), Box<dyn Error>> {
+                if !columns.iter().any(|name| name == "tenant_id") {
+                    conn.execute_batch(
+                        "ALTER TABLE release_events ADD COLUMN tenant_id TEXT NOT NULL DEFAULT ''",
+                    )?;
+                }
+                if !columns.iter().any(|name| name == "project_id") {
+                    conn.execute_batch(
+                        "ALTER TABLE release_events ADD COLUMN project_id TEXT NOT NULL DEFAULT ''",
+                    )?;
+                }
+                let mut stmt = conn.prepare(
+                    "SELECT seq,event_json FROM release_events WHERE tenant_id='' OR project_id=''",
                 )?;
-            }
-            conn.execute_batch("PRAGMA user_version=1")?;
-            Ok(())
-        })();
-        match result {
-            Ok(()) => conn.execute_batch("COMMIT")?,
-            Err(err) => {
-                let _ = conn.execute_batch("ROLLBACK");
-                return Err(err);
+                let rows = stmt.query_map([], |row| {
+                    Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+                })?;
+                let mut updates = Vec::new();
+                for row in rows {
+                    let (seq, json) = row?;
+                    let event: ReleaseEvent = serde_json::from_str(&json)?;
+                    updates.push((seq, event.tenant_id, event.project_id));
+                }
+                drop(stmt);
+                for (seq, tenant, project) in updates {
+                    conn.execute(
+                        "UPDATE release_events SET tenant_id=?2,project_id=?3 WHERE seq=?1",
+                        params![seq, tenant, project],
+                    )?;
+                }
+                conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_release_events_scope_seq ON release_events(tenant_id,project_id,seq); PRAGMA user_version=2")?;
+                Ok(())
+            })();
+            match result {
+                Ok(()) => conn.execute_batch("COMMIT")?,
+                Err(err) => {
+                    let _ = conn.execute_batch("ROLLBACK");
+                    return Err(err);
+                }
             }
         }
         Ok(Self { conn })
@@ -177,8 +227,8 @@ impl Store {
                     },
                 };
                 self.conn.execute(
-                    "INSERT INTO release_events (event_id,release_id,event_json) VALUES (?1,?2,?3)",
-                    params![event.event_id, scoped, serde_json::to_string(&event)?],
+                    "INSERT INTO release_events (event_id,release_id,tenant_id,project_id,event_json) VALUES (?1,?2,?3,?4,?5)",
+                    params![event.event_id, scoped, event.tenant_id, event.project_id, serde_json::to_string(&event)?],
                 )?;
             }
             Ok(())
@@ -195,17 +245,27 @@ impl Store {
         }
     }
 
-    pub fn list_events(&self, after: u64, limit: u32) -> Result<ReleaseEventPage, Box<dyn Error>> {
+    pub fn list_events(
+        &self,
+        tenant: &str,
+        project: &str,
+        after: u64,
+        limit: u32,
+    ) -> Result<ReleaseEventPage, Box<dyn Error>> {
+        if tenant.is_empty() || project.is_empty() {
+            return Err("tenant and project are required for event feed".into());
+        }
         if !(1..=100).contains(&limit) {
             return Err("event limit must be 1..100".into());
         }
         let after = i64::try_from(after).map_err(|_| "event cursor is out of range")?;
         let mut statement = self.conn.prepare(
-            "SELECT seq,event_json FROM release_events WHERE seq>?1 ORDER BY seq LIMIT ?2",
+            "SELECT seq,event_json FROM release_events WHERE tenant_id=?1 AND project_id=?2 AND seq>?3 ORDER BY seq LIMIT ?4",
         )?;
-        let rows = statement.query_map(params![after, i64::from(limit) + 1], |row| {
-            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
-        })?;
+        let rows = statement.query_map(
+            params![tenant, project, after, i64::from(limit) + 1],
+            |row| Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?)),
+        )?;
         let mut page = Vec::new();
         for row in rows {
             page.push(row?);
@@ -365,7 +425,7 @@ mod tests {
                 .state,
             ReleaseState::Pending
         );
-        let first = reopened.list_events(0, 1).unwrap();
+        let first = reopened.list_events("tenant", "project", 0, 1).unwrap();
         assert_eq!(first.events.len(), 1);
         assert_eq!(first.events[0].event_type, "release.state_changed");
         assert_eq!(first.events[0].payload.state, ReleaseState::Pending);
@@ -376,22 +436,35 @@ mod tests {
             .unwrap()
             .1;
         reopened.put_release(&req, &record).unwrap();
-        assert_eq!(reopened.list_events(0, 100).unwrap().events.len(), 1);
+        assert_eq!(
+            reopened
+                .list_events("tenant", "project", 0, 100)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
         let mut changed = record.clone();
         changed.state = ReleaseState::RetryableFailure;
         changed.reason = Some("temporary deployment failure".into());
         reopened.put_release(&req, &changed).unwrap();
-        let page_one = reopened.list_events(0, 1).unwrap();
+        let page_one = reopened.list_events("tenant", "project", 0, 1).unwrap();
         assert!(page_one.next_cursor.is_some());
         let cursor = page_one.next_cursor.unwrap().parse().unwrap();
-        let page_two = reopened.list_events(cursor, 1).unwrap();
+        let page_two = reopened
+            .list_events("tenant", "project", cursor, 1)
+            .unwrap();
         assert_eq!(
             page_two.events[0].payload.state,
             ReleaseState::RetryableFailure
         );
         assert_ne!(page_one.events[0].event_id, page_two.events[0].event_id);
         assert_eq!(
-            reopened.list_events(cursor, 1).unwrap().events[0].event_id,
+            reopened
+                .list_events("tenant", "project", cursor, 1)
+                .unwrap()
+                .events[0]
+                .event_id,
             page_two.events[0].event_id
         );
     }
@@ -456,10 +529,69 @@ mod tests {
                 .unwrap()
                 .is_none()
         );
-        assert_eq!(store.list_events(0, 100).unwrap().events.len(), 2);
+        assert_eq!(
+            store
+                .list_events("tenant-one", "project-one", 0, 100)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+        assert_eq!(
+            store
+                .list_events("tenant-two", "project-one", 0, 100)
+                .unwrap()
+                .events
+                .len(),
+            1
+        );
+        let mut first_update = base.clone();
+        first_update.state = ReleaseState::RetryableFailure;
+        first_update.reason = Some("temporary deployment failure".into());
+        store.put_release(&req, &first_update).unwrap();
+        let page_one = store
+            .list_events("tenant-one", "project-one", 0, 1)
+            .unwrap();
+        assert_eq!(page_one.events.len(), 1);
+        assert!(page_one.next_cursor.is_some());
+        let cursor: u64 = page_one.next_cursor.unwrap().parse().unwrap();
+        let page_two = store
+            .list_events("tenant-one", "project-one", cursor, 1)
+            .unwrap();
+        assert_eq!(page_two.events.len(), 1);
+        assert_eq!(
+            page_two.events[0].payload.state,
+            ReleaseState::RetryableFailure
+        );
+        assert!(
+            page_two
+                .events
+                .iter()
+                .all(|event| event.tenant_id == "tenant-one")
+        );
+        let other_page = store
+            .list_events("tenant-two", "project-one", cursor, 100)
+            .unwrap();
+        assert_eq!(other_page.events.len(), 1);
+        assert_eq!(other_page.events[0].tenant_id, "tenant-two");
+        assert!(
+            store
+                .list_events("tenant-one", "project-two", 0, 100)
+                .unwrap()
+                .events
+                .is_empty()
+        );
         assert_ne!(
-            store.list_events(0, 100).unwrap().events[0].release_id,
-            store.list_events(0, 100).unwrap().events[1].release_id
+            store
+                .list_events("tenant-one", "project-one", 0, 100)
+                .unwrap()
+                .events[0]
+                .release_id,
+            store
+                .list_events("tenant-two", "project-one", 0, 100)
+                .unwrap()
+                .events[0]
+                .release_id
         );
     }
 

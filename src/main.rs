@@ -88,6 +88,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[derive(serde::Deserialize)]
 struct EventQuery {
+    tenant_id: String,
+    project_id: String,
     cursor: Option<String>,
     limit: Option<u32>,
 }
@@ -107,7 +109,14 @@ async fn events(
         .parse::<u64>()
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid event cursor".into()))?;
     let page = Store::open(&state.db_path)
-        .and_then(|store| store.list_events(after, query.limit.unwrap_or(50)))
+        .and_then(|store| {
+            store.list_events(
+                &query.tenant_id,
+                &query.project_id,
+                after,
+                query.limit.unwrap_or(50),
+            )
+        })
         .map_err(|_| (StatusCode::BAD_REQUEST, "invalid event query".into()))?;
     Ok(Json(page))
 }

@@ -230,7 +230,10 @@ fn resumes_after_deploy_failure_without_repush() {
     assert_eq!(engine.promote(req).unwrap().state, ReleaseState::Succeeded);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let store = Store::open(f.temp.path().join("release.db")).unwrap();
-    let events = store.list_events(0, 100).unwrap().events;
+    let events = store
+        .list_events("tenant", "project", 0, 100)
+        .unwrap()
+        .events;
     let states: Vec<_> = events.iter().map(|event| event.payload.state).collect();
     assert_eq!(
         states,

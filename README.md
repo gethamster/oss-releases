@@ -47,7 +47,7 @@ The Git update uses an old-SHA lease after verifying ancestry. That makes the ex
 
 ## Release events
 
-Each release state change is written to the same SQLite transaction as its release record. `GET /v1/events?cursor=0&limit=50` returns `{events, next_cursor}` in insertion order, with a maximum page size of 100. Pass `next_cursor` on the next request; replaying a cursor returns the same event IDs. Each event uses the system v1 envelope, `event_type: "release.state_changed"`, and includes tenant, project, Thread, Brief, Run, branch, commit, artifact digest, release ID, idempotency key, state, and reason. The endpoint requires the private Releases bearer token and is intended for Adam's backend, not public clients.
+Each release state change is written to the same SQLite transaction as its release record. `GET /v1/events?tenant_id=<tenant>&project_id=<project>&cursor=0&limit=50` returns `{events, next_cursor}` for that tenant and project in insertion order, with a maximum page size of 100. Pass `next_cursor` with the same scope on the next request; replaying a cursor returns the same event IDs. Events from other projects never enter the page or its cursor calculation. Each event uses the system v1 envelope, `event_type: "release.state_changed"`, and includes tenant, project, Thread, Brief, Run, branch, commit, artifact digest, release ID, idempotency key, state, and reason. The endpoint requires the private Releases bearer token and is intended for Adam's backend, not public clients.
 
 ## Publish the Releases image explicitly
 
