@@ -124,7 +124,7 @@ impl PreviewOperations for MockOperations {
             .borrow_mut()
             .push((service_name.into(), image_ref.into()));
         if std::mem::take(&mut *self.fail_next_deploy.borrow_mut()) {
-            return Err("simulated deployment failure".into());
+            return Err("simulated deployment failure token=private".into());
         }
         Ok(format!("https://{service_name}-abc.a.run.app"))
     }
@@ -181,18 +181,22 @@ fn failed_deploy_preserves_built_digest_and_retries_without_rebuild() -> TestRes
     *ops.fail_next_deploy.borrow_mut() = true;
     let id = preview_id_for(&fixture.checkpoint);
 
-    assert!(
-        build_preview_with_ops(
-            &fixture.checkpoint,
-            &fixture.project,
-            &fixture.store,
-            &id,
-            &ops
-        )
-        .is_err()
-    );
+    let failure = build_preview_with_ops(
+        &fixture.checkpoint,
+        &fixture.project,
+        &fixture.store,
+        &id,
+        &ops,
+    )
+    .unwrap_err()
+    .to_string();
+    assert_eq!(failure, "preview deployment or readback failed");
     let failed = fixture.store.get_preview(&id)?.unwrap();
     assert_eq!(failed.state, PreviewState::RetryableFailure);
+    assert_eq!(
+        failed.reason.as_deref(),
+        Some("preview deployment or readback failed")
+    );
     assert!(failed.artifact_digest.is_some());
     assert_eq!(ops.builds.borrow().len(), 1);
 

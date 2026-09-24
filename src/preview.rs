@@ -47,13 +47,11 @@ pub trait PreviewOperations {
 pub struct GcloudPreviewOperations;
 
 fn run_command(command: &mut Command, operation: &str) -> PreviewResult<String> {
-    let output = command.output()?;
+    let output = command
+        .output()
+        .map_err(|_| format!("{operation} could not start"))?;
     if !output.status.success() {
-        return Err(format!(
-            "{operation} failed: {}",
-            String::from_utf8_lossy(&output.stderr).trim()
-        )
-        .into());
+        return Err(format!("{operation} failed with status {}", output.status).into());
     }
     Ok(String::from_utf8(output.stdout)?.trim().to_owned())
 }
@@ -416,9 +414,13 @@ fn fetch_exact_commit(
     Ok(Some(dir))
 }
 
-fn save_failure(store: &Store, record: &mut PreviewRecord, error: &dyn Error) -> PreviewResult<()> {
+fn save_failure(
+    store: &Store,
+    record: &mut PreviewRecord,
+    reason: &'static str,
+) -> PreviewResult<()> {
     record.state = PreviewState::RetryableFailure;
-    record.reason = Some(error.to_string());
+    record.reason = Some(reason.into());
     record.updated_at = chrono::Utc::now().to_rfc3339();
     store.put_preview(record)
 }
@@ -517,17 +519,17 @@ pub fn build_preview_with_ops(
                 store.put_preview(&record)?;
                 return Err("Run branch head differs from signed validated checkpoint".into());
             }
-            Err(error) => {
-                save_failure(store, &mut record, error.as_ref())?;
-                return Err(error);
+            Err(_) => {
+                save_failure(store, &mut record, "preview source unavailable")?;
+                return Err("preview source unavailable".into());
             }
         };
         let tag = image_tag(project, checkpoint, preview_id)?;
         let build = match ops.build_push(source.path(), &tag, project) {
             Ok(build) => build,
-            Err(error) => {
-                save_failure(store, &mut record, error.as_ref())?;
-                return Err(error);
+            Err(_) => {
+                save_failure(store, &mut record, "preview build failed")?;
+                return Err("preview build failed".into());
             }
         };
         if !valid_digest(&build.digest) || build.build_id.is_empty() {
@@ -568,9 +570,9 @@ pub fn build_preview_with_ops(
     )?;
     let url = match ops.deploy(&service, &image_ref, project) {
         Ok(url) => url,
-        Err(error) => {
-            save_failure(store, &mut record, error.as_ref())?;
-            return Err(error);
+        Err(_) => {
+            save_failure(store, &mut record, "preview deployment or readback failed")?;
+            return Err("preview deployment or readback failed".into());
         }
     };
     if !url.starts_with("https://") {
