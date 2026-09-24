@@ -145,7 +145,11 @@ fn builds_fetched_exact_commit_and_deploys_only_its_digest() -> TestResult {
     )?;
     assert_eq!(record.state, PreviewState::Ready);
     assert_eq!(record.commit_sha, fixture.checkpoint.commit_sha);
-    let expected_digest = format!("sha256:{}", "a".repeat(64));
+    let expected_digest = format!(
+        "{}@sha256:{}",
+        fixture.project.allowed_image_prefix,
+        "a".repeat(64)
+    );
     assert_eq!(
         record.artifact_digest.as_deref(),
         Some(expected_digest.as_str())

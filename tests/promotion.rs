@@ -229,6 +229,24 @@ fn resumes_after_deploy_failure_without_repush() {
     assert_eq!(f.main_head(), f.run);
     assert_eq!(engine.promote(req).unwrap().state, ReleaseState::Succeeded);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
+    let store = Store::open(f.temp.path().join("release.db")).unwrap();
+    let events = store.list_events(0, 100).unwrap().events;
+    let states: Vec<_> = events.iter().map(|event| event.payload.state).collect();
+    assert_eq!(
+        states,
+        vec![
+            ReleaseState::Pending,
+            ReleaseState::GitPromoted,
+            ReleaseState::RetryableFailure,
+            ReleaseState::GitPromoted,
+            ReleaseState::Succeeded
+        ]
+    );
+    assert!(
+        events
+            .iter()
+            .all(|event| event.run_id == "run-1" && event.payload.commit_sha == f.run)
+    );
 }
 
 #[test]

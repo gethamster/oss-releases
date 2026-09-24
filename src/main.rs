@@ -2,7 +2,7 @@ use std::{net::SocketAddr, path::PathBuf, sync::Arc};
 
 use axum::{
     Json, Router,
-    extract::{Path, State},
+    extract::{Path, Query, State},
     http::{HeaderMap, StatusCode},
     routing::{get, post},
 };
@@ -10,7 +10,7 @@ use base64::{Engine as _, engine::general_purpose::STANDARD};
 use clap::{Parser, Subcommand};
 use releases::{
     Config, Engine, ReleaseRecord, ReleaseRequest,
-    model::{PreviewRecord, PreviewRequest},
+    model::{PreviewRecord, PreviewRequest, ReleaseEventPage},
     store::Store,
 };
 use tokio::sync::Mutex;
@@ -74,6 +74,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/v1/releases/{key}", get(status))
                 .route("/v1/previews", post(preview))
                 .route("/v1/previews/{id}", get(preview_status))
+                .route("/v1/events", get(events))
                 .with_state(state);
             let bind: SocketAddr = std::env::var("RELEASES_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:8082".into())
@@ -83,6 +84,32 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     Ok(())
+}
+
+#[derive(serde::Deserialize)]
+struct EventQuery {
+    cursor: Option<String>,
+    limit: Option<u32>,
+}
+
+async fn events(
+    State(state): State<AppState>,
+    Query(query): Query<EventQuery>,
+    headers: HeaderMap,
+) -> Result<Json<ReleaseEventPage>, (StatusCode, String)> {
+    if !authorized(&headers, &state.token) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    let after = query
+        .cursor
+        .as_deref()
+        .unwrap_or("0")
+        .parse::<u64>()
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid event cursor".into()))?;
+    let page = Store::open(&state.db_path)
+        .and_then(|store| store.list_events(after, query.limit.unwrap_or(50)))
+        .map_err(|_| (StatusCode::BAD_REQUEST, "invalid event query".into()))?;
+    Ok(Json(page))
 }
 
 async fn preview(
@@ -142,14 +169,25 @@ async fn promote(
 async fn status(
     State(state): State<AppState>,
     Path(key): Path<String>,
+    Query(scope): Query<ReleaseScope>,
     headers: HeaderMap,
 ) -> Result<Json<ReleaseRecord>, (StatusCode, String)> {
     if !authorized(&headers, &state.token) {
         return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
     }
     Store::open(&state.db_path)
-        .and_then(|store| Ok(store.find_release(&key)?.map(|(_, record)| record)))
+        .and_then(|store| {
+            Ok(store
+                .find_release(&scope.tenant_id, &scope.project_id, &key)?
+                .map(|(_, record)| record))
+        })
         .map_err(|e| (StatusCode::NOT_FOUND, e.to_string()))?
         .map(Json)
         .ok_or((StatusCode::NOT_FOUND, "release not found".into()))
+}
+
+#[derive(serde::Deserialize)]
+struct ReleaseScope {
+    tenant_id: String,
+    project_id: String,
 }

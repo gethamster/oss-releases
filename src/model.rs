@@ -42,7 +42,7 @@ pub struct Acceptance {
     pub accepted_at: String,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum ReleaseState {
     Pending,
@@ -71,6 +71,43 @@ pub struct ReleaseRecord {
     pub artifact_digest: String,
     pub reason: Option<String>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseEvent {
+    pub schema_version: u32,
+    pub event_id: String,
+    pub event_type: String,
+    pub occurred_at: String,
+    pub tenant_id: String,
+    pub project_id: String,
+    pub thread_id: String,
+    pub brief_id: String,
+    pub run_id: String,
+    pub idempotency_key: String,
+    pub release_id: String,
+    pub branch_ref: String,
+    pub commit_sha: String,
+    pub artifact_digest: String,
+    pub payload: ReleaseEventPayload,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseEventPayload {
+    pub branch_ref: String,
+    pub commit_sha: String,
+    pub artifact_digest: String,
+    pub validation_id: String,
+    pub preview_id: String,
+    pub actor_id: String,
+    pub state: ReleaseState,
+    pub reason: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseEventPage {
+    pub events: Vec<ReleaseEvent>,
+    pub next_cursor: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]

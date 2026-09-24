@@ -66,8 +66,16 @@ impl Engine {
         }
     }
 
-    pub fn status(&self, key: &str) -> Result<Option<ReleaseRecord>, Box<dyn Error>> {
-        Ok(self.store.find_release(key)?.map(|(_, r)| r))
+    pub fn status(
+        &self,
+        tenant: &str,
+        project: &str,
+        key: &str,
+    ) -> Result<Option<ReleaseRecord>, Box<dyn Error>> {
+        Ok(self
+            .store
+            .find_release(tenant, project, key)?
+            .map(|(_, r)| r))
     }
 
     pub fn preview_status(&self, id: &str) -> Result<Option<PreviewRecord>, Box<dyn Error>> {
@@ -106,7 +114,11 @@ impl Engine {
         )?;
         self.validate_acceptance(&req, &checkpoint, &acceptance)?;
         let hash = Store::hash_request(&req)?;
-        let existing = self.store.find_release(&req.idempotency_key)?;
+        let existing = self.store.find_release(
+            &checkpoint.tenant_id,
+            &checkpoint.project_id,
+            &req.idempotency_key,
+        )?;
         let (project, preview_state) = self.validate(&req, &checkpoint)?;
         let mut record = if let Some((prior_hash, prior)) = existing.as_ref() {
             if *prior_hash != hash {
