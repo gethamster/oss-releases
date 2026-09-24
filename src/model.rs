@@ -1,0 +1,111 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub thread_id: Option<String>,
+    pub brief_id: Option<String>,
+    pub run_id: String,
+    pub branch_ref: String,
+    pub commit_sha: String,
+    pub validation_id: String,
+    pub passed_checks: Vec<Vec<String>>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ReleaseRequest {
+    pub idempotency_key: String,
+    pub expected_main_head: String,
+    pub checkpoint_payload_b64: String,
+    pub checkpoint_signature_hex: String,
+    pub preview_id: String,
+    pub artifact_digest: String,
+    pub acceptance_payload_b64: String,
+    pub acceptance_signature_hex: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Acceptance {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub thread_id: String,
+    pub brief_id: String,
+    pub run_id: String,
+    pub branch_ref: String,
+    pub commit_sha: String,
+    pub validation_id: String,
+    pub preview_id: String,
+    pub artifact_digest: String,
+    pub decision: String,
+    pub actor_id: String,
+    pub accepted_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ReleaseState {
+    Pending,
+    GitPromoted,
+    Deployed,
+    Succeeded,
+    Held,
+    RetryableFailure,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ReleaseRecord {
+    pub schema_version: u32,
+    pub idempotency_key: String,
+    pub tenant_id: String,
+    pub project_id: String,
+    pub thread_id: String,
+    pub brief_id: String,
+    pub run_id: String,
+    pub branch_ref: String,
+    pub validation_id: String,
+    pub preview_id: String,
+    pub actor_id: String,
+    pub state: ReleaseState,
+    pub commit_sha: String,
+    pub artifact_digest: String,
+    pub reason: Option<String>,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PreviewRequest {
+    pub checkpoint_payload_b64: String,
+    pub checkpoint_signature_hex: String,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum PreviewState {
+    Pending,
+    Built,
+    Deploying,
+    Ready,
+    RetryableFailure,
+    Held,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PreviewRecord {
+    pub schema_version: u32,
+    pub preview_id: String,
+    pub tenant_id: String,
+    pub project_id: String,
+    pub thread_id: String,
+    pub brief_id: String,
+    pub run_id: String,
+    pub branch_ref: String,
+    pub commit_sha: String,
+    pub validation_id: String,
+    pub artifact_digest: Option<String>,
+    pub build_id: Option<String>,
+    pub url: Option<String>,
+    pub state: PreviewState,
+    pub reason: Option<String>,
+    pub updated_at: String,
+}
