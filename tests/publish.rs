@@ -29,17 +29,26 @@ impl PublishOperations for MockCloud {
         match args.get(1).map(String::as_str) {
             Some("repositories") => Ok(json!({"dockerConfig":{"immutableTags":self.immutable}})),
             Some("docker") => {
+                if args.get(2).map(String::as_str) == Some("images") {
+                    return Ok(if self.existing {
+                        json!([{"package":"release"}])
+                    } else {
+                        json!([])
+                    });
+                }
                 if args.get(3).map(String::as_str) == Some("add") {
                     return Ok(Value::Null);
                 }
-                let count = self
+                let built = self
                     .calls
                     .lock()
                     .unwrap()
                     .iter()
-                    .filter(|call| call.get(3).map(String::as_str) == Some("list"))
-                    .count();
-                if self.existing || count > 1 {
+                    .any(|call| call.get(1).map(String::as_str) == Some("submit"));
+                if !self.existing && !built {
+                    return Err("NOT_FOUND: image package does not exist".into());
+                }
+                if self.existing || built {
                     Ok(
                         json!([{"name":"projects/p/locations/us-central1/repositories/apps/packages/release/tags/v0.1.0",
                         "version":format!("projects/p/locations/us-central1/repositories/apps/packages/release/versions/sha256:{}", "a".repeat(64))}]),
@@ -148,7 +157,7 @@ fn refuses_mutable_repository_existing_version_and_moved_main() {
         advance_main_on_build: None,
     };
     assert!(publish(&req, &existing).is_err());
-    assert_eq!(existing.calls.lock().unwrap().len(), 2);
+    assert_eq!(existing.calls.lock().unwrap().len(), 3);
     let mut wrong = req.clone();
     wrong.commit_sha = "b".repeat(40);
     assert!(publish(&wrong, &existing).is_err());

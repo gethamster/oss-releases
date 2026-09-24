@@ -221,7 +221,20 @@ pub fn publish(
         common[1].clone(),
         common[2].clone(),
     ];
-    if tag_present(&ops.gcloud(&tag_args)?, &req.version)? {
+    let images = ops.gcloud(&[
+        "artifacts".into(),
+        "docker".into(),
+        "images".into(),
+        "list".into(),
+        req.image.clone(),
+        common[0].clone(),
+        common[1].clone(),
+        common[2].clone(),
+    ])?;
+    let images = images
+        .as_array()
+        .ok_or("Artifact Registry image listing was not an array")?;
+    if !images.is_empty() && tag_present(&ops.gcloud(&tag_args)?, &req.version)? {
         return Err("release version already exists in Artifact Registry".into());
     }
     let archive = archive_exact_commit(&req.source, &req.commit_sha)?;
