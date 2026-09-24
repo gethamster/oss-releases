@@ -58,6 +58,13 @@ impl PublishOperations for MockCloud {
                 }
             }
             Some("submit") => {
+                assert!(args.iter().any(|arg| arg
+                    == "--gcs-source-staging-dir=gs://horde-fleet-system-releases-builds/source"));
+                assert!(
+                    args.iter()
+                        .any(|arg| arg
+                            == "--gcs-log-dir=gs://horde-fleet-system-releases-builds/logs")
+                );
                 let source = Path::new(&args[2]);
                 assert_eq!(
                     std::fs::read_to_string(source.join("file")).unwrap(),
@@ -113,6 +120,7 @@ fn fixture() -> (tempfile::TempDir, PublishRequest) {
             project: "p".into(),
             location: "us-central1".into(),
             repository: "apps".into(),
+            build_bucket: "horde-fleet-system-releases-builds".into(),
             builder_service_account: "builder@p.iam.gserviceaccount.com".into(),
             submitter_service_account: "submitter@p.iam.gserviceaccount.com".into(),
         },
@@ -161,6 +169,9 @@ fn refuses_mutable_repository_existing_version_and_moved_main() {
     let mut wrong = req.clone();
     wrong.commit_sha = "b".repeat(40);
     assert!(publish(&wrong, &existing).is_err());
+    let mut wrong_bucket = req.clone();
+    wrong_bucket.build_bucket = "gs://other-project/bucket".into();
+    assert!(publish(&wrong_bucket, &existing).is_err());
     std::fs::write(req.source.join("file"), "dirty\n").unwrap();
     assert!(publish(&req, &existing).is_err());
 }

@@ -61,11 +61,12 @@ cargo run --locked --bin release-image -- \
   --project PROJECT \
   --location us-central1 \
   --repository apps \
+  --build-bucket PROJECT-system-releases-builds \
   --builder-service-account builder@PROJECT.iam.gserviceaccount.com \
   --submitter-service-account submitter@PROJECT.iam.gserviceaccount.com
 ```
 
-The CLI requires a clean checkout whose HEAD and remote `main` both match `--commit-sha`. It archives that exact commit, confirms the GAR repository enforces immutable tags and the version is unused, and asks Cloud Build to build a candidate image. After checking remote `main` again, it adds the immutable version tag to the built digest, verifies the tag, and prints a JSON receipt with commit, version, build ID, and `image@sha256:...`. Record that digest in the system installation's version lock. If the command loses a response after publication, inspect GAR before retrying; the immutable tag will prevent overwriting an existing version. A Git tag may mark the checkpoint, but creating one does not trigger publication.
+The CLI requires a clean checkout whose HEAD and remote `main` both match `--commit-sha`. Create the specified GCS bucket beforehand and grant the submitter permission to stage sources and the builder permission to read sources and write logs. It archives that exact commit, confirms the GAR repository enforces immutable tags and the version is unused, and asks Cloud Build to build a candidate image using only that bucket for source and logs. After checking remote `main` again, it adds the immutable version tag to the built digest, verifies the tag, and prints a JSON receipt with commit, version, build ID, and `image@sha256:...`. Record that digest in the system installation's version lock. If the command loses a response after publication, inspect GAR before retrying; the immutable tag will prevent overwriting an existing version. A Git tag may mark the checkpoint, but creating one does not trigger publication.
 
 ## Validation and limits
 

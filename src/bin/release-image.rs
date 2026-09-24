@@ -18,6 +18,8 @@ struct Cli {
     #[arg(long)]
     repository: String,
     #[arg(long)]
+    build_bucket: String,
+    #[arg(long)]
     builder_service_account: String,
     #[arg(long)]
     submitter_service_account: String,
@@ -36,6 +38,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             project: cli.project,
             location: cli.location,
             repository: cli.repository,
+            build_bucket: cli.build_bucket,
             builder_service_account: cli.builder_service_account,
             submitter_service_account: cli.submitter_service_account,
         },
