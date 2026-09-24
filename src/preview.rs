@@ -185,6 +185,18 @@ fn ready_revision(service: &Value, service_name: &str) -> PreviewResult<ReadyRev
     let status = service
         .get("status")
         .ok_or("Cloud Run service has no status")?;
+    let service_ready = status
+        .get("conditions")
+        .and_then(Value::as_array)
+        .is_some_and(|conditions| {
+            conditions.iter().any(|condition| {
+                condition.get("type").and_then(Value::as_str) == Some("Ready")
+                    && condition.get("status").and_then(Value::as_str) == Some("True")
+            })
+        });
+    if !service_ready {
+        return Err("Cloud Run preview service is not Ready".into());
+    }
     let name = status
         .get("latestReadyRevisionName")
         .and_then(Value::as_str)
@@ -589,6 +601,7 @@ mod tests {
             "status": {
                 "url": "https://preview-run-abc.a.run.app",
                 "latestReadyRevisionName": "preview-run-00002-abc",
+                "conditions": [{"type": "Ready", "status": "True"}],
                 "traffic": [{"revisionName": "preview-run-00002-abc", "percent": 100}]
             }
         })
@@ -640,6 +653,16 @@ mod tests {
         );
         assert!(
             verify_cloud_run_deployment(&service, &revision(), &split, "preview-run", IMAGE)
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn rejects_service_without_ready_condition() {
+        let mut service = service();
+        service["status"]["conditions"] = json!([{"type": "Ready", "status": "False"}]);
+        assert!(
+            verify_cloud_run_deployment(&service, &revision(), &service, "preview-run", IMAGE)
                 .is_err()
         );
     }
