@@ -18,6 +18,7 @@ pub struct PublishRequest {
     pub project: String,
     pub location: String,
     pub repository: String,
+    pub build_bucket: String,
     pub builder_service_account: String,
     pub submitter_service_account: String,
 }
@@ -161,6 +162,20 @@ pub fn publish(
             "publisher project, location, repository and service accounts are required".into(),
         );
     }
+    if !(3..=63).contains(&req.build_bucket.len())
+        || !req.build_bucket.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || b"-_.".contains(&byte)
+        })
+        || !req
+            .build_bucket
+            .starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        || !req
+            .build_bucket
+            .ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        || req.build_bucket.contains("..")
+    {
+        return Err("build bucket must be a valid GCS bucket name".into());
+    }
     let image_prefix = format!(
         "{}-docker.pkg.dev/{}/{}/",
         req.location, req.project, req.repository
@@ -252,6 +267,8 @@ pub fn publish(
         common[0].clone(),
         format!("--region={}", req.location),
         format!("--service-account={}", req.builder_service_account),
+        format!("--gcs-source-staging-dir=gs://{}/source", req.build_bucket),
+        format!("--gcs-log-dir=gs://{}/logs", req.build_bucket),
         common[1].clone(),
         common[2].clone(),
         "--quiet".into(),
