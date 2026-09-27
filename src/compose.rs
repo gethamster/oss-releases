@@ -10,6 +10,29 @@ use serde_json::{Value, json};
 use std::{error::Error, process::Command, time::Duration};
 
 pub struct TargetDeployer;
+fn runtime_environment(
+    target: &DockerComposeConfig,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    if target
+        .runtime_env
+        .keys()
+        .any(|key| !crate::config::application_env_key(key))
+    {
+        return Err("application environment cannot override release identity".into());
+    }
+    target
+        .runtime_env
+        .iter()
+        .map(|(key, source)| {
+            lookup(source)
+                .filter(|value| !value.is_empty())
+                .map(|value| (key.clone(), value))
+                .ok_or_else(|| "configured application environment is unavailable".into())
+        })
+        .collect()
+}
+
 impl Deployer for TargetDeployer {
     fn deploy(&self, project: &ProjectConfig, digest: &str) -> Result<(), String> {
         match &project.docker_compose {
@@ -25,6 +48,7 @@ impl Deployer for TargetDeployer {
         tree: &str,
     ) -> Result<(), String> {
         if let Some(target) = &project.docker_compose {
+            runtime_environment(target, &|name| std::env::var(name).ok())?;
             verified_image(digest, commit, tree, &|args| docker(target, args))?;
         }
         Ok(())
@@ -57,7 +81,7 @@ fn docker(target: &DockerComposeConfig, args: &[&str]) -> Result<String, String>
 }
 
 pub fn manifest(target: &DockerComposeConfig, digest: &str) -> Value {
-    let mut service = json!({"image":digest,"ports":[format!("{}:{}",target.port,target.container_port)],"restart":"unless-stopped"});
+    let mut service = json!({"image":digest,"ports":[format!("{}:{}",target.port,target.container_port)],"restart":"unless-stopped","environment":{"IMAGE_DIGEST":digest}});
     let mut result = json!({"services":{target.service.clone():service.clone()}});
     if let Some(volume) = &target.volume_name {
         service["volumes"] = json!([format!("{volume}:/data")]);
@@ -135,7 +159,16 @@ fn deploy_with(
     healthy: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
     let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-    serde_json::to_writer(&file, &manifest(target, digest)).map_err(|e| e.to_string())?;
+    let mut compose = manifest(target, digest);
+    let env = runtime_environment(target, &|name| std::env::var(name).ok())?;
+    let environment = compose["services"][&target.service]["environment"]
+        .as_object_mut()
+        .ok_or("deployment environment missing")?;
+    environment.insert("BUILT_COMMIT".into(), Value::String(commit.into()));
+    for (key, value) in env {
+        environment.insert(key, Value::String(value.replace('$', "$$")));
+    }
+    serde_json::to_writer(&file, &compose).map_err(|e| e.to_string())?;
     let path = file
         .path()
         .to_str()
@@ -333,6 +366,7 @@ mod tests {
             preview_url: "http://localhost:17430".into(),
             health_path: "/health".into(),
             volume_name: Some("notes".into()),
+            runtime_env: Default::default(),
         };
         let manifest = manifest(&target, "registry:5000/notes@sha256:abc");
         assert!(manifest["services"]["app"].get("build").is_none());
@@ -356,6 +390,7 @@ mod tests {
             preview_url: "http://localhost:17430".into(),
             health_path: "/health".into(),
             volume_name: None,
+            runtime_env: Default::default(),
         };
         let calls = RefCell::new(Vec::<Vec<String>>::new());
         let digest = format!("registry:5000/hello@sha256:{}", "a".repeat(64));
@@ -410,6 +445,7 @@ mod tests {
             preview_url: "http://localhost:17432".into(),
             health_path: "/health".into(),
             volume_name: Some("notes".into()),
+            runtime_env: Default::default(),
         };
         let preview = preview_target(&production);
         let production_manifest = manifest(&production, "registry:5000/notes@sha256:abc");
@@ -463,5 +499,59 @@ mod tests {
                 .unwrap(),
             "released"
         );
+    }
+    #[test]
+    fn application_environment_is_explicit_and_missing_values_fail_before_deploy() {
+        let target = DockerComposeConfig {
+            daemon_url: "tcp://docker:2375".into(),
+            project_name: "foundry-system".into(),
+            service: "app".into(),
+            port: 17320,
+            preview_port: 17330,
+            container_port: 8080,
+            health_host: "docker".into(),
+            preview_url: "http://localhost:17330".into(),
+            health_path: "/healthz".into(),
+            volume_name: Some("signals-preview".into()),
+            runtime_env: std::collections::BTreeMap::from([(
+                "TENANT_TOKENS_JSON".into(),
+                "SIGNALS_PREVIEW_TENANT_TOKENS_JSON".into(),
+            )]),
+        };
+        let values = runtime_environment(&target, &|name| match name {
+            "SIGNALS_PREVIEW_TENANT_TOKENS_JSON" => Some("private configured value".into()),
+            "RELEASES_API_TOKEN" => Some("must not forward".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(values.len(), 1);
+        assert!(values.contains_key("TENANT_TOKENS_JSON"));
+        assert!(!values.contains_key("RELEASES_API_TOKEN"));
+        assert!(runtime_environment(&target, &|_| None).is_err());
+    }
+    #[test]
+    fn deployment_identity_is_automatic_and_not_configurable() {
+        let mut target = DockerComposeConfig {
+            daemon_url: "tcp://docker:2375".into(),
+            project_name: "local-hello".into(),
+            service: "app".into(),
+            port: 17420,
+            preview_port: 17430,
+            container_port: 8080,
+            health_host: "docker".into(),
+            preview_url: "http://localhost:17430".into(),
+            health_path: "/healthz".into(),
+            volume_name: None,
+            runtime_env: Default::default(),
+        };
+        assert_eq!(
+            manifest(&target, "registry:5000/hello@sha256:accepted")["services"]["app"]["environment"]
+                ["IMAGE_DIGEST"],
+            "registry:5000/hello@sha256:accepted"
+        );
+        target
+            .runtime_env
+            .insert("IMAGE_DIGEST".into(), "FORGED".into());
+        assert!(runtime_environment(&target, &|_| Some("forged".into())).is_err());
     }
 }
