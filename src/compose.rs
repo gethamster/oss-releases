@@ -14,6 +14,13 @@ fn runtime_environment(
     target: &DockerComposeConfig,
     lookup: &dyn Fn(&str) -> Option<String>,
 ) -> Result<std::collections::BTreeMap<String, String>, String> {
+    if target
+        .runtime_env
+        .keys()
+        .any(|key| !crate::config::application_env_key(key))
+    {
+        return Err("application environment cannot override release identity".into());
+    }
     target
         .runtime_env
         .iter()
@@ -74,7 +81,7 @@ fn docker(target: &DockerComposeConfig, args: &[&str]) -> Result<String, String>
 }
 
 pub fn manifest(target: &DockerComposeConfig, digest: &str) -> Value {
-    let mut service = json!({"image":digest,"ports":[format!("{}:{}",target.port,target.container_port)],"restart":"unless-stopped"});
+    let mut service = json!({"image":digest,"ports":[format!("{}:{}",target.port,target.container_port)],"restart":"unless-stopped","environment":{"IMAGE_DIGEST":digest}});
     let mut result = json!({"services":{target.service.clone():service.clone()}});
     if let Some(volume) = &target.volume_name {
         service["volumes"] = json!([format!("{volume}:/data")]);
@@ -154,13 +161,12 @@ fn deploy_with(
     let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
     let mut compose = manifest(target, digest);
     let env = runtime_environment(target, &|name| std::env::var(name).ok())?;
-    if !env.is_empty() {
-        compose["services"][&target.service]["environment"] = serde_json::to_value(
-            env.into_iter()
-                .map(|(key, value)| (key, value.replace('$', "$$")))
-                .collect::<std::collections::BTreeMap<_, _>>(),
-        )
-        .map_err(|e| e.to_string())?;
+    let environment = compose["services"][&target.service]["environment"]
+        .as_object_mut()
+        .ok_or("deployment environment missing")?;
+    environment.insert("BUILT_COMMIT".into(), Value::String(commit.into()));
+    for (key, value) in env {
+        environment.insert(key, Value::String(value.replace('$', "$$")));
     }
     serde_json::to_writer(&file, &compose).map_err(|e| e.to_string())?;
     let path = file
@@ -522,5 +528,30 @@ mod tests {
         assert!(values.contains_key("TENANT_TOKENS_JSON"));
         assert!(!values.contains_key("RELEASES_API_TOKEN"));
         assert!(runtime_environment(&target, &|_| None).is_err());
+    }
+    #[test]
+    fn deployment_identity_is_automatic_and_not_configurable() {
+        let mut target = DockerComposeConfig {
+            daemon_url: "tcp://docker:2375".into(),
+            project_name: "local-hello".into(),
+            service: "app".into(),
+            port: 17420,
+            preview_port: 17430,
+            container_port: 8080,
+            health_host: "docker".into(),
+            preview_url: "http://localhost:17430".into(),
+            health_path: "/healthz".into(),
+            volume_name: None,
+            runtime_env: Default::default(),
+        };
+        assert_eq!(
+            manifest(&target, "registry:5000/hello@sha256:accepted")["services"]["app"]["environment"]
+                ["IMAGE_DIGEST"],
+            "registry:5000/hello@sha256:accepted"
+        );
+        target
+            .runtime_env
+            .insert("IMAGE_DIGEST".into(), "FORGED".into());
+        assert!(runtime_environment(&target, &|_| Some("forged".into())).is_err());
     }
 }

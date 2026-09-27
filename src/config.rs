@@ -59,6 +59,13 @@ pub struct DockerComposeConfig {
     pub runtime_env: BTreeMap<String, String>,
 }
 
+pub(crate) fn application_env_key(key: &str) -> bool {
+    matches!(
+        key,
+        "TENANT_TOKENS_JSON" | "CLICKHOUSE_URL" | "DATABASE_PATH" | "LISTEN_ADDR" | "PORT"
+    )
+}
+
 fn safe_name(value: &str) -> bool {
     !value.is_empty()
         && value.len() <= 63
@@ -132,14 +139,8 @@ impl Config {
                     );
                 }
                 if target.runtime_env.iter().any(|(key, source)| {
-                    !matches!(
-                        key.as_str(),
-                        "TENANT_TOKENS_JSON"
-                            | "CLICKHOUSE_URL"
-                            | "DATABASE_PATH"
-                            | "LISTEN_ADDR"
-                            | "PORT"
-                    ) || source.is_empty()
+                    !application_env_key(key)
+                        || source.is_empty()
                         || !source.bytes().all(|byte| {
                             byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
                         })
