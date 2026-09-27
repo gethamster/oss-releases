@@ -193,6 +193,17 @@ fn deploy_with(
     Err("Docker deployment health check failed".into())
 }
 
+fn preview_target(target: &DockerComposeConfig) -> DockerComposeConfig {
+    let mut preview_target = target.clone();
+    preview_target.project_name = format!("{}-preview", target.project_name);
+    preview_target.port = target.preview_port;
+    preview_target.volume_name = target
+        .volume_name
+        .as_ref()
+        .map(|name| format!("{name}-preview"));
+    preview_target
+}
+
 pub fn preview(
     checkpoint: &Checkpoint,
     project: &ProjectConfig,
@@ -285,13 +296,7 @@ pub fn preview(
     // A single active Run per configured local project uses this stable preview slot.
     // Hold all older project previews before changing its deployment.
     store.hold_other_project_previews(&checkpoint.tenant_id, &checkpoint.project_id, id)?;
-    let mut preview_target = target.clone();
-    preview_target.project_name = format!("{}-preview", target.project_name);
-    preview_target.port = target.preview_port;
-    preview_target.volume_name = target
-        .volume_name
-        .as_ref()
-        .map(|name| format!("{name}-preview"));
+    let preview_target = preview_target(target);
     match deploy(
         &preview_target,
         digest,
@@ -391,5 +396,72 @@ mod tests {
                 .any(|args| args.iter().any(|arg| arg == "--no-build"))
         );
         assert!(deploy_with(&target, &digest, "wrong-commit", &tree, &runner, &|_| true).is_err());
+    }
+    #[test]
+    fn notes_preview_writes_cannot_reuse_the_production_volume() {
+        let production = DockerComposeConfig {
+            daemon_url: "tcp://docker:2375".into(),
+            project_name: "local-notes".into(),
+            service: "app".into(),
+            port: 17422,
+            preview_port: 17432,
+            container_port: 8080,
+            health_host: "docker".into(),
+            preview_url: "http://localhost:17432".into(),
+            health_path: "/health".into(),
+            volume_name: Some("notes".into()),
+        };
+        let preview = preview_target(&production);
+        let production_manifest = manifest(&production, "registry:5000/notes@sha256:abc");
+        let preview_manifest = manifest(&preview, "registry:5000/notes@sha256:abc");
+        assert_ne!(preview.project_name, production.project_name);
+        assert_eq!(
+            preview_manifest["services"]["app"]["volumes"][0],
+            "notes-preview:/data"
+        );
+        assert_eq!(
+            production_manifest["services"]["app"]["volumes"][0],
+            "notes:/data"
+        );
+        assert!(
+            preview_manifest["volumes"]["notes-preview"]
+                .get("external")
+                .is_none()
+        );
+        assert!(
+            preview_manifest["volumes"]["notes-preview"]
+                .get("name")
+                .is_none()
+        );
+        assert_ne!(preview.port, production.port);
+        // Compose prefixes these non-external volume keys with each project.
+        // Exercise independent SQLite files at those resulting storage roots.
+        let dir = tempfile::tempdir().unwrap();
+        let prod_root = dir.path().join(format!(
+            "{}_{}",
+            production.project_name,
+            production.volume_name.unwrap()
+        ));
+        let preview_root = dir.path().join(format!(
+            "{}_{}",
+            preview.project_name,
+            preview.volume_name.unwrap()
+        ));
+        std::fs::create_dir_all(&prod_root).unwrap();
+        std::fs::create_dir_all(&preview_root).unwrap();
+        let prod = rusqlite::Connection::open(prod_root.join("notes.db")).unwrap();
+        let preview_db = rusqlite::Connection::open(preview_root.join("notes.db")).unwrap();
+        prod.execute_batch("CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('released');")
+            .unwrap();
+        preview_db
+            .execute_batch(
+                "CREATE TABLE notes(body TEXT); INSERT INTO notes VALUES ('preview edit');",
+            )
+            .unwrap();
+        assert_eq!(
+            prod.query_row("SELECT body FROM notes", [], |row| row.get::<_, String>(0))
+                .unwrap(),
+            "released"
+        );
     }
 }
