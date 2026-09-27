@@ -1,5 +1,9 @@
 use serde::{Deserialize, Serialize};
-use std::{collections::HashSet, error::Error, path::Path};
+use std::{
+    collections::{BTreeMap, HashSet},
+    error::Error,
+    path::Path,
+};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Config {
@@ -51,6 +55,8 @@ pub struct DockerComposeConfig {
     pub health_path: String,
     #[serde(default)]
     pub volume_name: Option<String>,
+    #[serde(default)]
+    pub runtime_env: BTreeMap<String, String>,
 }
 
 fn safe_name(value: &str) -> bool {
@@ -123,6 +129,24 @@ impl Config {
                 {
                     return Err(
                         "Docker project names and ports must be exclusive per daemon".into(),
+                    );
+                }
+                if target.runtime_env.iter().any(|(key, source)| {
+                    !matches!(
+                        key.as_str(),
+                        "TENANT_TOKENS_JSON"
+                            | "CLICKHOUSE_URL"
+                            | "DATABASE_PATH"
+                            | "LISTEN_ADDR"
+                            | "PORT"
+                    ) || source.is_empty()
+                        || !source.bytes().all(|byte| {
+                            byte.is_ascii_uppercase() || byte.is_ascii_digit() || byte == b'_'
+                        })
+                }) {
+                    return Err(
+                        "runtime environment is outside the configured application allowlist"
+                            .into(),
                     );
                 }
                 let preview = url::Url::parse(&target.preview_url)?;

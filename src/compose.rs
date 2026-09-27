@@ -10,6 +10,22 @@ use serde_json::{Value, json};
 use std::{error::Error, process::Command, time::Duration};
 
 pub struct TargetDeployer;
+fn runtime_environment(
+    target: &DockerComposeConfig,
+    lookup: &dyn Fn(&str) -> Option<String>,
+) -> Result<std::collections::BTreeMap<String, String>, String> {
+    target
+        .runtime_env
+        .iter()
+        .map(|(key, source)| {
+            lookup(source)
+                .filter(|value| !value.is_empty())
+                .map(|value| (key.clone(), value))
+                .ok_or_else(|| "configured application environment is unavailable".into())
+        })
+        .collect()
+}
+
 impl Deployer for TargetDeployer {
     fn deploy(&self, project: &ProjectConfig, digest: &str) -> Result<(), String> {
         match &project.docker_compose {
@@ -25,6 +41,7 @@ impl Deployer for TargetDeployer {
         tree: &str,
     ) -> Result<(), String> {
         if let Some(target) = &project.docker_compose {
+            runtime_environment(target, &|name| std::env::var(name).ok())?;
             verified_image(digest, commit, tree, &|args| docker(target, args))?;
         }
         Ok(())
@@ -135,7 +152,17 @@ fn deploy_with(
     healthy: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
     let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-    serde_json::to_writer(&file, &manifest(target, digest)).map_err(|e| e.to_string())?;
+    let mut compose = manifest(target, digest);
+    let env = runtime_environment(target, &|name| std::env::var(name).ok())?;
+    if !env.is_empty() {
+        compose["services"][&target.service]["environment"] = serde_json::to_value(
+            env.into_iter()
+                .map(|(key, value)| (key, value.replace('$', "$$")))
+                .collect::<std::collections::BTreeMap<_, _>>(),
+        )
+        .map_err(|e| e.to_string())?;
+    }
+    serde_json::to_writer(&file, &compose).map_err(|e| e.to_string())?;
     let path = file
         .path()
         .to_str()
@@ -333,6 +360,7 @@ mod tests {
             preview_url: "http://localhost:17430".into(),
             health_path: "/health".into(),
             volume_name: Some("notes".into()),
+            runtime_env: Default::default(),
         };
         let manifest = manifest(&target, "registry:5000/notes@sha256:abc");
         assert!(manifest["services"]["app"].get("build").is_none());
@@ -356,6 +384,7 @@ mod tests {
             preview_url: "http://localhost:17430".into(),
             health_path: "/health".into(),
             volume_name: None,
+            runtime_env: Default::default(),
         };
         let calls = RefCell::new(Vec::<Vec<String>>::new());
         let digest = format!("registry:5000/hello@sha256:{}", "a".repeat(64));
@@ -410,6 +439,7 @@ mod tests {
             preview_url: "http://localhost:17432".into(),
             health_path: "/health".into(),
             volume_name: Some("notes".into()),
+            runtime_env: Default::default(),
         };
         let preview = preview_target(&production);
         let production_manifest = manifest(&production, "registry:5000/notes@sha256:abc");
@@ -463,5 +493,34 @@ mod tests {
                 .unwrap(),
             "released"
         );
+    }
+    #[test]
+    fn application_environment_is_explicit_and_missing_values_fail_before_deploy() {
+        let target = DockerComposeConfig {
+            daemon_url: "tcp://docker:2375".into(),
+            project_name: "foundry-system".into(),
+            service: "app".into(),
+            port: 17320,
+            preview_port: 17330,
+            container_port: 8080,
+            health_host: "docker".into(),
+            preview_url: "http://localhost:17330".into(),
+            health_path: "/healthz".into(),
+            volume_name: Some("signals-preview".into()),
+            runtime_env: std::collections::BTreeMap::from([(
+                "TENANT_TOKENS_JSON".into(),
+                "SIGNALS_PREVIEW_TENANT_TOKENS_JSON".into(),
+            )]),
+        };
+        let values = runtime_environment(&target, &|name| match name {
+            "SIGNALS_PREVIEW_TENANT_TOKENS_JSON" => Some("private configured value".into()),
+            "RELEASES_API_TOKEN" => Some("must not forward".into()),
+            _ => None,
+        })
+        .unwrap();
+        assert_eq!(values.len(), 1);
+        assert!(values.contains_key("TENANT_TOKENS_JSON"));
+        assert!(!values.contains_key("RELEASES_API_TOKEN"));
+        assert!(runtime_environment(&target, &|_| None).is_err());
     }
 }
