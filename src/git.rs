@@ -5,6 +5,8 @@ pub struct GitRepo {
     dir: TempDir,
     main: String,
     branch: String,
+    remote: String,
+    token_env: Option<String>,
 }
 
 fn run(dir: &Path, args: &[&str]) -> Result<String, Box<dyn Error>> {
@@ -39,6 +41,14 @@ pub fn valid_ref(value: &str) -> bool {
 
 impl GitRepo {
     pub fn open(remote: &str, main: &str, branch: &str) -> Result<Self, Box<dyn Error>> {
+        Self::open_with_auth(remote, main, branch, None)
+    }
+    pub fn open_with_auth(
+        remote: &str,
+        main: &str,
+        branch: &str,
+        token_env: Option<&str>,
+    ) -> Result<Self, Box<dyn Error>> {
         if !valid_ref(branch)
             || !valid_ref(&format!("refs/heads/{main}"))
             || branch == format!("refs/heads/{main}")
@@ -50,14 +60,20 @@ impl GitRepo {
         run(dir.path(), &["remote", "add", "origin", remote])?;
         let main_ref = format!("+refs/heads/{main}:refs/remotes/origin/main");
         let branch_ref = format!("+{branch}:refs/remotes/origin/run");
-        run(
-            dir.path(),
-            &["fetch", "--no-tags", "origin", &main_ref, &branch_ref],
-        )?;
+        let mut fetch = Command::new("git");
+        fetch
+            .args(["fetch", "--no-tags", "origin", &main_ref, &branch_ref])
+            .current_dir(dir.path());
+        crate::atomic_git::authorize_git(&mut fetch, token_env)?;
+        if !fetch.output()?.status.success() {
+            return Err("Git source fetch failed".into());
+        }
         Ok(Self {
             dir,
             main: main.into(),
             branch: branch.into(),
+            remote: remote.into(),
+            token_env: token_env.map(str::to_owned),
         })
     }
 
@@ -79,10 +95,16 @@ impl GitRepo {
 
     pub fn refresh_heads(&self) -> Result<(String, String), Box<dyn Error>> {
         let main = format!("refs/heads/{}", self.main);
-        let output = run(
-            self.dir.path(),
-            &["ls-remote", "--heads", "origin", &main, &self.branch],
-        )?;
+        let mut command = Command::new("git");
+        command
+            .args(["ls-remote", "--heads", "origin", &main, &self.branch])
+            .current_dir(self.dir.path());
+        crate::atomic_git::authorize_git(&mut command, self.token_env.as_deref())?;
+        let result = command.output()?;
+        if !result.status.success() {
+            return Err("Git head read failed".into());
+        }
+        let output = String::from_utf8(result.stdout)?;
         let mut main_sha = None;
         let mut branch_sha = None;
         for line in output.lines() {
@@ -100,6 +122,79 @@ impl GitRepo {
             main_sha.ok_or("main branch missing")?,
             branch_sha.ok_or("Run branch missing")?,
         ))
+    }
+
+    pub fn tree(&self, commit: &str) -> Result<String, Box<dyn Error>> {
+        if !valid_sha(commit) {
+            return Err("invalid commit".into());
+        }
+        run(
+            self.dir.path(),
+            &["rev-parse", &format!("{commit}^{{tree}}")],
+        )
+    }
+
+    /// Main is already included in the accepted branch, so this two-parent merge
+    /// has exactly the accepted tree. Deterministic metadata permits crash replay.
+    pub fn merge_checkpoint(
+        &self,
+        main: &str,
+        checkpoint: &str,
+        key: &str,
+    ) -> Result<String, Box<dyn Error>> {
+        if !valid_sha(main) || !valid_sha(checkpoint) || !self.is_descendant(main, checkpoint) {
+            return Err("checkpoint must integrate expected main before promotion".into());
+        }
+        let tree = self.tree(checkpoint)?;
+        let date = run(self.dir.path(), &["show", "-s", "--format=%cI", checkpoint])?;
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "user.name=Release",
+                "-c",
+                "user.email=release@localhost",
+                "commit-tree",
+                &tree,
+                "-p",
+                main,
+                "-p",
+                checkpoint,
+                "-m",
+                &format!("Release checkpoint {key}"),
+            ])
+            .env("GIT_AUTHOR_DATE", &date)
+            .env("GIT_COMMITTER_DATE", &date)
+            .current_dir(self.dir.path())
+            .output()?;
+        if !output.status.success() {
+            return Err("cannot create release merge commit".into());
+        }
+        let sha = String::from_utf8(output.stdout)?.trim().to_owned();
+        if self.tree(&sha)? != tree {
+            return Err("merge tree differs from checkpoint".into());
+        }
+        Ok(sha)
+    }
+
+    pub fn push_main_checked(
+        &self,
+        sha: &str,
+        expected: &str,
+        checkpoint: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        if !self.is_descendant(expected, sha) {
+            return Err("promotion is not descendant of main".into());
+        }
+        crate::atomic_git::push(crate::atomic_git::AtomicPush {
+            dir: self.dir.path(),
+            remote: &self.remote,
+            main: &self.main,
+            branch: &self.branch,
+            merge: sha,
+            expected_main: expected,
+            checkpoint,
+            token_env: self.token_env.as_deref(),
+        })
     }
 
     pub fn push_main(&self, sha: &str, expected: &str) -> Result<(), Box<dyn Error>> {

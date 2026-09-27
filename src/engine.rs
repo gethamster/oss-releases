@@ -1,6 +1,6 @@
 use crate::{
     attest,
-    cloudrun::{Deployer, GcloudDeployer},
+    cloudrun::Deployer,
     config::{Config, ProjectConfig},
     git::{GitRepo, valid_ref, valid_sha},
     model::{
@@ -46,7 +46,7 @@ impl Engine {
             store,
             attestation_key,
             acceptance_key,
-            deployer: Box::new(GcloudDeployer),
+            deployer: Box::new(crate::compose::TargetDeployer),
         }
     }
 
@@ -98,6 +98,9 @@ impl Engine {
             return Err("native preview requires Thread and Brief identities".into());
         }
         let preview_id = preview_id_for(&checkpoint);
+        if project.docker_compose.is_some() {
+            return crate::compose::preview(&checkpoint, project, &self.store, &preview_id);
+        }
         build_preview(&checkpoint, project, &self.store, &preview_id)
     }
 
@@ -142,6 +145,9 @@ impl Engine {
                 preview_id: req.preview_id.clone(),
                 actor_id: acceptance.actor_id.clone(),
                 state: ReleaseState::Pending,
+                validated_tree_sha: checkpoint.tree_sha.clone(),
+                expected_main_head: Some(req.expected_main_head.clone()),
+                merge_commit_sha: None,
                 commit_sha: checkpoint.commit_sha.clone(),
                 artifact_digest: req.artifact_digest.clone(),
                 reason: None,
@@ -150,10 +156,11 @@ impl Engine {
             self.store.put_release(&req, &record)?;
             record
         };
-        let repo = match GitRepo::open(
+        let repo = match GitRepo::open_with_auth(
             &project.git_remote,
             &project.main_branch,
             &checkpoint.branch_ref,
+            project.git_bearer_token_env.as_deref(),
         ) {
             Ok(repo) => repo,
             Err(_) => {
@@ -176,11 +183,13 @@ impl Engine {
                 );
             }
         };
-        if preview_state != PreviewState::Ready
-            && !(existing.is_some()
-                && main == checkpoint.commit_sha
-                && main != req.expected_main_head)
-        {
+        let promotion_head = record
+            .merge_commit_sha
+            .as_deref()
+            .unwrap_or(&checkpoint.commit_sha);
+        let already_promoted =
+            existing.is_some() && main == promotion_head && main != req.expected_main_head;
+        if !already_promoted && preview_state != PreviewState::Ready {
             return self.update(
                 &req,
                 &mut record,
@@ -188,8 +197,6 @@ impl Engine {
                 Some("preview was superseded before Git promotion".into()),
             );
         }
-        let already_promoted =
-            existing.is_some() && main == checkpoint.commit_sha && main != req.expected_main_head;
         if !already_promoted && branch != checkpoint.commit_sha {
             return self.update(
                 &req,
@@ -198,15 +205,7 @@ impl Engine {
                 Some("Run branch moved after checkpoint validation".into()),
             );
         }
-        if main == checkpoint.commit_sha && main != req.expected_main_head && existing.is_none() {
-            return self.update(
-                &req,
-                &mut record,
-                ReleaseState::Held,
-                Some("main already moved before this release intent".into()),
-            );
-        }
-        if main != req.expected_main_head && main != checkpoint.commit_sha {
+        if !already_promoted && main != req.expected_main_head {
             return self.update(
                 &req,
                 &mut record,
@@ -214,33 +213,94 @@ impl Engine {
                 Some("main moved after release intent".into()),
             );
         }
-        if main == req.expected_main_head {
-            if !repo.is_descendant(&main, &checkpoint.commit_sha) {
+        let tree = repo.tree(&checkpoint.commit_sha)?;
+        if checkpoint
+            .tree_sha
+            .as_ref()
+            .is_some_and(|expected| expected != &tree)
+        {
+            return self.update(
+                &req,
+                &mut record,
+                ReleaseState::Held,
+                Some("validated tree differs from checkpoint source".into()),
+            );
+        }
+        if self
+            .deployer
+            .verify_checkpoint(project, &req.artifact_digest, &checkpoint.commit_sha, &tree)
+            .is_err()
+        {
+            return self.update(
+                &req,
+                &mut record,
+                ReleaseState::RetryableFailure,
+                Some("artifact provenance verification failed before Git promotion".into()),
+            );
+        }
+        if !already_promoted {
+            let merge = match repo.merge_checkpoint(
+                &req.expected_main_head,
+                &checkpoint.commit_sha,
+                &req.idempotency_key,
+            ) {
+                Ok(merge) => merge,
+                Err(_) => {
+                    return self.update(
+                        &req,
+                        &mut record,
+                        ReleaseState::Held,
+                        Some("checkpoint must integrate main before promotion".into()),
+                    );
+                }
+            };
+            if record
+                .merge_commit_sha
+                .as_ref()
+                .is_some_and(|prior| prior != &merge)
+            {
                 return self.update(
                     &req,
                     &mut record,
                     ReleaseState::Held,
-                    Some("checkpoint is not a fast-forward of main".into()),
+                    Some("stored merge identity differs".into()),
                 );
             }
-            if repo
-                .push_main(&checkpoint.commit_sha, &req.expected_main_head)
-                .is_err()
-            {
+            record.validated_tree_sha = Some(tree);
+            record.merge_commit_sha = Some(merge.clone());
+            // Persist before the remote write; retry can recognize a lost push response.
+            self.store.put_release(&req, &record)?;
+            let pushed = if project.atomic_git_http {
+                repo.push_main_checked(&merge, &req.expected_main_head, &checkpoint.commit_sha)
+            } else if checkpoint.tree_sha.is_some() {
+                Err("branch-first promotion requires an atomic Git HTTP source".into())
+            } else {
+                repo.push_main(&merge, &req.expected_main_head)
+            };
+            if pushed.is_err() {
                 match repo.refresh_heads() {
-                    Ok((observed, _)) if observed == checkpoint.commit_sha => {},
-                    Ok((observed, _)) if observed != req.expected_main_head => {
-                        return self.update(&req, &mut record, ReleaseState::Held, Some("main changed or Git policy blocked promotion".into()));
+                    Ok((observed, _)) if observed == merge => {}
+                    Ok(_) => {
+                        return self.update(
+                            &req,
+                            &mut record,
+                            ReleaseState::Held,
+                            Some("Git host rejected promotion or main changed".into()),
+                        );
                     }
-                    Ok(_) => return self.update(&req, &mut record, ReleaseState::Held,
-                        Some("Git host rejected direct promotion; check branch policy or permissions".into())),
-                    Err(_) => return self.update(&req, &mut record, ReleaseState::RetryableFailure,
-                        Some("push result uncertain and remote state unavailable".into())),
+                    Err(_) => {
+                        return self.update(
+                            &req,
+                            &mut record,
+                            ReleaseState::RetryableFailure,
+                            Some("push result uncertain and remote state unavailable".into()),
+                        );
+                    }
                 }
             }
         }
         self.update(&req, &mut record, ReleaseState::GitPromoted, None)?;
-        let (main_after, _) = match repo.refresh_heads() {
+        let (main_after, branch_after) = match repo.refresh_heads() {
             Ok(heads) => heads,
             Err(_) => {
                 return self.update(
@@ -251,7 +311,12 @@ impl Engine {
                 );
             }
         };
-        if main_after != checkpoint.commit_sha {
+        if main_after
+            != *record
+                .merge_commit_sha
+                .as_ref()
+                .unwrap_or(&checkpoint.commit_sha)
+        {
             return self.update(
                 &req,
                 &mut record,
@@ -259,7 +324,26 @@ impl Engine {
                 Some("main changed before deployment".into()),
             );
         }
-        if self.deployer.deploy(project, &req.artifact_digest).is_err() {
+        if branch_after != checkpoint.commit_sha {
+            return self.update(
+                &req,
+                &mut record,
+                ReleaseState::Held,
+                Some(
+                    "Run branch changed during Git promotion; reconcile accepted checkpoint".into(),
+                ),
+            );
+        }
+        if self
+            .deployer
+            .deploy_checkpoint(
+                project,
+                &req.artifact_digest,
+                &checkpoint.commit_sha,
+                record.validated_tree_sha.as_deref().unwrap_or(""),
+            )
+            .is_err()
+        {
             return self.update(
                 &req,
                 &mut record,
@@ -290,6 +374,20 @@ impl Engine {
             .config
             .project(&checkpoint.tenant_id, &checkpoint.project_id)
             .ok_or("tenant/project is not configured for promotion")?;
+        if project.docker_compose.is_some()
+            && (checkpoint.expected_main_head.as_deref() != Some(req.expected_main_head.as_str())
+                || checkpoint
+                    .tree_sha
+                    .as_deref()
+                    .is_none_or(|tree| !valid_sha(tree))
+                || checkpoint.artifact_digest.as_deref() != Some(req.artifact_digest.as_str())
+                || checkpoint.build_id.as_deref().is_none_or(str::is_empty))
+        {
+            return Err(
+                "local promotion requires signed tree, expected main, artifact and build identity"
+                    .into(),
+            );
+        }
         if checkpoint.branch_ref == format!("refs/heads/{}", project.main_branch) {
             return Err("Run branch cannot be main".into());
         }

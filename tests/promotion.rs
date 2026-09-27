@@ -79,8 +79,22 @@ impl Fixture {
 struct MockDeployer {
     calls: Arc<AtomicUsize>,
     fail_first: bool,
+    verify_failure: bool,
 }
 impl Deployer for MockDeployer {
+    fn verify_checkpoint(
+        &self,
+        _: &ProjectConfig,
+        _: &str,
+        _: &str,
+        _: &str,
+    ) -> Result<(), String> {
+        if self.verify_failure {
+            Err("invalid provenance".into())
+        } else {
+            Ok(())
+        }
+    }
     fn deploy(&self, _: &ProjectConfig, _: &str) -> Result<(), String> {
         let number = self.calls.fetch_add(1, Ordering::SeqCst);
         if self.fail_first && number == 0 {
@@ -92,15 +106,25 @@ impl Deployer for MockDeployer {
 }
 
 fn setup(f: &Fixture, fail_first: bool) -> (Engine, ReleaseRequest, Arc<AtomicUsize>) {
+    setup_with_verification(f, fail_first, false)
+}
+fn setup_with_verification(
+    f: &Fixture,
+    fail_first: bool,
+    verify_failure: bool,
+) -> (Engine, ReleaseRequest, Arc<AtomicUsize>) {
     let digest = format!("us-docker.pkg.dev/t/p/app@sha256:{}", "a".repeat(64));
     let config = Config {
         projects: vec![ProjectConfig {
             tenant_id: "tenant".into(),
             project_id: "project".into(),
             git_remote: f.remote(),
+            atomic_git_http: false,
+            git_bearer_token_env: None,
             main_branch: "main".into(),
             required_checks: vec![vec!["cargo".into(), "test".into()]],
             allowed_image_prefix: "us-docker.pkg.dev/t/p/app".into(),
+            docker_compose: None,
             cloud_run: CloudRunConfig {
                 project: "target".into(),
                 region: "us-central1".into(),
@@ -146,6 +170,10 @@ fn setup(f: &Fixture, fail_first: bool) -> (Engine, ReleaseRequest, Arc<AtomicUs
         commit_sha: f.run.clone(),
         validation_id: "validation-1".into(),
         passed_checks: vec![vec!["cargo".into(), "test".into()]],
+        tree_sha: None,
+        expected_main_head: None,
+        artifact_digest: None,
+        build_id: None,
     };
     let payload = serde_json::to_vec(&checkpoint).unwrap();
     let key = vec![7u8; 32];
@@ -189,6 +217,7 @@ fn setup(f: &Fixture, fail_first: bool) -> (Engine, ReleaseRequest, Arc<AtomicUs
         Box::new(MockDeployer {
             calls: calls.clone(),
             fail_first,
+            verify_failure,
         }),
     );
     (engine, req, calls)
@@ -213,7 +242,14 @@ fn promotes_exact_reviewed_digest_and_is_idempotent() {
         engine.promote(req.clone()).unwrap().state,
         ReleaseState::Succeeded
     );
-    assert_eq!(f.main_head(), f.run);
+    assert_ne!(f.main_head(), f.run);
+    assert_eq!(
+        git(
+            &f.work(),
+            &["--git-dir", &f.remote(), "rev-parse", "main^{tree}"]
+        ),
+        git(&f.work(), &["rev-parse", &format!("{}^{{tree}}", f.run)])
+    );
     assert_eq!(engine.promote(req).unwrap().state, ReleaseState::Succeeded);
     assert_eq!(calls.load(Ordering::SeqCst), 1);
 }
@@ -226,7 +262,14 @@ fn resumes_after_deploy_failure_without_repush() {
         engine.promote(req.clone()).unwrap().state,
         ReleaseState::RetryableFailure
     );
-    assert_eq!(f.main_head(), f.run);
+    assert_ne!(f.main_head(), f.run);
+    assert_eq!(
+        git(
+            &f.work(),
+            &["--git-dir", &f.remote(), "rev-parse", "main^{tree}"]
+        ),
+        git(&f.work(), &["rev-parse", &format!("{}^{{tree}}", f.run)])
+    );
     assert_eq!(engine.promote(req).unwrap().state, ReleaseState::Succeeded);
     assert_eq!(calls.load(Ordering::SeqCst), 2);
     let store = Store::open(f.temp.path().join("release.db")).unwrap();
@@ -318,7 +361,7 @@ fn holds_when_host_policy_rejects_direct_main_update() {
 }
 
 #[test]
-fn finishes_accepted_release_after_run_branch_moves_post_cas() {
+fn holds_deployment_when_run_branch_moves_post_cas() {
     let f = Fixture::new();
     let (engine, req, calls) = setup(&f, true);
     std::fs::write(f.work().join("file"), "follow-up work\n").unwrap();
@@ -337,9 +380,16 @@ fn finishes_accepted_release_after_run_branch_moves_post_cas() {
     }
     assert_eq!(
         engine.promote(req.clone()).unwrap().state,
-        ReleaseState::RetryableFailure
+        ReleaseState::Held
     );
-    assert_eq!(f.main_head(), f.run);
+    assert_ne!(f.main_head(), f.run);
+    assert_eq!(
+        git(
+            &f.work(),
+            &["--git-dir", &f.remote(), "rev-parse", "main^{tree}"]
+        ),
+        git(&f.work(), &["rev-parse", &format!("{}^{{tree}}", f.run)])
+    );
     assert_eq!(
         git(
             &f.work(),
@@ -349,6 +399,80 @@ fn finishes_accepted_release_after_run_branch_moves_post_cas() {
         .next(),
         Some(next.as_str())
     );
-    assert_eq!(engine.promote(req).unwrap().state, ReleaseState::Succeeded);
-    assert_eq!(calls.load(Ordering::SeqCst), 2);
+    assert_eq!(engine.promote(req).unwrap().state, ReleaseState::Held);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn signed_tree_mismatch_holds_without_promotion() {
+    let f = Fixture::new();
+    let (engine, mut req, calls) = setup(&f, false);
+    let mut checkpoint: Checkpoint =
+        serde_json::from_slice(&STANDARD.decode(&req.checkpoint_payload_b64).unwrap()).unwrap();
+    checkpoint.tree_sha = Some("a".repeat(40));
+    let payload = serde_json::to_vec(&checkpoint).unwrap();
+    req.checkpoint_payload_b64 = STANDARD.encode(&payload);
+    req.checkpoint_signature_hex = checkpoint_signature(&payload, &[7u8; 32]);
+    assert_eq!(engine.promote(req).unwrap().state, ReleaseState::Held);
+    assert_eq!(f.main_head(), f.main);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn merge_record_and_events_keep_built_commit_and_digest() {
+    let f = Fixture::new();
+    let (engine, req, _) = setup(&f, false);
+    let result = engine.promote(req.clone()).unwrap();
+    assert_eq!(result.commit_sha, f.run);
+    assert_eq!(result.artifact_digest, req.artifact_digest);
+    assert_eq!(
+        result.merge_commit_sha.as_deref(),
+        Some(f.main_head().as_str())
+    );
+    assert_eq!(result.expected_main_head.as_deref(), Some(f.main.as_str()));
+    assert_ne!(result.merge_commit_sha.as_deref(), Some(f.run.as_str()));
+    let parents = git(
+        &f.work(),
+        &[
+            "--git-dir",
+            &f.remote(),
+            "rev-list",
+            "--parents",
+            "-1",
+            "main",
+        ],
+    );
+    assert_eq!(
+        parents.split_whitespace().collect::<Vec<_>>(),
+        [f.main_head(), f.main, f.run]
+            .iter()
+            .map(String::as_str)
+            .collect::<Vec<_>>()
+    );
+}
+
+#[test]
+fn holds_when_checkpoint_has_not_integrated_expected_main() {
+    let f = Fixture::new();
+    let (engine, mut req, calls) = setup(&f, false);
+    git(&f.work(), &["checkout", "main"]);
+    std::fs::write(f.work().join("separate"), "main change").unwrap();
+    git(&f.work(), &["add", "separate"]);
+    git(&f.work(), &["commit", "-m", "main change"]);
+    git(&f.work(), &["push", "origin", "main"]);
+    req.expected_main_head = f.main_head();
+    assert_eq!(engine.promote(req).unwrap().state, ReleaseState::Held);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn artifact_provenance_is_checked_before_git_write() {
+    let f = Fixture::new();
+    let (engine, req, calls) = setup_with_verification(&f, false, true);
+    assert_eq!(
+        engine.promote(req).unwrap().state,
+        ReleaseState::RetryableFailure
+    );
+    assert_eq!(f.main_head(), f.main);
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
 }

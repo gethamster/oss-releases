@@ -1,5 +1,7 @@
+pub mod atomic_git;
 pub mod attest;
 pub mod cloudrun;
+pub mod compose;
 pub mod config;
 pub mod engine;
 pub mod git;

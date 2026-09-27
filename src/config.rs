@@ -11,14 +11,21 @@ pub struct ProjectConfig {
     pub tenant_id: String,
     pub project_id: String,
     pub git_remote: String,
+    #[serde(default)]
+    pub atomic_git_http: bool,
+    #[serde(default)]
+    pub git_bearer_token_env: Option<String>,
     #[serde(default = "default_main")]
     pub main_branch: String,
     pub required_checks: Vec<Vec<String>>,
     pub allowed_image_prefix: String,
+    #[serde(default)]
     pub cloud_run: CloudRunConfig,
+    #[serde(default)]
+    pub docker_compose: Option<DockerComposeConfig>,
 }
 
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct CloudRunConfig {
     pub project: String,
     pub region: String,
@@ -29,6 +36,29 @@ pub struct CloudRunConfig {
     pub runtime_service_account: String,
     pub preview_runtime_service_account: String,
     pub health_url: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DockerComposeConfig {
+    pub daemon_url: String,
+    pub project_name: String,
+    pub service: String,
+    pub port: u16,
+    pub preview_port: u16,
+    pub container_port: u16,
+    pub health_host: String,
+    pub preview_url: String,
+    pub health_path: String,
+    #[serde(default)]
+    pub volume_name: Option<String>,
+}
+
+fn safe_name(value: &str) -> bool {
+    !value.is_empty()
+        && value.len() <= 63
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
 fn default_main() -> String {
@@ -42,6 +72,8 @@ impl Config {
             return Err("at least one project is required".into());
         }
         let mut seen = HashSet::new();
+        let mut docker_projects = HashSet::new();
+        let mut docker_ports = HashSet::new();
         for project in &result.projects {
             if !seen.insert((&project.tenant_id, &project.project_id)) {
                 return Err("duplicate tenant/project mapping".into());
@@ -57,6 +89,20 @@ impl Config {
                         .into(),
                 );
             }
+            if project.atomic_git_http
+                && !(project.git_remote.starts_with("http://")
+                    || project.git_remote.starts_with("https://"))
+            {
+                return Err("atomic Git promotion requires a smart HTTP remote".into());
+            }
+            if project.git_bearer_token_env.as_ref().is_some_and(|name| {
+                name.is_empty()
+                    || !name
+                        .bytes()
+                        .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            }) {
+                return Err("invalid Git token environment name".into());
+            }
             if project.git_remote.starts_with('-') {
                 return Err("Git remote cannot begin with an option".into());
             }
@@ -69,6 +115,53 @@ impl Config {
                 {
                     return Err("Git remote must not embed credentials, query, or fragment".into());
                 }
+            }
+            if let Some(target) = &project.docker_compose {
+                if !docker_projects.insert((&target.daemon_url, &target.project_name))
+                    || !docker_ports.insert((&target.daemon_url, target.port))
+                    || !docker_ports.insert((&target.daemon_url, target.preview_port))
+                {
+                    return Err(
+                        "Docker project names and ports must be exclusive per daemon".into(),
+                    );
+                }
+                let preview = url::Url::parse(&target.preview_url)?;
+                if preview.scheme() != "http"
+                    || !matches!(preview.host_str(), Some("localhost" | "127.0.0.1"))
+                    || !preview.username().is_empty()
+                    || preview.password().is_some()
+                    || preview.query().is_some()
+                    || preview.fragment().is_some()
+                    || preview.path() != "/"
+                {
+                    return Err("local preview_url must be a loopback HTTP origin".into());
+                }
+                let daemon = url::Url::parse(&target.daemon_url)?;
+                if daemon.scheme() != "tcp"
+                    || daemon.host_str().is_none()
+                    || daemon.port().is_none()
+                    || !daemon.username().is_empty()
+                    || daemon.password().is_some()
+                    || daemon.query().is_some()
+                    || daemon.fragment().is_some()
+                    || !safe_name(&target.project_name)
+                    || !safe_name(&target.service)
+                    || !safe_name(&target.health_host)
+                    || target.port == 0
+                    || target.preview_port == 0
+                    || target.container_port == 0
+                    || target.port == target.preview_port
+                    || !target.health_path.starts_with('/')
+                    || target.health_path.contains(['?', '#', '\n', '\r'])
+                    || target
+                        .volume_name
+                        .as_ref()
+                        .is_some_and(|name| !safe_name(name))
+                    || !project.cloud_run.project.is_empty()
+                {
+                    return Err("invalid or ambiguous Docker Compose target".into());
+                }
+                continue;
             }
             if !project.cloud_run.health_url.starts_with("https://") {
                 return Err("Cloud Run health_url must use HTTPS".into());
@@ -111,6 +204,24 @@ mod tests {
         assert!(Config::load(&path).is_err());
         config.projects.pop();
         config.projects[0].git_remote = "https://user:token@git.example.com/repo.git".into();
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(Config::load(&path).is_err());
+    }
+    #[test]
+    fn docker_target_needs_no_gcp_and_rejects_hostglobal_or_ambiguous_target() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config.json");
+        let mut config: serde_json::Value =
+            serde_json::from_str(include_str!("../config.example.json")).unwrap();
+        config["projects"][0]
+            .as_object_mut()
+            .unwrap()
+            .remove("cloud_run");
+        config["projects"][0]["docker_compose"] = serde_json::json!({"daemon_url":"tcp://sandbox-docker:2375","project_name":"local-hello","service":"app","port":17420,"preview_port":17430,"container_port":8080,"health_host":"sandbox-docker","preview_url":"http://localhost:17430","health_path":"/health"});
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(Config::load(&path).is_ok());
+        config["projects"][0]["docker_compose"]["daemon_url"] =
+            serde_json::json!("unix:///var/run/docker.sock");
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(Config::load(&path).is_err());
     }

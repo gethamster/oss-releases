@@ -216,6 +216,9 @@ impl Store {
                     commit_sha: record.commit_sha.clone(),
                     artifact_digest: record.artifact_digest.clone(),
                     payload: ReleaseEventPayload {
+                        validated_tree_sha: record.validated_tree_sha.clone(),
+                        expected_main_head: record.expected_main_head.clone(),
+                        merge_commit_sha: record.merge_commit_sha.clone(),
                         branch_ref: record.branch_ref.clone(),
                         commit_sha: record.commit_sha.clone(),
                         artifact_digest: record.artifact_digest.clone(),
@@ -310,6 +313,82 @@ impl Store {
             params![record.preview_id, serde_json::to_string(record)?],
         )?;
         Ok(())
+    }
+
+    pub fn has_other_active_preview_run(
+        &self,
+        tenant: &str,
+        project: &str,
+        run: &str,
+    ) -> Result<bool, Box<dyn Error>> {
+        let mut stmt = self.conn.prepare("SELECT record_json FROM previews")?;
+        for row in stmt.query_map([], |row| row.get::<_, String>(0))? {
+            let preview: PreviewRecord = serde_json::from_str(&row?)?;
+            if preview.tenant_id == tenant
+                && preview.project_id == project
+                && preview.run_id != run
+                && matches!(
+                    preview.state,
+                    PreviewState::Ready | PreviewState::Deploying | PreviewState::RetryableFailure
+                )
+            {
+                let released: bool = self.conn.query_row("SELECT EXISTS(SELECT 1 FROM releases WHERE json_extract(record_json,'$.tenant_id')=?1 AND json_extract(record_json,'$.project_id')=?2 AND json_extract(record_json,'$.run_id')=?3 AND json_extract(record_json,'$.state')='succeeded')", params![tenant,project,preview.run_id], |row|row.get(0))?;
+                if !released {
+                    return Ok(true);
+                }
+            }
+        }
+        Ok(false)
+    }
+
+    pub fn hold_other_project_previews(
+        &self,
+        tenant: &str,
+        project: &str,
+        active_id: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        self.conn.execute_batch("BEGIN IMMEDIATE")?;
+        let result = (|| -> Result<(), Box<dyn Error>> {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT preview_id, record_json FROM previews")?;
+            let rows = stmt.query_map([], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?;
+            let mut updates = Vec::new();
+            for row in rows {
+                let (id, json) = row?;
+                let mut record: PreviewRecord = serde_json::from_str(&json)?;
+                if id != active_id
+                    && record.tenant_id == tenant
+                    && record.project_id == project
+                    && record.state == PreviewState::Ready
+                {
+                    record.state = PreviewState::Held;
+                    record.reason = Some("superseded by a newer project preview".into());
+                    record.updated_at = chrono::Utc::now().to_rfc3339();
+                    updates.push((id, serde_json::to_string(&record)?));
+                }
+            }
+            drop(stmt);
+            for (id, json) in updates {
+                self.conn.execute(
+                    "UPDATE previews SET record_json=?2 WHERE preview_id=?1",
+                    params![id, json],
+                )?;
+            }
+            Ok(())
+        })();
+        match result {
+            Ok(()) => {
+                self.conn.execute_batch("COMMIT")?;
+                Ok(())
+            }
+            Err(err) => {
+                let _ = self.conn.execute_batch("ROLLBACK");
+                Err(err)
+            }
+        }
     }
 
     pub fn hold_other_previews(
@@ -407,6 +486,9 @@ mod tests {
                         preview_id: "preview".into(),
                         actor_id: "actor".into(),
                         state: ReleaseState::Pending,
+                        validated_tree_sha: None,
+                        expected_main_head: None,
+                        merge_commit_sha: None,
                         commit_sha: "b".repeat(40),
                         artifact_digest: "digest".into(),
                         reason: None,
@@ -496,6 +578,9 @@ mod tests {
             preview_id: "preview".into(),
             actor_id: "actor".into(),
             state: ReleaseState::Pending,
+            validated_tree_sha: None,
+            expected_main_head: None,
+            merge_commit_sha: None,
             commit_sha: "b".repeat(40),
             artifact_digest: "digest".into(),
             reason: None,
@@ -614,6 +699,9 @@ mod tests {
             preview_id: "preview".into(),
             actor_id: "actor".into(),
             state: ReleaseState::Pending,
+            validated_tree_sha: None,
+            expected_main_head: None,
+            merge_commit_sha: None,
             commit_sha: "b".repeat(40),
             artifact_digest: "digest".into(),
             reason: None,
