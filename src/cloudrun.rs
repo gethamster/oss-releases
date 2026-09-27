@@ -3,6 +3,24 @@ use std::{process::Command, time::Duration};
 
 pub trait Deployer: Send + Sync {
     fn deploy(&self, project: &ProjectConfig, digest: &str) -> Result<(), String>;
+    fn verify_checkpoint(
+        &self,
+        _project: &ProjectConfig,
+        _digest: &str,
+        _commit: &str,
+        _tree: &str,
+    ) -> Result<(), String> {
+        Ok(())
+    }
+    fn deploy_checkpoint(
+        &self,
+        project: &ProjectConfig,
+        digest: &str,
+        _commit: &str,
+        _tree: &str,
+    ) -> Result<(), String> {
+        self.deploy(project, digest)
+    }
 }
 
 pub struct GcloudDeployer;

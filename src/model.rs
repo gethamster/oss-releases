@@ -11,6 +11,14 @@ pub struct Checkpoint {
     pub commit_sha: String,
     pub validation_id: String,
     pub passed_checks: Vec<Vec<String>>,
+    #[serde(default)]
+    pub tree_sha: Option<String>,
+    #[serde(default)]
+    pub expected_main_head: Option<String>,
+    #[serde(default)]
+    pub artifact_digest: Option<String>,
+    #[serde(default)]
+    pub build_id: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -67,6 +75,12 @@ pub struct ReleaseRecord {
     pub preview_id: String,
     pub actor_id: String,
     pub state: ReleaseState,
+    #[serde(default)]
+    pub validated_tree_sha: Option<String>,
+    #[serde(default)]
+    pub expected_main_head: Option<String>,
+    #[serde(default)]
+    pub merge_commit_sha: Option<String>,
     pub commit_sha: String,
     pub artifact_digest: String,
     pub reason: Option<String>,
@@ -94,6 +108,12 @@ pub struct ReleaseEvent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ReleaseEventPayload {
+    #[serde(default)]
+    pub validated_tree_sha: Option<String>,
+    #[serde(default)]
+    pub expected_main_head: Option<String>,
+    #[serde(default)]
+    pub merge_commit_sha: Option<String>,
     pub branch_ref: String,
     pub commit_sha: String,
     pub artifact_digest: String,

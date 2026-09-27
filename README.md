@@ -1,6 +1,6 @@
-# Releases
+# Release
 
-Releases promotes a reviewed Run checkpoint without creating a pull request or waiting for a GitHub push workflow. It accepts a Horde-signed validation checkpoint and an Adam-signed acceptance, checks the matching preview built by this service, moves `main` only when the expected old commit still owns it, and deploys that exact OCI digest to Cloud Run.
+Releases promotes a reviewed Run checkpoint without creating a pull request or waiting for a GitHub push workflow. It accepts a Horde-signed validation checkpoint and an Adam-signed acceptance, checks the matching preview, creates a merge commit whose tree exactly matches the validated branch, moves `main` only when its expected head still owns it, and deploys the reviewed OCI digest. Local Docker Compose previews consume prebuilt artifacts; the existing Cloud Run preview builder remains available for compatibility.
 
 ```mermaid
 flowchart LR
@@ -16,7 +16,7 @@ The service uses the standard Git protocol for its configured remote. A WALGIT U
 
 ## Run locally
 
-Install Rust 1.98 or newer, Git, and the Google Cloud CLI. Copy `config.example.json` to a private path and edit its project mapping. Set `RELEASES_CONFIG`, `RELEASES_DB`, `RELEASES_API_TOKEN` (at least 32 bytes), `RELEASES_HORDE_ATTESTATION_KEY` (base64 of the shared 32-byte Horde checkpoint key), and `RELEASES_ADAM_ACCEPTANCE_KEY` (base64 of the separate 32-byte Adam acceptance key). Use `cargo run -- serve`; the default listener is `127.0.0.1:8082`, and `/healthz` returns 200. Set `RELEASES_BIND=0.0.0.0:8082` only behind an authenticated service boundary.
+Install Rust 1.98 or newer and Git. Docker Compose targets require the Docker CLI with its Compose plugin; Cloud Run targets require the Google Cloud CLI. Copy `config.example.json` to a private path and edit its project mapping. Set `RELEASES_CONFIG`, `RELEASES_DB`, `RELEASES_API_TOKEN` (at least 32 bytes), `RELEASES_HORDE_ATTESTATION_KEY` (base64 of the shared 32-byte Horde checkpoint key), and `RELEASES_ADAM_ACCEPTANCE_KEY` (base64 of the separate 32-byte Adam acceptance key). Use `cargo run -- serve`; the default listener is `127.0.0.1:8082`, and `/healthz` returns 200. Set `RELEASES_BIND=0.0.0.0:8082` only behind an authenticated service boundary.
 
 The Cloud Run project, region, service, image repository prefix, build identity, deploy identity, and Git remote come from operator-owned configuration. Clients cannot select arbitrary targets. `gcloud` uses service account impersonation; the runtime identity needs permission to impersonate the configured identities. The target application's health endpoint must use HTTPS.
 
@@ -43,7 +43,7 @@ The Adam acceptance is a separate signed JSON payload with the same tenant, proj
 
 The response and `GET /v1/releases/{idempotency_key}?tenant_id=<tenant>&project_id=<project>` return schema version 1, tenant/project/Thread/Brief/Run/branch/validation/preview IDs, accepting actor ID, state, accepted commit and digest, update time, and any hold or retry reason. Idempotency and status lookup are scoped by tenant and project; the same caller key may be used in another project without collision. Mutating and status routes require `Authorization: Bearer <RELEASES_API_TOKEN>`. Keep this token only in the trusted Adam backend; public clients and Signals do not receive it. Use the same idempotency key when retrying an uncertain response; a changed request under that key is rejected. `held` means the Run or `main` changed, the update cannot fast-forward, or policy blocked promotion. `retryable_failure` means an external operation failed and the same request may be retried. A release is `succeeded` only after Cloud Run reports the exact ready revision and image, all traffic targets that revision, and the service's HTTPS health URL succeeds.
 
-The Git update uses an old-SHA lease after verifying ancestry. That makes the expected-head comparison atomic while guaranteeing that the update is a fast-forward. A source host that requires PR-only updates will reject the write; Releases does not bypass its policy. A completed Git update followed by deployment failure is retained as a retryable partial release. A Run branch moving after that Git update does not erase the accepted checkpoint or stop its deployment; a subsequent `main` move still requires operator reconciliation.
+The Git update uses an old-SHA lease after verifying ancestry. That makes the expected-head comparison atomic while guaranteeing that the update is a fast-forward. A source host that requires PR-only updates will reject the write; Releases does not bypass its policy. A completed Git update followed by deployment failure is retained as a retryable partial release. A Run branch or `main` moving during the Git update holds deployment for reconciliation. Git updates are not rolled back with force pushes. Branch-first sources use smart HTTP atomic receive-pack: one transaction asserts the unchanged Run ref and advances expected main to the merge commit. Sources without atomic support hold promotion. After this transaction, a subsequent branch or main change still holds deployment for reconciliation.
 
 ## Release events
 
@@ -56,7 +56,7 @@ The Releases service has no GitHub-triggered publish or deploy workflow. An oper
 ```sh
 cargo run --locked --bin release-image -- \
   --commit-sha "$(git rev-parse HEAD)" \
-  --version v0.1.1 \
+  --version v0.1.2 \
   --image us-central1-docker.pkg.dev/PROJECT/apps/releases \
   --project PROJECT \
   --location us-central1 \
@@ -71,3 +71,42 @@ The CLI requires a clean checkout whose HEAD and remote `main` both match `--com
 ## Validation and limits
 
 Run `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`, and `cargo test --locked`. Tests use temporary bare Git repositories and mock external writes. Cloud Run, GAR publication, and WALGIT live paths require separately configured infrastructure and have not been exercised by the local suite. Checkpoint and acceptance HMAC keys must be kept in their respective trusted runtimes; Releases only verifies them and has no signing command. Cloud Build previews and explicit self-publication require a Dockerfile at the validated checkpoint. SQLite and the in-process promotion lock require one active Releases replica in this version.
+
+## Docker Compose target
+
+A project chooses one deployment target. Omit `cloud_run` and set `docker_compose` for local operation:
+
+```json
+{
+  "tenant_id": "local",
+  "project_id": "hello",
+  "git_remote": "http://walgit:8080/local/hello.git",
+  "main_branch": "main",
+  "required_checks": [["cargo", "test", "--locked"]],
+  "allowed_image_prefix": "registry:5000/local/hello",
+  "docker_compose": {
+    "daemon_url": "tcp://sandbox-docker:2375",
+    "project_name": "local-hello",
+    "service": "app",
+    "port": 17420,
+    "preview_port": 17430,
+    "container_port": 8080,
+    "health_host": "sandbox-docker",
+    "preview_url": "http://localhost:17430",
+    "health_path": "/health",
+    "volume_name": null
+  }
+}
+```
+
+Build the local service image explicitly with `docker build --target local`, supplying `SOURCE_COMMIT` and `SOURCE_TREE` build arguments. This target contains the Rust executable, Git, and Docker/Compose, without the Google Cloud SDK or runtime compiler. Locked Cargo caches persist between builds. Unqualified Docker builds retain the existing Cloud image target.
+
+The daemon is installation-owned and private. Host-global Docker sockets are rejected. Its published application ports must be routed to loopback by the outer installation. `preview_url` is the public loopback origin shown in Discover; `health_host` is the private daemon hostname used for probes. `volume_name`, when present, mounts one Compose-scoped persistent volume at `/data`; previews use a separate volume. Configuration is operator-owned, so agents cannot select ports, mounts, or deployment targets. No GCP credentials are required.
+
+The signed checkpoint must include `tree_sha`, `expected_main_head`, `artifact_digest`, and `build_id` alongside the existing identity and checks. The builder labels the image with `org.opencontainers.image.revision` set to the built commit and `sh.horde.tree` set to the validated tree. Release pulls that immutable digest and verifies labels before deployment, then verifies the running container's actual image ID and application health. Neither preview nor promotion runs a build command.
+
+Initially, each local project has one stable preview slot. Another Run cannot replace that slot until its owner has successfully released. Later checkpoints on the same Run may replace it; older previews are held before deployment begins. Failure keeps the preview identity, digest, and feedback available for repair.
+
+Release records and event payloads add `validated_tree_sha`, `expected_main_head`, and `merge_commit_sha`. `commit_sha` always identifies the original built checkpoint. The deterministic two-parent merge commit preserves the validated tree and original artifact digest, and its identity is saved before the Git write so a lost response can be reconciled. A checkpoint must already include expected main as an ancestor; conflicts must be repaired and validated on the Run branch before promotion. Old records remain readable through optional added fields. New signed-tree promotion requires `atomic_git_http`; the smart HTTP server must advertise atomic and report-status support. `git_bearer_token_env` names a private token environment variable, consumed without putting its value in command arguments. Legacy checkpoints without a tree retain the previous Git CLI adapter, whose main-head lease cannot atomically assert the separate Run branch.
+
+Tests mock Docker and use temporary Git repositories. They verify that no Docker build command runs, incorrect source labels are rejected, merge trees match accepted checkpoints, moved heads and protected Git branches hold promotion, and deployment retries reuse the original digest and merge identity. Live Docker, WALGIT, and full-system acceptance are separate installation checks.

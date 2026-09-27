@@ -52,9 +52,12 @@ fn fixture() -> TestResult<Fixture> {
         tenant_id: "tenant-a".into(),
         project_id: "project-a".into(),
         git_remote: remote.to_string_lossy().into_owned(),
+        atomic_git_http: false,
+        git_bearer_token_env: None,
         main_branch: "main".into(),
         required_checks: vec![vec!["cargo".into(), "test".into()]],
         allowed_image_prefix: "us-docker.pkg.dev/example/builds/app".into(),
+        docker_compose: None,
         cloud_run: CloudRunConfig {
             project: "tenant-gcp".into(),
             region: "us-central1".into(),
@@ -77,6 +80,10 @@ fn fixture() -> TestResult<Fixture> {
         commit_sha,
         validation_id: "validation-1".into(),
         passed_checks: project.required_checks.clone(),
+        tree_sha: None,
+        expected_main_head: None,
+        artifact_digest: None,
+        build_id: None,
     };
     let store = Store::open(dir.path().join("releases.sqlite"))?;
     Ok(Fixture {
