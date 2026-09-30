@@ -1,0 +1,694 @@
+//! Durable GitHub interoperability. Import refs never promote WALGIT main.
+use crate::{
+    config::{Config, ProjectConfig},
+    model::{ReleaseRecord, ReleaseState},
+    store::Store,
+};
+use rusqlite::{Connection, params};
+use serde::{Deserialize, Serialize};
+use std::{error::Error, path::Path, process::Command};
+#[derive(Debug)]
+struct GitPolicyError;
+impl std::fmt::Display for GitPolicyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "Git repository policy rejected publication")
+    }
+}
+impl Error for GitPolicyError {}
+type Result<T> = std::result::Result<T, Box<dyn Error>>;
+
+thread_local! { static LEASE_SCOPE: std::cell::RefCell<Option<(String,String,String,String)>> = const { std::cell::RefCell::new(None) }; static LEASE_VALID: std::cell::RefCell<Option<std::sync::Arc<std::sync::atomic::AtomicBool>>> = const { std::cell::RefCell::new(None) }; }
+fn fence_connection(conn: &Connection) -> Result<()> {
+    let owned=LEASE_SCOPE.with(|scope|->Result<bool> { let scope=scope.borrow();let Some((_,tenant,project,owner))=scope.as_ref() else{return Ok(true)};Ok(conn.query_row("SELECT EXISTS(SELECT 1 FROM github_claims WHERE tenant=?1 AND project=?2 AND owner=?3 AND expires>?4)",params![tenant,project,owner,chrono::Utc::now().timestamp()],|r|r.get(0))?) })?;
+    if !owned {
+        return Err("project synchronization claim lost".into());
+    }
+    Ok(())
+}
+fn fence() -> Result<()> {
+    if LEASE_VALID.with(|v| {
+        v.borrow()
+            .as_ref()
+            .is_some_and(|v| !v.load(std::sync::atomic::Ordering::SeqCst))
+    }) {
+        return Err("project synchronization claim lost".into());
+    }
+    let path =
+        LEASE_SCOPE.with(|scope| scope.borrow().as_ref().map(|(path, _, _, _)| path.clone()));
+    if let Some(path) = path {
+        let conn = Connection::open(path)?;
+        conn.busy_timeout(std::time::Duration::from_secs(5))?;
+        fence_connection(&conn)?;
+    }
+    Ok(())
+}
+
+struct Lease {
+    stop: Option<std::sync::mpsc::Sender<()>>,
+    handle: Option<std::thread::JoinHandle<()>>,
+}
+impl Drop for Lease {
+    fn drop(&mut self) {
+        if let Some(stop) = self.stop.take() {
+            let _ = stop.send(());
+        }
+        if let Some(handle) = self.handle.take() {
+            let _ = handle.join();
+        }
+        LEASE_VALID.with(|v| *v.borrow_mut() = None);
+        LEASE_SCOPE.with(|v| *v.borrow_mut() = None);
+    }
+}
+fn renew(store: &Store, p: &ProjectConfig, owner: &str) -> Result<Lease> {
+    let path = store
+        .conn
+        .path()
+        .ok_or("sync requires persistent database")?
+        .to_owned();
+    let tenant = p.tenant_id.clone();
+    let project = p.project_id.clone();
+    let owner = owner.to_owned();
+    LEASE_SCOPE.with(|v| {
+        *v.borrow_mut() = Some((path.clone(), tenant.clone(), project.clone(), owner.clone()))
+    });
+    let valid = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let active = valid.clone();
+    LEASE_VALID.with(|v| *v.borrow_mut() = Some(valid));
+    let (stop, rx) = std::sync::mpsc::channel();
+    let handle = std::thread::spawn(move || {
+        loop {
+            if rx.recv_timeout(std::time::Duration::from_secs(15)).is_ok() {
+                break;
+            }
+            let now = chrono::Utc::now().timestamp();
+            let success=Store::open(&path).and_then(|s|Ok(s.conn.execute("UPDATE github_claims SET expires=?4 WHERE tenant=?1 AND project=?2 AND owner=?3 AND expires>?5",params![tenant,project,owner,now+120,now])? == 1)).unwrap_or(false);
+            if !success {
+                active.store(false, std::sync::atomic::Ordering::SeqCst);
+                break;
+            }
+        }
+    });
+    Ok(Lease {
+        stop: Some(stop),
+        handle: Some(handle),
+    })
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Observation {
+    pub source_ref: String,
+    pub commit_sha: String,
+    pub archived_ref: String,
+    pub present: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Publication {
+    pub release_id: String,
+    pub commit_sha: String,
+    pub state: String,
+    pub branch_published: bool,
+    pub tag_published: bool,
+    pub attempts: u32,
+    pub reason: Option<String>,
+}
+#[derive(Debug, Serialize)]
+pub struct SyncStatus {
+    pub schema_version: u32,
+    pub tenant_id: String,
+    pub project_id: String,
+    pub enabled: bool,
+    pub observations: Vec<Observation>,
+    pub publications: Vec<Publication>,
+}
+
+pub(crate) fn schema(conn: &Connection) -> Result<()> {
+    conn.execute_batch("CREATE TABLE IF NOT EXISTS github_connections (tenant TEXT NOT NULL, project TEXT NOT NULL, enabled INTEGER NOT NULL, PRIMARY KEY(tenant,project));
+    CREATE TABLE IF NOT EXISTS github_repository_identities (tenant TEXT NOT NULL,project TEXT NOT NULL,repository TEXT NOT NULL,base_branch TEXT NOT NULL,PRIMARY KEY(tenant,project));
+    CREATE TABLE IF NOT EXISTS github_observations (tenant TEXT NOT NULL,project TEXT NOT NULL,source TEXT NOT NULL,sha TEXT NOT NULL,archive TEXT NOT NULL,present INTEGER NOT NULL,PRIMARY KEY(tenant,project,source,sha));
+    CREATE TABLE IF NOT EXISTS github_publications (tenant TEXT NOT NULL,project TEXT NOT NULL,id TEXT NOT NULL,sha TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'pending',branch_done INTEGER NOT NULL DEFAULT 0,tag_done INTEGER NOT NULL DEFAULT 0,attempts INTEGER NOT NULL DEFAULT 0,reason TEXT,next_at INTEGER NOT NULL DEFAULT 0,PRIMARY KEY(tenant,project,id));
+    CREATE TABLE IF NOT EXISTS github_claims (tenant TEXT NOT NULL,project TEXT NOT NULL,owner TEXT NOT NULL,expires INTEGER NOT NULL,PRIMARY KEY(tenant,project));")?;
+    Ok(())
+}
+pub(crate) fn enqueue(conn: &Connection, record: &ReleaseRecord) -> Result<()> {
+    if record.state == ReleaseState::Succeeded {
+        let enabled: bool = conn.query_row("SELECT EXISTS(SELECT 1 FROM github_connections WHERE tenant=?1 AND project=?2 AND enabled=1)", params![record.tenant_id,record.project_id], |r| r.get(0))?;
+        if enabled {
+            conn.execute("INSERT OR IGNORE INTO github_publications(tenant,project,id,sha) VALUES(?1,?2,?3,?4)",params![record.tenant_id,record.project_id,release_id(record),record.merge_commit_sha.as_deref().unwrap_or(&record.commit_sha)])?;
+        }
+    }
+    Ok(())
+}
+pub fn release_id(record: &ReleaseRecord) -> String {
+    use sha2::{Digest, Sha256};
+    let mut h = Sha256::new();
+    for s in [
+        &record.tenant_id,
+        &record.project_id,
+        &record.idempotency_key,
+    ] {
+        h.update(s.as_bytes());
+        h.update([0]);
+    }
+    hex::encode(h.finalize())
+}
+pub fn configure(store: &Store, config: &Config) -> Result<()> {
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<()> {
+        store
+            .conn
+            .execute("UPDATE github_connections SET enabled=0", [])?;
+        for p in &config.projects {
+            if let Some(g) = &p.github {
+                use rusqlite::OptionalExtension;
+                let prior:Option<(String,String)>=store.conn.query_row("SELECT repository,base_branch FROM github_repository_identities WHERE tenant=?1 AND project=?2",params![p.tenant_id,p.project_id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+                if prior
+                    .as_ref()
+                    .is_some_and(|(repo, base)| repo != &g.repository || base != &g.base_branch)
+                {
+                    return Err(
+                        "GitHub connection identity change requires explicit migration".into(),
+                    );
+                }
+                store.conn.execute(
+                    "INSERT OR IGNORE INTO github_repository_identities VALUES(?1,?2,?3,?4)",
+                    params![p.tenant_id, p.project_id, g.repository, g.base_branch],
+                )?;
+            }
+            store.conn.execute("INSERT INTO github_connections VALUES(?1,?2,?3) ON CONFLICT(tenant,project) DO UPDATE SET enabled=excluded.enabled",params![p.tenant_id,p.project_id,p.github.as_ref().is_some_and(|g| g.enabled)])?;
+        }
+        Ok(())
+    })();
+    store
+        .conn
+        .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+    result
+}
+pub fn status(store: &Store, tenant: &str, project: &str) -> Result<SyncStatus> {
+    let mut q=store.conn.prepare("SELECT source,sha,archive,present FROM github_observations WHERE tenant=?1 AND project=?2 ORDER BY source,sha")?;
+    let observations = q
+        .query_map(params![tenant, project], |r| {
+            Ok(Observation {
+                source_ref: r.get(0)?,
+                commit_sha: r.get(1)?,
+                archived_ref: r.get(2)?,
+                present: r.get(3)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let mut q=store.conn.prepare("SELECT id,sha,state,branch_done,tag_done,attempts,reason FROM github_publications WHERE tenant=?1 AND project=?2 ORDER BY rowid")?;
+    let publications = q
+        .query_map(params![tenant, project], |r| {
+            Ok(Publication {
+                release_id: r.get(0)?,
+                commit_sha: r.get(1)?,
+                state: r.get(2)?,
+                branch_published: r.get(3)?,
+                tag_published: r.get(4)?,
+                attempts: r.get(5)?,
+                reason: r.get(6)?,
+            })
+        })?
+        .collect::<std::result::Result<Vec<_>, _>>()?;
+    let enabled=store.conn.query_row("SELECT EXISTS(SELECT 1 FROM github_connections WHERE tenant=?1 AND project=?2 AND enabled=1)",params![tenant,project],|r|r.get(0))?;
+    Ok(SyncStatus {
+        schema_version: 1,
+        tenant_id: tenant.into(),
+        project_id: project.into(),
+        enabled,
+        observations,
+        publications,
+    })
+}
+pub fn retry(store: &Store, tenant: &str, project: &str, id: &str) -> Result<()> {
+    if store.conn.execute("UPDATE github_publications SET state='pending',attempts=0,next_at=0,reason=NULL WHERE tenant=?1 AND project=?2 AND id=?3 AND state!='published'",params![tenant,project,id])? == 0 {return Err("publication not retryable or not found".into());}
+    Ok(())
+}
+fn git(dir: &Path, args: &[&str], token: Option<&str>) -> Result<String> {
+    fence()?;
+    use std::{
+        io::Read,
+        process::Stdio,
+        time::{Duration, Instant},
+    };
+    let mut output = tempfile::tempfile()?;
+    let mut diagnostics = tempfile::tempfile()?;
+    let mut c = Command::new("git");
+    c.current_dir(dir)
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "push.followTags=false",
+            "-c",
+            "credential.helper=",
+        ])
+        .args(args);
+    c.env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_SSH_COMMAND", "ssh -oBatchMode=yes -oConnectTimeout=10");
+    c.env_remove("GIT_CONFIG_PARAMETERS")
+        .env_remove("GIT_CONFIG")
+        .env_remove("GIT_CONFIG_COUNT");
+    if let Some(remote) = args.iter().find(|a| a.starts_with("https://github.com/")) {
+        use base64::Engine as _;
+        let name = token.ok_or("GitHub credential reference missing")?;
+        let secret = std::env::var(name).map_err(|_| "GitHub credential missing")?;
+        if secret.is_empty() || secret.contains(['\r', '\n']) {
+            return Err("invalid GitHub credential".into());
+        }
+        let encoded =
+            base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{secret}"));
+        c.env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", format!("http.{remote}.extraHeader"))
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Basic {encoded}"),
+            )
+            .env("GIT_CONFIG_KEY_1", "http.followRedirects")
+            .env("GIT_CONFIG_VALUE_1", "false");
+    } else if let Some(name) = token {
+        let secret = std::env::var(name).map_err(|_| "Git credential missing")?;
+        if secret.is_empty() || secret.contains(['\r', '\n']) {
+            return Err("invalid Git credential".into());
+        }
+        let remote = args
+            .iter()
+            .find(|a| a.starts_with("http://") || a.starts_with("https://"))
+            .ok_or("authenticated remote missing")?;
+        c.env("GIT_CONFIG_COUNT", "2")
+            .env("GIT_CONFIG_KEY_0", format!("http.{remote}.extraHeader"))
+            .env(
+                "GIT_CONFIG_VALUE_0",
+                format!("Authorization: Bearer {secret}"),
+            )
+            .env("GIT_CONFIG_KEY_1", "http.followRedirects")
+            .env("GIT_CONFIG_VALUE_1", "false");
+    }
+    c.env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null");
+    c.stdout(Stdio::from(output.try_clone()?))
+        .stderr(Stdio::from(diagnostics.try_clone()?));
+    let mut child = c.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                use std::io::{Seek, SeekFrom};
+                diagnostics.seek(SeekFrom::Start(0))?;
+                let mut detail = String::new();
+                diagnostics.take(64 * 1024).read_to_string(&mut detail)?;
+                if args.contains(&"push")
+                    && [
+                        "GH006",
+                        "GH013",
+                        "protected branch",
+                        "pre-receive hook declined",
+                        "hook declined",
+                    ]
+                    .iter()
+                    .any(|s| detail.contains(s))
+                {
+                    return Err(Box::new(GitPolicyError));
+                }
+                return Err("Git synchronization operation failed".into());
+            }
+            use std::io::{Seek, SeekFrom};
+            output.seek(SeekFrom::Start(0))?;
+            let mut text = String::new();
+            output
+                .take(16 * 1024 * 1024 + 1)
+                .read_to_string(&mut text)?;
+            if text.len() > 16 * 1024 * 1024 {
+                return Err("Git inventory response too large".into());
+            }
+            fence()?;
+            return Ok(text.trim().into());
+        }
+        if Instant::now() >= deadline {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("Git synchronization timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}
+
+fn heads(
+    dir: &Path,
+    remote: &str,
+    token: Option<&str>,
+    patterns: &[&str],
+) -> Result<Vec<(String, String)>> {
+    let mut args = vec!["ls-remote", remote];
+    args.extend_from_slice(patterns);
+    git(dir, &args, token)?
+        .lines()
+        .map(|l| {
+            let (sha, r) = l.split_once('\t').ok_or("invalid remote response")?;
+            if !crate::git::valid_sha(sha)
+                || sha.bytes().any(|b| b.is_ascii_uppercase())
+                || !Command::new("git")
+                    .args(["check-ref-format", r])
+                    .status()?
+                    .success()
+            {
+                return Err("invalid remote object".into());
+            }
+            Ok((r.into(), sha.into()))
+        })
+        .collect()
+}
+fn archive(source: &str, sha: &str) -> String {
+    use sha2::{Digest, Sha256};
+    format!(
+        "refs/heads/imports/github/{}/{}",
+        hex::encode(Sha256::digest(source)),
+        sha
+    )
+}
+fn import(store: &Store, p: &ProjectConfig, dir: &Path) -> Result<()> {
+    let g = p.github.as_ref().ok_or("missing GitHub config")?;
+    let remote = g.remote();
+    let mut refs = heads(dir, &remote, Some(&g.credential_env), &["refs/heads/*"])?;
+    let token = std::env::var(&g.credential_env)?;
+    refs.extend(open_pr_heads(
+        &format!("https://api.github.com/repos/{}/pulls", g.repository),
+        &token,
+    )?);
+    import_refs(store, p, dir, &remote, Some(&g.credential_env), &refs)
+}
+fn open_pr_heads(endpoint: &str, token: &str) -> Result<Vec<(String, String)>> {
+    let client = reqwest::blocking::Client::builder()
+        .timeout(std::time::Duration::from_secs(30))
+        .build()?;
+    let mut refs = Vec::new();
+    for page in 1.. {
+        let response = client
+            .get(format!("{endpoint}?state=open&per_page=100&page={page}"))
+            .header("User-Agent", "releases")
+            .bearer_auth(token)
+            .send()?
+            .error_for_status()?;
+        use std::io::Read;
+        let mut bytes = Vec::new();
+        response.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+        if bytes.len() > 1024 * 1024 {
+            return Err("GitHub inventory response too large".into());
+        }
+        let rows: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let rows = rows.as_array().ok_or("invalid GitHub PR response")?;
+        for r in rows {
+            let n = r["number"].as_u64().ok_or("invalid PR identity")?;
+            let sha = r["head"]["sha"].as_str().ok_or("missing PR head")?;
+            if !crate::git::valid_sha(sha) || sha.bytes().any(|b| b.is_ascii_uppercase()) {
+                return Err("invalid PR head".into());
+            }
+            refs.push((format!("refs/pull/{n}/head"), sha.into()));
+        }
+        if rows.len() < 100 {
+            break;
+        }
+    }
+    Ok(refs)
+}
+
+fn import_refs(
+    store: &Store,
+    p: &ProjectConfig,
+    dir: &Path,
+    remote: &str,
+    github_token: Option<&str>,
+    refs: &[(String, String)],
+) -> Result<()> {
+    let g = p.github.as_ref().ok_or("missing GitHub config")?;
+    // Mark disappearance only after a complete, successful remote inventory.
+    for (source, sha) in refs {
+        let archived = archive(source, sha);
+        let existing = heads(
+            dir,
+            &p.git_remote,
+            p.git_bearer_token_env.as_deref(),
+            &[&archived],
+        )?;
+        if existing.iter().any(|(_, s)| s == sha) {
+            continue;
+        }
+        if !existing.is_empty() {
+            return Err("immutable import ref conflict".into());
+        }
+        git(dir, &["fetch", "--no-tags", remote, sha], github_token)?;
+        git(
+            dir,
+            &["push", &p.git_remote, &format!("{sha}:{archived}")],
+            p.git_bearer_token_env.as_deref(),
+        )?;
+    }
+
+    if let Some((_, sha)) = refs
+        .iter()
+        .find(|(r, _)| r == &format!("refs/heads/{}", g.base_branch))
+    {
+        git(dir, &["fetch", "--no-tags", remote, sha], github_token)?;
+        let base = format!("refs/heads/upstreams/github/base/{}", g.base_branch);
+        let old = heads(
+            dir,
+            &p.git_remote,
+            p.git_bearer_token_env.as_deref(),
+            &[&base],
+        )?
+        .first()
+        .map(|(_, s)| s.clone())
+        .unwrap_or_default();
+        git(
+            dir,
+            &[
+                "push",
+                &format!("--force-with-lease={base}:{old}"),
+                &p.git_remote,
+                &format!("{sha}:{base}"),
+            ],
+            p.git_bearer_token_env.as_deref(),
+        )?;
+    } else {
+        let base = format!("refs/heads/upstreams/github/base/{}", g.base_branch);
+        if let Some((_, old)) = heads(
+            dir,
+            &p.git_remote,
+            p.git_bearer_token_env.as_deref(),
+            &[&base],
+        )?
+        .first()
+        {
+            git(
+                dir,
+                &[
+                    "push",
+                    &format!("--force-with-lease={base}:{old}"),
+                    &p.git_remote,
+                    &format!(":{base}"),
+                ],
+                p.git_bearer_token_env.as_deref(),
+            )?;
+        }
+    }
+    fence()?;
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<()> {
+        fence_connection(&store.conn)?;
+        store.conn.execute(
+            "UPDATE github_observations SET present=0 WHERE tenant=?1 AND project=?2",
+            params![p.tenant_id, p.project_id],
+        )?;
+        for (source, sha) in refs {
+            store.conn.execute("INSERT INTO github_observations VALUES(?1,?2,?3,?4,?5,1) ON CONFLICT(tenant,project,source,sha) DO UPDATE SET present=1",params![p.tenant_id,p.project_id,source,sha,archive(source,sha)])?;
+        }
+        Ok(())
+    })();
+    if result.is_ok() {
+        store.conn.execute_batch("COMMIT")?;
+    } else {
+        store.conn.execute_batch("ROLLBACK")?;
+    }
+    result?;
+    Ok(())
+}
+fn publish(p: &ProjectConfig, dir: &Path, job: &Publication) -> Result<(bool, bool, bool)> {
+    let g = p.github.as_ref().ok_or("missing GitHub config")?;
+    let remote = g.remote();
+    publish_remote(p, dir, job, &remote, Some(&g.credential_env))
+}
+fn publish_remote(
+    p: &ProjectConfig,
+    dir: &Path,
+    job: &Publication,
+    remote: &str,
+    github_token: Option<&str>,
+) -> Result<(bool, bool, bool)> {
+    let g = p.github.as_ref().ok_or("missing GitHub config")?;
+    let branch = format!("refs/heads/{}", g.base_branch);
+    let tag = format!("refs/tags/releases/{}", job.release_id);
+    git(
+        dir,
+        &["fetch", "--no-tags", &p.git_remote, &job.commit_sha],
+        p.git_bearer_token_env.as_deref(),
+    )?;
+    let refs = heads(dir, remote, github_token, &[&branch, &tag])?;
+    let tagged = refs.iter().find(|(r, _)| r == &tag).map(|(_, s)| s);
+    if tagged.is_some_and(|s| s != &job.commit_sha) {
+        return Ok((false, false, true));
+    }
+    let mut tag_done = tagged.is_some();
+    if !tag_done {
+        git(
+            dir,
+            &["push", remote, &format!("{}:{tag}", job.commit_sha)],
+            github_token,
+        )?;
+        tag_done = true;
+    }
+    let head = refs.iter().find(|(r, _)| r == &branch).map(|(_, s)| s);
+    if head.is_none() {
+        return Ok((false, tag_done, true));
+    }
+    if let Some(head) = head {
+        git(dir, &["fetch", "--no-tags", remote, head], github_token)?;
+        if head == &job.commit_sha
+            || git(
+                dir,
+                &["merge-base", "--is-ancestor", &job.commit_sha, head],
+                None,
+            )
+            .is_ok()
+        {
+            return Ok((true, tag_done, false));
+        }
+        if git(
+            dir,
+            &["merge-base", "--is-ancestor", head, &job.commit_sha],
+            None,
+        )
+        .is_err()
+        {
+            return Ok((false, tag_done, true));
+        }
+    }
+    git(
+        dir,
+        &["push", remote, &format!("{}:{branch}", job.commit_sha)],
+        github_token,
+    )?;
+    Ok((true, tag_done, false))
+}
+pub fn tick(store: &Store, config: &Config) -> Result<()> {
+    tick_with(
+        store,
+        config,
+        |p| p.github.as_ref().unwrap().remote(),
+        import,
+        publish,
+    )
+}
+fn tick_with<I, P, R>(
+    store: &Store,
+    config: &Config,
+    remote: R,
+    importer: I,
+    publisher: P,
+) -> Result<()>
+where
+    R: Fn(&ProjectConfig) -> String,
+    I: Fn(&Store, &ProjectConfig, &Path) -> Result<()>,
+    P: Fn(&ProjectConfig, &Path, &Publication) -> Result<(bool, bool, bool)>,
+{
+    for p in config
+        .projects
+        .iter()
+        .filter(|p| p.github.as_ref().is_some_and(|g| g.enabled))
+    {
+        let now = chrono::Utc::now().timestamp();
+        let identity = tempfile::tempdir()?;
+        let owner = identity.path().to_string_lossy().into_owned();
+        let claimed=store.conn.execute("INSERT INTO github_claims VALUES(?1,?2,?3,?4) ON CONFLICT(tenant,project) DO UPDATE SET owner=excluded.owner,expires=excluded.expires WHERE expires<?5",params![p.tenant_id,p.project_id,owner,now+120,now])?;
+        if claimed == 0 {
+            continue;
+        }
+        let lease = renew(store, p, &owner)?;
+        let result = (|| -> Result<()> {
+            let dir = tempfile::tempdir()?;
+            git(dir.path(), &["init", "--quiet"], None)?;
+            let imported = importer(store, p, dir.path());
+            for job in status(store, &p.tenant_id, &p.project_id)?.publications {
+                let now = chrono::Utc::now().timestamp();
+                let due:bool=store.conn.query_row("SELECT next_at<=?4 FROM github_publications WHERE tenant=?1 AND project=?2 AND id=?3",params![p.tenant_id,p.project_id,job.release_id,now],|r|r.get(0))?;
+                if !due || job.state == "published" || (job.attempts >= 8 && job.state != "held") {
+                    continue;
+                }
+                let (state, branch, tag, reason) = match publisher(p, dir.path(), &job) {
+                    Ok((b, t, h)) => (
+                        if h { "held" } else { "published" },
+                        b,
+                        t,
+                        if h {
+                            Some("GitHub ancestry or tag conflict")
+                        } else {
+                            None
+                        },
+                    ),
+                    Err(ref e) if e.downcast_ref::<GitPolicyError>().is_some() => (
+                        "held",
+                        job.branch_published,
+                        job.tag_published,
+                        Some("GitHub ancestry or tag conflict"),
+                    ),
+                    Err(_) => (
+                        "retryable_failure",
+                        job.branch_published,
+                        job.tag_published,
+                        Some(
+                            "GitHub publication failed; inspect repository protections and connectivity",
+                        ),
+                    ),
+                };
+                let g = p.github.as_ref().unwrap();
+                let tag_ref = format!("refs/tags/releases/{}", job.release_id);
+                let tag = tag
+                    || heads(
+                        dir.path(),
+                        &remote(p),
+                        if remote(p).starts_with("https://github.com/") {
+                            Some(&g.credential_env)
+                        } else {
+                            None
+                        },
+                        &[&tag_ref],
+                    )
+                    .is_ok_and(|refs| refs.iter().any(|(_, sha)| sha == &job.commit_sha));
+                fence()?;
+                store.conn.execute_batch("BEGIN IMMEDIATE")?;
+                if let Err(e) = fence_connection(&store.conn) {
+                    store.conn.execute_batch("ROLLBACK")?;
+                    return Err(e);
+                }
+                let updated=store.conn.execute("UPDATE github_publications SET state=?4,branch_done=?5,tag_done=?6,attempts=CASE WHEN ?4='held' THEN 0 ELSE attempts+1 END,reason=?7,next_at=?8 WHERE tenant=?1 AND project=?2 AND id=?3",params![p.tenant_id,p.project_id,job.release_id,state,branch,tag,reason,now+60*(1i64<<job.attempts.min(6))]);
+                store.conn.execute_batch(if updated.is_ok() {
+                    "COMMIT"
+                } else {
+                    "ROLLBACK"
+                })?;
+                updated?;
+            }
+            imported
+        })();
+        drop(lease);
+        store.conn.execute(
+            "DELETE FROM github_claims WHERE tenant=?1 AND project=?2 AND owner=?3",
+            params![p.tenant_id, p.project_id, owner],
+        )?;
+        if result.is_err() {
+            eprintln!("GitHub synchronization cycle failed for registered project");
+        }
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests;

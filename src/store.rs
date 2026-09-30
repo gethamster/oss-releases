@@ -7,7 +7,7 @@ use sha2::{Digest, Sha256};
 use std::{error::Error, path::Path};
 
 pub struct Store {
-    conn: Connection,
+    pub(crate) conn: Connection,
 }
 
 fn scoped_release_id(tenant: &str, project: &str, key: &str) -> String {
@@ -132,6 +132,7 @@ impl Store {
                 }
             }
         }
+        crate::sync::schema(&conn)?;
         Ok(Self { conn })
     }
 
@@ -234,6 +235,7 @@ impl Store {
                     params![event.event_id, scoped, event.tenant_id, event.project_id, serde_json::to_string(&event)?],
                 )?;
             }
+            crate::sync::enqueue(&self.conn, record)?;
             Ok(())
         })();
         match result {

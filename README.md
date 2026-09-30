@@ -114,3 +114,24 @@ Tests mock Docker and use temporary Git repositories. They verify that no Docker
 Operator configuration may bind the application environment with `docker_compose.runtime_env`, for example `{"TENANT_TOKENS_JSON":"SIGNALS_PREVIEW_TENANT_TOKENS_JSON", "DATABASE_PATH":"SIGNALS_PREVIEW_DATABASE_PATH"}`. Values come from those named private Release process environment variables, never from checkpoints or Git configuration. Only `TENANT_TOKENS_JSON`, `CLICKHOUSE_URL`, `DATABASE_PATH`, `LISTEN_ADDR`, and `PORT` are accepted as application keys. Missing values hold deployment before creating containers. The generated temporary Compose file has private permissions and is removed afterward. Use a separate preview volume and scoped preview tokens when testing stateful components such as Signals.
 
 Release also sets `IMAGE_DIGEST` to the reviewed full image reference and `BUILT_COMMIT` to the original built commit for runtime identity endpoints. Application environment mappings cannot override either value.
+
+## Optional GitHub interoperability
+
+Keep `git_remote` pointed at WALGIT and add a project connection only when needed:
+
+```json
+"github": {
+  "repository": "owner/repository",
+  "base_branch": "main",
+  "credential_env": "RELEASES_GITHUB_TOKEN",
+  "enabled": false
+}
+```
+
+The connection is disabled by default. An enabled connection requires its credential environment variable at startup. Use a repository-scoped credential with Git contents read/write and pull-request read access. Credentials stay in environment-backed HTTP headers. Changing a registered repository or base branch requires an explicit database/configuration migration; pending publication records cannot be silently retargeted.
+
+The serve worker polls every 60 seconds in its own thread. It archives all branch heads and open PR heads as `refs/heads/imports/github/<sha256(source-ref)>/<commit-sha>` and retains prior objects after rewrites or deletions. The reserved moving alias `refs/heads/upstreams/github/base/<base-branch>` follows the current GitHub base, including rewrites, and disappears when that base disappears. Import never advances WALGIT main or launches a Run. Horde consumes the alias at Run preparation boundaries.
+
+After deployment health succeeds, the same SQLite transaction that saves release success inserts a publication job. The worker publishes only the recorded release commit to the configured GitHub base and the immutable `refs/tags/releases/<release-id>` tag. It never forces GitHub refs or deploys imported commits. Publication preserves full ancestry. Divergent GitHub changes, conflicting tags, missing base branches, and branch-protection rejection hold publication without changing deployment success. Later descendant releases can resolve older held branch publication while retaining each original release tag. Transport failures use bounded exponential retries; authenticated manual retry resets the budget. Remote refs are inspected before retrying uncertain or partially successful writes.
+
+`GET /v1/sync?tenant_id=<tenant>&project_id=<project>` returns schema version 1, exact scope, enabled status, observations, and publications. `POST /v1/sync/<release-id>/retry` uses the same query scope and returns that status as JSON with HTTP 202. Both require the existing Releases bearer token and a registered exact tenant/project pair. This API is a trusted internal service boundary; Adam enforces end-user project authorization before proxying requests. Publication states are separate from release states: `pending`, `published`, `retryable_failure`, and `held`. Per-project database claims expire after 120 seconds, renew every 15 seconds, and fence Git operations and database commits against stale owners. The existing single active promotion-replica requirement remains.
