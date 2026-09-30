@@ -118,6 +118,7 @@ fn setup_with_verification(
         projects: vec![ProjectConfig {
             tenant_id: "tenant".into(),
             project_id: "project".into(),
+            github: None,
             git_remote: f.remote(),
             atomic_git_http: false,
             git_bearer_token_env: None,

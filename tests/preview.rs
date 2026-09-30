@@ -51,6 +51,7 @@ fn fixture() -> TestResult<Fixture> {
     let project = ProjectConfig {
         tenant_id: "tenant-a".into(),
         project_id: "project-a".into(),
+        github: None,
         git_remote: remote.to_string_lossy().into_owned(),
         atomic_git_http: false,
         git_bearer_token_env: None,

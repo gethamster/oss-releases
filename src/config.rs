@@ -16,6 +16,8 @@ pub struct ProjectConfig {
     pub project_id: String,
     pub git_remote: String,
     #[serde(default)]
+    pub github: Option<GitHubConfig>,
+    #[serde(default)]
     pub atomic_git_http: bool,
     #[serde(default)]
     pub git_bearer_token_env: Option<String>,
@@ -27,6 +29,58 @@ pub struct ProjectConfig {
     pub cloud_run: CloudRunConfig,
     #[serde(default)]
     pub docker_compose: Option<DockerComposeConfig>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct GitHubConfig {
+    pub repository: String,
+    pub base_branch: String,
+    pub credential_env: String,
+    #[serde(default)]
+    pub enabled: bool,
+}
+
+impl GitHubConfig {
+    pub fn remote(&self) -> String {
+        format!("https://github.com/{}.git", self.repository)
+    }
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        let parts: Vec<_> = self.repository.split('/').collect();
+        if parts.len() != 2
+            || parts.iter().any(|p| {
+                p.is_empty()
+                    || *p == "."
+                    || *p == ".."
+                    || !p
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+            })
+            || self.base_branch.starts_with(['-'])
+            || self.base_branch.starts_with("refs/")
+            || !crate::git::valid_ref(&format!("refs/heads/{}", self.base_branch))
+            || self.credential_env.is_empty()
+            || self
+                .credential_env
+                .as_bytes()
+                .first()
+                .is_some_and(u8::is_ascii_digit)
+            || !self
+                .credential_env
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+        {
+            return Err("invalid GitHub connection".into());
+        }
+        if self.enabled {
+            let token = std::env::var(&self.credential_env)
+                .map_err(|_| "enabled GitHub connection credential missing")?;
+            if token.is_empty() || token.contains(['\n', '\r']) {
+                return Err("invalid GitHub credential".into());
+            }
+        }
+        Ok(())
+    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -88,6 +142,9 @@ impl Config {
         let mut docker_projects = HashSet::new();
         let mut docker_ports = HashSet::new();
         for project in &result.projects {
+            if let Some(github) = &project.github {
+                github.validate()?;
+            }
             if !seen.insert((&project.tenant_id, &project.project_id)) {
                 return Err("duplicate tenant/project mapping".into());
             }
@@ -249,5 +306,65 @@ mod tests {
             serde_json::json!("unix:///var/run/docker.sock");
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(Config::load(&path).is_err());
+    }
+}
+
+#[cfg(test)]
+mod github_tests {
+    use super::*;
+    #[test]
+    fn validates_optional_connection_identity_without_inline_secrets() {
+        let good = GitHubConfig {
+            repository: "owner/repo".into(),
+            base_branch: "main".into(),
+            credential_env: "GITHUB_TOKEN".into(),
+            enabled: false,
+        };
+        assert!(good.validate().is_ok());
+        for repository in [
+            "https://github.com/owner/repo",
+            "owner/../repo",
+            "owner/token@repo",
+            "",
+        ] {
+            assert!(
+                GitHubConfig {
+                    repository: repository.into(),
+                    ..good.clone()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for base_branch in ["refs/heads/main", "-main", "main..next", "main\n"] {
+            assert!(
+                GitHubConfig {
+                    base_branch: base_branch.into(),
+                    ..good.clone()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        for credential_env in ["123TOKEN", "token", "TOKEN-NAME", ""] {
+            assert!(
+                GitHubConfig {
+                    credential_env: credential_env.into(),
+                    ..good.clone()
+                }
+                .validate()
+                .is_err()
+            );
+        }
+        assert!(serde_json::from_value::<GitHubConfig>(serde_json::json!({"repository":"owner/repo","base_branch":"main","credential_env":"TOKEN","token":"secret"})).is_err());
+        assert!(
+            GitHubConfig {
+                enabled: true,
+                credential_env: "ABSENT_RELEASES_GITHUB_TOKEN_FOR_TEST".into(),
+                ..good
+            }
+            .validate()
+            .is_err()
+        );
     }
 }

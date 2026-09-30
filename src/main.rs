@@ -32,6 +32,7 @@ struct AppState {
     engine: Arc<Mutex<Engine>>,
     token: String,
     db_path: String,
+    config: Config,
 }
 
 #[tokio::main]
@@ -47,6 +48,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     if acceptance_key.len() != 32 {
         return Err("RELEASES_ADAM_ACCEPTANCE_KEY must decode to 32 bytes".into());
     }
+    releases::sync::configure(&Store::open(&db_path)?, &config)?;
+    let sync_config = config.clone();
     let engine = Engine::new(
         config,
         Store::open(&db_path)?,
@@ -66,8 +69,33 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let state = AppState {
                 engine: Arc::new(Mutex::new(engine)),
                 token,
-                db_path,
+                db_path: db_path.clone(),
+                config: sync_config.clone(),
             };
+            for project in sync_config
+                .projects
+                .iter()
+                .filter(|p| p.github.as_ref().is_some_and(|g| g.enabled))
+            {
+                let worker_config = Config {
+                    projects: vec![project.clone()],
+                };
+                let worker_db = db_path.clone();
+                std::thread::spawn(move || {
+                    loop {
+                        let started = std::time::Instant::now();
+                        match Store::open(&worker_db)
+                            .and_then(|store| releases::sync::tick(&store, &worker_config))
+                        {
+                            Ok(()) => (),
+                            Err(_) => eprintln!("GitHub synchronization worker failed"),
+                        }
+                        std::thread::sleep(
+                            std::time::Duration::from_secs(60).saturating_sub(started.elapsed()),
+                        );
+                    }
+                });
+            }
             let app = Router::new()
                 .route("/healthz", get(|| async { StatusCode::OK }))
                 .route("/v1/releases", post(promote))
@@ -75,6 +103,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/v1/previews", post(preview))
                 .route("/v1/previews/{id}", get(preview_status))
                 .route("/v1/events", get(events))
+                .route("/v1/sync", get(sync_status))
+                .route("/v1/sync/{release_id}/retry", post(sync_retry))
                 .with_state(state);
             let bind: SocketAddr = std::env::var("RELEASES_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:8082".into())
@@ -199,4 +229,101 @@ async fn status(
 struct ReleaseScope {
     tenant_id: String,
     project_id: String,
+}
+
+fn sync_scope(
+    state: &AppState,
+    headers: &HeaderMap,
+    scope: &ReleaseScope,
+) -> Result<(), (StatusCode, String)> {
+    if !authorized(headers, &state.token) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    if state
+        .config
+        .project(&scope.tenant_id, &scope.project_id)
+        .is_none()
+    {
+        return Err((StatusCode::NOT_FOUND, "project not found".into()));
+    }
+    Ok(())
+}
+async fn sync_status(
+    State(state): State<AppState>,
+    Query(scope): Query<ReleaseScope>,
+    headers: HeaderMap,
+) -> Result<Json<releases::sync::SyncStatus>, (StatusCode, String)> {
+    sync_scope(&state, &headers, &scope)?;
+    Store::open(&state.db_path)
+        .and_then(|store| releases::sync::status(&store, &scope.tenant_id, &scope.project_id))
+        .map(Json)
+        .map_err(|_| {
+            (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "synchronization read failed".into(),
+            )
+        })
+}
+async fn sync_retry(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Query(scope): Query<ReleaseScope>,
+    headers: HeaderMap,
+) -> Result<(StatusCode, Json<releases::sync::SyncStatus>), (StatusCode, String)> {
+    sync_scope(&state, &headers, &scope)?;
+    Store::open(&state.db_path)
+        .and_then(|store| {
+            releases::sync::retry(&store, &scope.tenant_id, &scope.project_id, &id)?;
+            releases::sync::status(&store, &scope.tenant_id, &scope.project_id)
+        })
+        .map(|status| (StatusCode::ACCEPTED, Json(status)))
+        .map_err(|_| {
+            (
+                StatusCode::NOT_FOUND,
+                "publication not retryable or not found".into(),
+            )
+        })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn synchronization_requires_bearer_and_registered_exact_scope() {
+        let config: Config = serde_json::from_str(include_str!("../config.example.json")).unwrap();
+        let project = &config.projects[0];
+        let scope = ReleaseScope {
+            tenant_id: project.tenant_id.clone(),
+            project_id: project.project_id.clone(),
+        };
+        let state = AppState {
+            engine: Arc::new(Mutex::new(Engine::new(
+                config.clone(),
+                Store::open(":memory:").unwrap(),
+                vec![0; 32],
+                vec![0; 32],
+            ))),
+            token: "t".repeat(32),
+            db_path: ":memory:".into(),
+            config,
+        };
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            sync_scope(&state, &headers, &scope).unwrap_err().0,
+            StatusCode::UNAUTHORIZED
+        );
+        headers.insert(
+            "authorization",
+            format!("Bearer {}", state.token).parse().unwrap(),
+        );
+        assert!(sync_scope(&state, &headers, &scope).is_ok());
+        let unknown = ReleaseScope {
+            tenant_id: "other-tenant".into(),
+            project_id: scope.project_id,
+        };
+        assert_eq!(
+            sync_scope(&state, &headers, &unknown).unwrap_err().0,
+            StatusCode::NOT_FOUND
+        );
+    }
 }

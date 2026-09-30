@@ -105,6 +105,7 @@ impl Engine {
     }
 
     pub fn promote(&self, req: ReleaseRequest) -> Result<ReleaseRecord, Box<dyn Error>> {
+        crate::sync::configure(&self.store, &self.config)?;
         let checkpoint = attest::verify(
             &req.checkpoint_payload_b64,
             &req.checkpoint_signature_hex,
