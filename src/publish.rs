@@ -141,6 +141,9 @@ fn archive_exact_commit(source: &Path, commit: &str) -> Result<tempfile::TempDir
     Ok(dir)
 }
 
+// Resolved through Google Cloud CLI; pin the builder independently of the published image.
+const DOCKER_BUILDER: &str = "gcr.io/cloud-builders/docker@sha256:bbb3d633c5c2813b2ce5245852979e1d637768f4acfc504d8ece288f91e9b60f";
+
 pub fn publish(
     req: &PublishRequest,
     ops: &dyn PublishOperations,
@@ -281,11 +284,22 @@ pub fn publish(
     }
     let archive = archive_exact_commit(&req.source, &req.commit_sha)?;
     let tag = format!("{}:{candidate}", req.image);
+    // Keep the generated build configuration outside the exact source archive.
+    // BuildKit is required by this repository's Dockerfile cache mounts.
+    let mut build_config = tempfile::NamedTempFile::new()?;
+    serde_json::to_writer(
+        &mut build_config,
+        &serde_json::json!({
+            "steps": [{"name": DOCKER_BUILDER, "env": ["DOCKER_BUILDKIT=1"], "args": ["build", "--tag", tag, "."]}],
+            "images": [tag]
+        }),
+    )?;
+    build_config.flush()?;
     let build = ops.gcloud(&[
         "builds".into(),
         "submit".into(),
         archive.path().to_string_lossy().into_owned(),
-        format!("--tag={tag}"),
+        format!("--config={}", build_config.path().display()),
         common[0].clone(),
         format!("--region={}", req.location),
         format!("--service-account={}", req.builder_service_account),

@@ -51,6 +51,8 @@ Each release state change is written to the same SQLite transaction as its relea
 
 ## Publish the Releases image explicitly
 
+The native publisher submits an explicit Cloud Build configuration with a digest-pinned Docker builder and `DOCKER_BUILDKIT=1`, so the repository Dockerfile can use its cache mounts. The configuration lives outside the archived source; the candidate tag, image digest verification, explicit service accounts, and scoped source/log bucket remain part of the publisher contract.
+
 The Releases service has no GitHub-triggered publish or deploy workflow. An operator invokes the native CLI after the selected commit reaches `origin/main`. Configure a GAR Docker repository with **immutable tags** and the required Cloud Build and Artifact Registry permissions, then run:
 
 ```sh

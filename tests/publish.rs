@@ -84,10 +84,29 @@ impl PublishOperations for MockCloud {
                     git(worktree, &["commit", "-m", "new main"]);
                     git(worktree, &["push", "origin", "main"]);
                 }
-                let tag = args
+                assert!(!args.iter().any(|arg| arg.starts_with("--tag=")));
+                let config_path = args
                     .iter()
-                    .find_map(|arg| arg.strip_prefix("--tag="))
-                    .unwrap();
+                    .find_map(|arg| arg.strip_prefix("--config="))
+                    .expect("explicit build config required");
+                let config: Value =
+                    serde_json::from_slice(&std::fs::read(config_path).unwrap()).unwrap();
+                assert_eq!(config["steps"].as_array().unwrap().len(), 1);
+                let step = &config["steps"][0];
+                assert!(
+                    step["name"]
+                        .as_str()
+                        .unwrap()
+                        .starts_with("gcr.io/cloud-builders/docker@sha256:")
+                );
+                assert_eq!(step["env"], json!(["DOCKER_BUILDKIT=1"]));
+                let tag = config["images"][0].as_str().unwrap();
+                assert!(tag.starts_with("us-central1-docker.pkg.dev/p/apps/release:build-v0.1.0-"));
+                assert_eq!(step["args"], json!(["build", "--tag", tag, "."]));
+                assert!(args.iter().any(|arg| arg == "--project=p"));
+                assert!(args.iter().any(|arg| arg == "--region=us-central1"));
+                assert!(args.iter().any(|arg| arg
+                    == "--impersonate-service-account=submitter@p.iam.gserviceaccount.com"));
                 Ok(
                     json!({"status":"SUCCESS","id":"build-123","results":{"images":[
                     {"name":tag,
