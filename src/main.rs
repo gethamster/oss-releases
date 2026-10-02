@@ -50,12 +50,28 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     releases::sync::configure(&Store::open(&db_path)?, &config)?;
     let sync_config = config.clone();
-    let engine = Engine::new(
+    let mut engine = Engine::new(
         config,
         Store::open(&db_path)?,
         attestation_key,
         acceptance_key,
     );
+    match (
+        std::env::var("RELEASES_FOUNDRY_ACCEPTANCE_KEY").ok(),
+        std::env::var("RELEASES_FOUNDRY_PROJECTS_JSON").ok(),
+    ) {
+        (Some(key), Some(projects)) => {
+            let key = STANDARD.decode(key)?;
+            let projects: Vec<(String, String)> = serde_json::from_str(&projects)?;
+            engine = engine.with_foundry_acceptance(key, projects)?;
+        }
+        (None, None) => {}
+        _ => {
+            return Err(
+                "Foundry acceptance key and project scope must be configured together".into(),
+            );
+        }
+    }
     match cli.command {
         Command::Promote { request } => {
             let req = serde_json::from_slice(&std::fs::read(request)?)?;

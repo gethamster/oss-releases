@@ -6,6 +6,7 @@ use sha2::Sha256;
 type HmacSha256 = Hmac<Sha256>;
 const DOMAIN: &[u8] = b"horde-run-checkpoint-v1\0";
 const ACCEPTANCE_DOMAIN: &[u8] = b"adam-run-acceptance-v1\0";
+const FOUNDRY_ACCEPTANCE_DOMAIN: &[u8] = b"foundry-run-acceptance-v2\0";
 
 #[cfg(test)]
 fn sign(payload: &[u8], key: &[u8]) -> Result<String, Box<dyn std::error::Error>> {
@@ -45,10 +46,82 @@ pub fn verify_acceptance(
     serde_json::from_slice(&payload).map_err(|_| "invalid acceptance payload".into())
 }
 
+pub fn verify_foundry_acceptance(
+    payload_b64: &str,
+    signature: &str,
+    key: &[u8],
+    expected_main_head: &str,
+) -> Result<Acceptance, String> {
+    let payload = STANDARD
+        .decode(payload_b64)
+        .map_err(|_| "invalid Foundry acceptance base64")?;
+    if payload.len() > 1024 * 1024 {
+        return Err("Foundry acceptance is too large".into());
+    }
+    let signature = hex::decode(signature).map_err(|_| "invalid Foundry acceptance signature")?;
+    let mut mac = HmacSha256::new_from_slice(key).map_err(|_| "invalid Foundry signing key")?;
+    mac.update(FOUNDRY_ACCEPTANCE_DOMAIN);
+    mac.update(&payload);
+    mac.verify_slice(&signature)
+        .map_err(|_| "invalid Foundry acceptance signature")?;
+    let proof: serde_json::Value =
+        serde_json::from_slice(&payload).map_err(|_| "invalid Foundry acceptance payload")?;
+    let nonempty = |field: &str| {
+        proof[field]
+            .as_str()
+            .is_some_and(|s| !s.is_empty() && s.len() <= 128)
+    };
+    if proof["schema_version"] != 2
+        || proof["issuer"] != "foundry"
+        || !nonempty("organization_id")
+        || proof["policy_revision"].as_i64().is_none_or(|r| r <= 0)
+        || proof["expected_main_head"] != expected_main_head
+        || proof["approval_decisions"].as_array().is_none()
+    {
+        return Err(
+            "Foundry acceptance lacks required version, policy, or main-head bindings".into(),
+        );
+    }
+    let versions = proof["artifact_versions"]
+        .as_array()
+        .ok_or("Foundry artifact versions are missing")?;
+    if versions.is_empty()
+        || versions.iter().any(|v| {
+            v["documentId"].as_str().is_none_or(str::is_empty)
+                || v["checkpointId"].as_str().is_none_or(str::is_empty)
+                || v["version"].as_i64().is_none_or(|n| n < 1)
+        })
+    {
+        return Err("Foundry immutable artifact version bindings are invalid".into());
+    }
+    serde_json::from_value(proof).map_err(|_| "invalid Foundry acceptance core".into())
+}
+
 #[cfg(test)]
 mod tests {
     use super::sign;
     use hmac::Mac;
+
+    #[test]
+    fn foundry_proof_binds_issuer_main_and_immutable_versions() {
+        use base64::Engine;
+        let key = [7; 32];
+        let proof = serde_json::json!({"schema_version":2,"issuer":"foundry","organization_id":"org","policy_revision":5,
+            "expected_main_head":"main","artifact_versions":[{"documentId":"doc","checkpointId":"snapshot","version":1}],"approval_decisions":[],
+            "tenant_id":"tenant","project_id":"project","thread_id":"thread","brief_id":"brief","run_id":"run","branch_ref":"run/branch",
+            "commit_sha":"sha","validation_id":"validation","preview_id":"preview","artifact_digest":"digest","decision":"accept","actor_id":"person","accepted_at":"2026-10-02T00:00:00Z"});
+        let bytes = serde_json::to_vec(&proof).unwrap();
+        let payload = super::STANDARD.encode(&bytes);
+        let mut mac = super::HmacSha256::new_from_slice(&key).unwrap();
+        mac.update(super::FOUNDRY_ACCEPTANCE_DOMAIN);
+        mac.update(&bytes);
+        let signature = hex::encode(mac.finalize().into_bytes());
+        assert!(super::verify_foundry_acceptance(&payload, &signature, &key, "main").is_ok());
+        assert!(
+            super::verify_foundry_acceptance(&payload, &signature, &key, "other-main").is_err()
+        );
+        assert!(super::verify_acceptance(&payload, &signature, &key).is_err());
+    }
 
     #[test]
     fn matches_horde_checkpoint_signature_vector() {

@@ -17,8 +17,11 @@ pub struct Engine {
     store: Store,
     attestation_key: Vec<u8>,
     acceptance_key: Vec<u8>,
+    foundry_acceptance: Option<FoundryAcceptance>,
     deployer: Box<dyn Deployer>,
 }
+
+type FoundryAcceptance = (Vec<u8>, Vec<(String, String)>);
 
 fn validate_id(value: &str) -> bool {
     (8..=128).contains(&value.len())
@@ -46,6 +49,7 @@ impl Engine {
             store,
             attestation_key,
             acceptance_key,
+            foundry_acceptance: None,
             deployer: Box::new(crate::compose::TargetDeployer),
         }
     }
@@ -62,6 +66,7 @@ impl Engine {
             store,
             attestation_key,
             acceptance_key,
+            foundry_acceptance: None,
             deployer,
         }
     }
@@ -76,6 +81,31 @@ impl Engine {
             .store
             .find_release(tenant, project, key)?
             .map(|(_, r)| r))
+    }
+
+    /// Select the permitted acceptance issuer using the signed checkpoint scope.
+    /// Configured Foundry projects never fall back to an Adam acceptance proof.
+    pub fn with_foundry_acceptance(
+        mut self,
+        key: Vec<u8>,
+        projects: Vec<(String, String)>,
+    ) -> Result<Self, Box<dyn Error>> {
+        if key.len() != 32
+            || projects.is_empty()
+            || projects.iter().any(|(tenant, project)| {
+                tenant.is_empty()
+                    || project.is_empty()
+                    || !self
+                        .config
+                        .projects
+                        .iter()
+                        .any(|p| p.tenant_id == *tenant && p.project_id == *project)
+            })
+        {
+            return Err("invalid Foundry acceptance issuer configuration".into());
+        }
+        self.foundry_acceptance = Some((key, projects));
+        Ok(self)
     }
 
     pub fn preview_status(&self, id: &str) -> Result<Option<PreviewRecord>, Box<dyn Error>> {
@@ -111,11 +141,25 @@ impl Engine {
             &req.checkpoint_signature_hex,
             &self.attestation_key,
         )?;
-        let acceptance = attest::verify_acceptance(
-            &req.acceptance_payload_b64,
-            &req.acceptance_signature_hex,
-            &self.acceptance_key,
-        )?;
+        let acceptance = match &self.foundry_acceptance {
+            Some((key, projects))
+                if projects.iter().any(|(tenant, project)| {
+                    *tenant == checkpoint.tenant_id && *project == checkpoint.project_id
+                }) =>
+            {
+                attest::verify_foundry_acceptance(
+                    &req.acceptance_payload_b64,
+                    &req.acceptance_signature_hex,
+                    key,
+                    &req.expected_main_head,
+                )?
+            }
+            _ => attest::verify_acceptance(
+                &req.acceptance_payload_b64,
+                &req.acceptance_signature_hex,
+                &self.acceptance_key,
+            )?,
+        };
         self.validate_acceptance(&req, &checkpoint, &acceptance)?;
         let hash = Store::hash_request(&req)?;
         let existing = self.store.find_release(
@@ -442,9 +486,7 @@ impl Engine {
             || acceptance.preview_id != req.preview_id
             || acceptance.artifact_digest != req.artifact_digest
         {
-            return Err(
-                "Adam acceptance does not authorize this exact checkpoint and preview".into(),
-            );
+            return Err("Acceptance does not authorize this exact checkpoint and preview".into());
         }
         Ok(())
     }
