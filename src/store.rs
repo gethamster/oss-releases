@@ -1,3 +1,5 @@
+mod recovery;
+
 use crate::model::{
     PreviewRecord, PreviewState, ReleaseEvent, ReleaseEventPage, ReleaseEventPayload,
     ReleaseRecord, ReleaseRequest,
@@ -201,35 +203,13 @@ impl Store {
                 hasher.update(scoped.as_bytes());
                 hasher.update([0]);
                 hasher.update(count.to_be_bytes());
-                let event = ReleaseEvent {
-                    schema_version: 1,
-                    event_id: hex::encode(hasher.finalize()),
-                    event_type: "release.state_changed".into(),
-                    occurred_at: record.updated_at.clone(),
-                    tenant_id: record.tenant_id.clone(),
-                    project_id: record.project_id.clone(),
-                    thread_id: record.thread_id.clone(),
-                    brief_id: record.brief_id.clone(),
-                    run_id: record.run_id.clone(),
-                    idempotency_key: record.idempotency_key.clone(),
-                    release_id: scoped.clone(),
-                    branch_ref: record.branch_ref.clone(),
-                    commit_sha: record.commit_sha.clone(),
-                    artifact_digest: record.artifact_digest.clone(),
-                    payload: ReleaseEventPayload {
-                        validated_tree_sha: record.validated_tree_sha.clone(),
-                        expected_main_head: record.expected_main_head.clone(),
-                        merge_commit_sha: record.merge_commit_sha.clone(),
-                        branch_ref: record.branch_ref.clone(),
-                        commit_sha: record.commit_sha.clone(),
-                        artifact_digest: record.artifact_digest.clone(),
-                        validation_id: record.validation_id.clone(),
-                        preview_id: record.preview_id.clone(),
-                        actor_id: record.actor_id.clone(),
-                        state: record.state,
-                        reason: record.reason.clone(),
-                    },
-                };
+                let event = release_event(
+                    record,
+                    scoped.clone(),
+                    hex::encode(hasher.finalize()),
+                    "release.state_changed",
+                    record.updated_at.clone(),
+                );
                 self.conn.execute(
                     "INSERT INTO release_events (event_id,release_id,tenant_id,project_id,event_json) VALUES (?1,?2,?3,?4,?5)",
                     params![event.event_id, scoped, event.tenant_id, event.project_id, serde_json::to_string(&event)?],
@@ -443,6 +423,44 @@ impl Store {
                 Err(err)
             }
         }
+    }
+}
+
+fn release_event(
+    record: &ReleaseRecord,
+    release_id: String,
+    event_id: String,
+    event_type: &str,
+    occurred_at: String,
+) -> ReleaseEvent {
+    ReleaseEvent {
+        schema_version: 1,
+        event_id,
+        event_type: event_type.into(),
+        occurred_at,
+        tenant_id: record.tenant_id.clone(),
+        project_id: record.project_id.clone(),
+        thread_id: record.thread_id.clone(),
+        brief_id: record.brief_id.clone(),
+        run_id: record.run_id.clone(),
+        idempotency_key: record.idempotency_key.clone(),
+        release_id,
+        branch_ref: record.branch_ref.clone(),
+        commit_sha: record.commit_sha.clone(),
+        artifact_digest: record.artifact_digest.clone(),
+        payload: ReleaseEventPayload {
+            validated_tree_sha: record.validated_tree_sha.clone(),
+            expected_main_head: record.expected_main_head.clone(),
+            merge_commit_sha: record.merge_commit_sha.clone(),
+            branch_ref: record.branch_ref.clone(),
+            commit_sha: record.commit_sha.clone(),
+            artifact_digest: record.artifact_digest.clone(),
+            validation_id: record.validation_id.clone(),
+            preview_id: record.preview_id.clone(),
+            actor_id: record.actor_id.clone(),
+            state: record.state,
+            reason: record.reason.clone(),
+        },
     }
 }
 

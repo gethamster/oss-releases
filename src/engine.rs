@@ -135,6 +135,19 @@ impl Engine {
     }
 
     pub fn promote(&self, req: ReleaseRequest) -> Result<ReleaseRecord, Box<dyn Error>> {
+        self.promote_inner(req, false)
+    }
+
+    /// Explicit owning recovery retains the original signed request and HELD audit.
+    pub fn recover_held(&self, req: ReleaseRequest) -> Result<ReleaseRecord, Box<dyn Error>> {
+        self.promote_inner(req, true)
+    }
+
+    fn promote_inner(
+        &self,
+        req: ReleaseRequest,
+        recover_held: bool,
+    ) -> Result<ReleaseRecord, Box<dyn Error>> {
         crate::sync::configure(&self.store, &self.config)?;
         let checkpoint = attest::verify(
             &req.checkpoint_payload_b64,
@@ -172,11 +185,22 @@ impl Engine {
             if *prior_hash != hash {
                 return Err("idempotency key already used for a different release".into());
             }
-            if matches!(prior.state, ReleaseState::Succeeded | ReleaseState::Held) {
+            if recover_held {
+                // Durable original-HELD witness and recovery identity precede any Git effect.
+                self.store.record_recovery(&req, prior)?;
+            }
+            if prior.state == ReleaseState::Succeeded
+                || (prior.state == ReleaseState::Held && !recover_held)
+            {
                 return Ok(prior.clone());
             }
             prior.clone()
         } else {
+            if recover_held {
+                return Err(
+                    "recovery requires an existing HELD release with the original request".into(),
+                );
+            }
             let record = ReleaseRecord {
                 schema_version: 1,
                 idempotency_key: req.idempotency_key.clone(),
@@ -232,8 +256,10 @@ impl Engine {
             .merge_commit_sha
             .as_deref()
             .unwrap_or(&checkpoint.commit_sha);
-        let already_promoted =
-            existing.is_some() && main == promotion_head && main != req.expected_main_head;
+        let already_promoted = existing.is_some()
+            && main == promotion_head
+            && main != req.expected_main_head
+            && (!recover_held || record.merge_commit_sha.is_some());
         if !already_promoted && preview_state != PreviewState::Ready {
             return self.update(
                 &req,

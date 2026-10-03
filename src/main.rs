@@ -116,6 +116,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/healthz", get(|| async { StatusCode::OK }))
                 .route("/v1/releases", post(promote))
                 .route("/v1/releases/{key}", get(status))
+                .route("/v1/releases/{key}/recover", post(recover_held))
                 .route("/v1/previews", post(preview))
                 .route("/v1/previews/{id}", get(preview_status))
                 .route("/v1/events", get(events))
@@ -221,6 +222,27 @@ async fn promote(
         .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
 }
 
+async fn recover_held(
+    State(state): State<AppState>,
+    Path(key): Path<String>,
+    headers: HeaderMap,
+    Json(req): Json<ReleaseRequest>,
+) -> Result<Json<ReleaseRecord>, (StatusCode, String)> {
+    if !authorized(&headers, &state.token) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    if key != req.idempotency_key {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            "recovery key must match the original request".into(),
+        ));
+    }
+    let engine = state.engine.lock().await;
+    tokio::task::block_in_place(|| engine.recover_held(req))
+        .map(Json)
+        .map_err(|e| (StatusCode::BAD_REQUEST, e.to_string()))
+}
+
 async fn status(
     State(state): State<AppState>,
     Path(key): Path<String>,
@@ -304,6 +326,64 @@ async fn sync_retry(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[tokio::test(flavor = "multi_thread")]
+    async fn recovery_requires_bearer_and_matching_original_key_before_engine() {
+        let config: Config = serde_json::from_str(include_str!("../config.example.json")).unwrap();
+        let state = AppState {
+            engine: Arc::new(Mutex::new(Engine::new(
+                config.clone(),
+                Store::open(":memory:").unwrap(),
+                vec![0; 32],
+                vec![0; 32],
+            ))),
+            token: "t".repeat(32),
+            db_path: ":memory:".into(),
+            config,
+        };
+        let request = ReleaseRequest {
+            idempotency_key: "original".into(),
+            expected_main_head: "invalid".into(),
+            checkpoint_payload_b64: "invalid".into(),
+            checkpoint_signature_hex: "invalid".into(),
+            preview_id: "invalid".into(),
+            artifact_digest: "invalid".into(),
+            acceptance_payload_b64: "invalid".into(),
+            acceptance_signature_hex: "invalid".into(),
+        };
+        let mut headers = HeaderMap::new();
+        assert_eq!(
+            recover_held(
+                State(state.clone()),
+                Path("original".into()),
+                headers.clone(),
+                Json(request.clone())
+            )
+            .await
+            .unwrap_err()
+            .0,
+            StatusCode::UNAUTHORIZED
+        );
+        headers.insert(
+            "authorization",
+            format!("Bearer {}", state.token).parse().unwrap(),
+        );
+        let error = recover_held(
+            State(state),
+            Path("replacement".into()),
+            headers,
+            Json(request),
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(
+            error,
+            (
+                StatusCode::BAD_REQUEST,
+                "recovery key must match the original request".into()
+            )
+        );
+    }
+
     #[test]
     fn synchronization_requires_bearer_and_registered_exact_scope() {
         let config: Config = serde_json::from_str(include_str!("../config.example.json")).unwrap();
