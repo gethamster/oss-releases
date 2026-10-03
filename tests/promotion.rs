@@ -114,31 +114,7 @@ fn setup_with_verification(
     verify_failure: bool,
 ) -> (Engine, ReleaseRequest, Arc<AtomicUsize>) {
     let digest = format!("us-docker.pkg.dev/t/p/app@sha256:{}", "a".repeat(64));
-    let config = Config {
-        projects: vec![ProjectConfig {
-            tenant_id: "tenant".into(),
-            project_id: "project".into(),
-            github: None,
-            git_remote: f.remote(),
-            atomic_git_http: false,
-            git_bearer_token_env: None,
-            main_branch: "main".into(),
-            required_checks: vec![vec!["cargo".into(), "test".into()]],
-            allowed_image_prefix: "us-docker.pkg.dev/t/p/app".into(),
-            docker_compose: None,
-            cloud_run: CloudRunConfig {
-                project: "target".into(),
-                region: "us-central1".into(),
-                service: "app".into(),
-                preview_service_prefix: "run".into(),
-                builder_service_account: "builder@target.iam.gserviceaccount.com".into(),
-                deployer_service_account: "deployer@target.iam.gserviceaccount.com".into(),
-                runtime_service_account: "app@target.iam.gserviceaccount.com".into(),
-                preview_runtime_service_account: "preview@target.iam.gserviceaccount.com".into(),
-                health_url: "https://example.com/health".into(),
-            },
-        }],
-    };
+    let config = config_for(f);
     let store = Store::open(f.temp.path().join("release.db")).unwrap();
     let preview_id = "preview-1";
     store
@@ -477,3 +453,34 @@ fn artifact_provenance_is_checked_before_git_write() {
     assert_eq!(f.main_head(), f.main);
     assert_eq!(calls.load(Ordering::SeqCst), 0);
 }
+
+fn config_for(f: &Fixture) -> Config {
+    Config {
+        projects: vec![ProjectConfig {
+            tenant_id: "tenant".into(),
+            project_id: "project".into(),
+            github: None,
+            git_remote: f.remote(),
+            atomic_git_http: false,
+            git_bearer_token_env: None,
+            main_branch: "main".into(),
+            required_checks: vec![vec!["cargo".into(), "test".into()]],
+            allowed_image_prefix: "us-docker.pkg.dev/t/p/app".into(),
+            docker_compose: None,
+            cloud_run: CloudRunConfig {
+                project: "target".into(),
+                region: "us-central1".into(),
+                service: "app".into(),
+                preview_service_prefix: "run".into(),
+                builder_service_account: "builder@target.iam.gserviceaccount.com".into(),
+                deployer_service_account: "deployer@target.iam.gserviceaccount.com".into(),
+                runtime_service_account: "app@target.iam.gserviceaccount.com".into(),
+                preview_runtime_service_account: "preview@target.iam.gserviceaccount.com".into(),
+                health_url: "https://example.com/health".into(),
+            },
+        }],
+    }
+}
+
+#[path = "promotion/recovery.rs"]
+mod recovery;
