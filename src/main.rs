@@ -24,7 +24,16 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve,
-    Promote { request: PathBuf },
+    /// Internal one-shot exec gate; it never listens or supervises a service.
+    NativeExec {
+        #[arg(long)]
+        request: PathBuf,
+        #[arg(long)]
+        gate_fd: i32,
+    },
+    Promote {
+        request: PathBuf,
+    },
 }
 
 #[derive(Clone)]
@@ -38,6 +47,9 @@ struct AppState {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if let Command::NativeExec { request, gate_fd } = &cli.command {
+        return releases::native::execute(request, *gate_fd).map_err(Into::into);
+    }
     let config = Config::load(&std::env::var("RELEASES_CONFIG")?)?;
     let db_path = std::env::var("RELEASES_DB")?;
     let attestation_key = STANDARD.decode(std::env::var("RELEASES_HORDE_ATTESTATION_KEY")?)?;
@@ -73,6 +85,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     match cli.command {
+        Command::NativeExec { .. } => {
+            unreachable!("native exec exits before service configuration")
+        }
         Command::Promote { request } => {
             let req = serde_json::from_slice(&std::fs::read(request)?)?;
             println!("{}", serde_json::to_string_pretty(&engine.promote(req)?)?);
@@ -114,6 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             let app = Router::new()
                 .route("/healthz", get(|| async { StatusCode::OK }))
+                .route("/v1/capabilities", get(capabilities))
                 .route("/v1/releases", post(promote))
                 .route("/v1/releases/{key}", get(status))
                 .route("/v1/releases/{key}/recover", post(recover_held))
@@ -321,6 +337,18 @@ async fn sync_retry(
                 "publication not retryable or not found".into(),
             )
         })
+}
+
+async fn capabilities(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Json<serde_json::Value>, (StatusCode, String)> {
+    if !authorized(&headers, &state.token) {
+        return Err((StatusCode::UNAUTHORIZED, "unauthorized".into()));
+    }
+    Ok(Json(
+        serde_json::json!({"schema_version":1,"native_artifact_protocol_version":1,"native_checkpoint_domain":"horde-native-checkpoint-v1","native_archive_format":"tar","native_artifact_store":"installation-owned"}),
+    ))
 }
 
 #[cfg(test)]

@@ -128,6 +128,12 @@ impl Engine {
             return Err("native preview requires Thread and Brief identities".into());
         }
         let preview_id = preview_id_for(&checkpoint);
+        if checkpoint.artifact.is_some() != project.native_process.is_some() {
+            return Err("checkpoint artifact protocol does not match deployment target".into());
+        }
+        if project.native_process.is_some() {
+            return crate::native::preview(&checkpoint, project, &self.store, &preview_id);
+        }
         if project.docker_compose.is_some() {
             return crate::compose::preview(&checkpoint, project, &self.store, &preview_id);
         }
@@ -297,11 +303,17 @@ impl Engine {
                 Some("validated tree differs from checkpoint source".into()),
             );
         }
-        if self
-            .deployer
-            .verify_checkpoint(project, &req.artifact_digest, &checkpoint.commit_sha, &tree)
-            .is_err()
-        {
+        let verified = if let Some(target) = &project.native_process {
+            crate::native::verify(target, &checkpoint).map(|_| ())
+        } else {
+            self.deployer.verify_checkpoint(
+                project,
+                &req.artifact_digest,
+                &checkpoint.commit_sha,
+                &tree,
+            )
+        };
+        if verified.is_err() {
             return self.update(
                 &req,
                 &mut record,
@@ -405,16 +417,17 @@ impl Engine {
                 ),
             );
         }
-        if self
-            .deployer
-            .deploy_checkpoint(
+        let deployed = if let Some(target) = &project.native_process {
+            crate::native::deploy(target, &checkpoint, false)
+        } else {
+            self.deployer.deploy_checkpoint(
                 project,
                 &req.artifact_digest,
                 &checkpoint.commit_sha,
                 record.validated_tree_sha.as_deref().unwrap_or(""),
             )
-            .is_err()
-        {
+        };
+        if deployed.is_err() {
             return self.update(
                 &req,
                 &mut record,
@@ -445,7 +458,7 @@ impl Engine {
             .config
             .project(&checkpoint.tenant_id, &checkpoint.project_id)
             .ok_or("tenant/project is not configured for promotion")?;
-        if project.docker_compose.is_some()
+        if (project.docker_compose.is_some() || project.native_process.is_some())
             && (checkpoint.expected_main_head.as_deref() != Some(req.expected_main_head.as_str())
                 || checkpoint
                     .tree_sha
@@ -469,7 +482,11 @@ impl Engine {
         {
             return Err("checkpoint lacks a required validated check".into());
         }
-        if !valid_digest(&req.artifact_digest, &project.allowed_image_prefix) {
+        if project.native_process.is_some() {
+            crate::native::artifact(checkpoint)?;
+        } else if checkpoint.artifact.is_some()
+            || !valid_digest(&req.artifact_digest, &project.allowed_image_prefix)
+        {
             return Err("artifact digest is outside the configured registry or malformed".into());
         }
         let preview = self

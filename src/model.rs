@@ -19,6 +19,10 @@ pub struct Checkpoint {
     pub artifact_digest: Option<String>,
     #[serde(default)]
     pub build_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact_protocol_version: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub artifact: Option<NativeArtifact>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -165,4 +169,29 @@ pub struct PreviewRecord {
     pub state: PreviewState,
     pub reason: Option<String>,
     pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NativeArtifact {
+    pub kind: String,
+    pub digest: String,
+    pub bytes: u64,
+    pub platform: NativePlatform,
+    pub entrypoint: Vec<String>,
+    pub build_id: String,
+    pub source: NativeSource,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NativePlatform {
+    pub os: String,
+    pub architecture: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct NativeSource {
+    pub commit: String,
+    pub tree: String,
+    pub recipe_digest: String,
 }

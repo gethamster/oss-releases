@@ -35,6 +35,9 @@ fn runtime_environment(
 
 impl Deployer for TargetDeployer {
     fn deploy(&self, project: &ProjectConfig, digest: &str) -> Result<(), String> {
+        if project.native_process.is_some() {
+            return Err("native deployment requires signed native artifact identity".into());
+        }
         match &project.docker_compose {
             Some(_) => Err("local deployment requires signed checkpoint identity".into()),
             None => GcloudDeployer.deploy(project, digest),
@@ -47,9 +50,12 @@ impl Deployer for TargetDeployer {
         commit: &str,
         tree: &str,
     ) -> Result<(), String> {
+        if project.native_process.is_some() {
+            return Err("native verification requires the typed signed artifact".into());
+        }
         if let Some(target) = &project.docker_compose {
             runtime_environment(target, &|name| std::env::var(name).ok())?;
-            verified_image(digest, commit, tree, &|args| docker(target, args))?;
+            verified_image(target, digest, commit, tree, &|args| docker(target, args))?;
         }
         Ok(())
     }
@@ -60,6 +66,9 @@ impl Deployer for TargetDeployer {
         commit: &str,
         tree: &str,
     ) -> Result<(), String> {
+        if project.native_process.is_some() {
+            return Err("native deployment requires the typed signed artifact".into());
+        }
         match &project.docker_compose {
             Some(target) => deploy(target, digest, commit, tree),
             None => GcloudDeployer.deploy(project, digest),
@@ -81,7 +90,7 @@ fn docker(target: &DockerComposeConfig, args: &[&str]) -> Result<String, String>
 }
 
 pub fn manifest(target: &DockerComposeConfig, digest: &str) -> Value {
-    let mut service = json!({"image":digest,"ports":[format!("{}:{}",target.port,target.container_port)],"restart":"unless-stopped","environment":{"IMAGE_DIGEST":digest}});
+    let mut service = json!({"image":digest,"ports":[if target.daemon_url.starts_with("unix://") {format!("127.0.0.1:{}:{}",target.port,target.container_port)} else {format!("{}:{}",target.port,target.container_port)}],"restart":"unless-stopped","environment":{"IMAGE_DIGEST":digest}});
     let mut result = json!({"services":{target.service.clone():service.clone()}});
     if let Some(volume) = &target.volume_name {
         service["volumes"] = json!([format!("{volume}:/data")]);
@@ -117,6 +126,7 @@ fn deploy(
 }
 
 fn verified_image(
+    target: &DockerComposeConfig,
     digest: &str,
     commit: &str,
     tree: &str,
@@ -125,17 +135,39 @@ fn verified_image(
     if !crate::git::valid_sha(commit) || !crate::git::valid_sha(tree) {
         return Err("invalid signed source identity".into());
     }
-    run(&["pull", digest])?;
-    let image_raw = run(&["image", "inspect", digest])?;
+    let pull_ref = if let Some(authority) = &target.registry_transport {
+        let (_, rest) = digest
+            .split_once('/')
+            .ok_or("invalid canonical registry image")?;
+        format!("{authority}/{rest}")
+    } else {
+        digest.into()
+    };
+    run(&["pull", &pull_ref])?;
+    let image_raw = run(&["image", "inspect", &pull_ref])?;
     let image: Value = serde_json::from_str(&image_raw).map_err(|e| e.to_string())?;
     if image
         .pointer("/0/Id")
         .and_then(Value::as_str)
-        .is_none_or(str::is_empty)
+        .is_none_or(|id| {
+            !id.strip_prefix("sha256:").is_some_and(|h| {
+                h.len() == 64
+                    && h.bytes()
+                        .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            })
+        })
         || !image
             .pointer("/0/RepoDigests")
             .and_then(Value::as_array)
-            .is_some_and(|digests| digests.iter().any(|value| value.as_str() == Some(digest)))
+            .is_some_and(|digests| {
+                digests.iter().any(|value| {
+                    value.as_str().is_some_and(|v| {
+                        v == pull_ref
+                            && v.rsplit_once("@sha256:").map(|(_, hash)| hash)
+                                == digest.rsplit_once("@sha256:").map(|(_, hash)| hash)
+                    })
+                })
+            })
         || image
             .pointer("/0/Config/Labels/org.opencontainers.image.revision")
             .and_then(Value::as_str)
@@ -159,7 +191,13 @@ fn deploy_with(
     healthy: &dyn Fn(&str) -> bool,
 ) -> Result<(), String> {
     let file = tempfile::NamedTempFile::new().map_err(|e| e.to_string())?;
-    let mut compose = manifest(target, digest);
+    let image = verified_image(target, digest, commit, tree, run)?;
+    let image_id = image
+        .pointer("/0/Id")
+        .and_then(Value::as_str)
+        .ok_or("verified image ID missing")?;
+    let mut compose = manifest(target, image_id);
+    compose["services"][&target.service]["environment"]["IMAGE_DIGEST"] = json!(digest);
     let env = runtime_environment(target, &|name| std::env::var(name).ok())?;
     let environment = compose["services"][&target.service]["environment"]
         .as_object_mut()
@@ -173,7 +211,6 @@ fn deploy_with(
         .path()
         .to_str()
         .ok_or("invalid Compose manifest path")?;
-    let image = verified_image(digest, commit, tree, run)?;
     // --no-build is intentional even though the generated manifest has no build key.
     run(&[
         "compose",
@@ -185,7 +222,7 @@ fn deploy_with(
         "--detach",
         "--no-build",
         "--pull",
-        "always",
+        "never",
         &target.service,
     ])?;
     let id = run(&[
@@ -203,7 +240,7 @@ fn deploy_with(
     }
     let raw = run(&["inspect", id.trim()])?;
     let info: Value = serde_json::from_str(&raw).map_err(|e| e.to_string())?;
-    if info.pointer("/0/Config/Image").and_then(Value::as_str) != Some(digest)
+    if info.pointer("/0/Config/Image").and_then(Value::as_str) != Some(image_id)
         || info.pointer("/0/State/Running").and_then(Value::as_bool) != Some(true)
     {
         return Err("running container differs from reviewed digest".into());
@@ -356,6 +393,7 @@ mod tests {
     #[test]
     fn manifest_only_references_existing_digest_and_scoped_volume() {
         let target = DockerComposeConfig {
+            registry_transport: None,
             daemon_url: "tcp://docker:2375".into(),
             project_name: "local-notes".into(),
             service: "app".into(),
@@ -380,6 +418,7 @@ mod tests {
     fn deployment_never_builds_and_rejects_wrong_image_provenance() {
         use std::cell::RefCell;
         let target = DockerComposeConfig {
+            registry_transport: None,
             daemon_url: "tcp://docker:2375".into(),
             project_name: "local-hello".into(),
             service: "app".into(),
@@ -410,10 +449,10 @@ mod tests {
                 return Ok("container-id".into());
             }
             if args.first() == Some(&"image") {
-                return Ok(json!([{"Id":"image-id","RepoDigests":[digest],"Config":{"Labels":{"org.opencontainers.image.revision":commit,"sh.horde.tree":tree}}}]).to_string());
+                return Ok(json!([{"Id":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","RepoDigests":[digest],"Config":{"Labels":{"org.opencontainers.image.revision":commit,"sh.horde.tree":tree}}}]).to_string());
             }
             Ok(
-                json!([{"Image":"image-id","Config":{"Image":digest},"State":{"Running":true}}])
+                json!([{"Image":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd","Config":{"Image":"sha256:dddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddddd"},"State":{"Running":true}}])
                     .to_string(),
             )
         };
@@ -435,6 +474,7 @@ mod tests {
     #[test]
     fn notes_preview_writes_cannot_reuse_the_production_volume() {
         let production = DockerComposeConfig {
+            registry_transport: None,
             daemon_url: "tcp://docker:2375".into(),
             project_name: "local-notes".into(),
             service: "app".into(),
@@ -503,6 +543,7 @@ mod tests {
     #[test]
     fn application_environment_is_explicit_and_missing_values_fail_before_deploy() {
         let target = DockerComposeConfig {
+            registry_transport: None,
             daemon_url: "tcp://docker:2375".into(),
             project_name: "foundry-system".into(),
             service: "app".into(),
@@ -532,6 +573,7 @@ mod tests {
     #[test]
     fn deployment_identity_is_automatic_and_not_configurable() {
         let mut target = DockerComposeConfig {
+            registry_transport: None,
             daemon_url: "tcp://docker:2375".into(),
             project_name: "local-hello".into(),
             service: "app".into(),
@@ -553,5 +595,74 @@ mod tests {
             .runtime_env
             .insert("IMAGE_DIGEST".into(), "FORGED".into());
         assert!(runtime_environment(&target, &|_| Some("forged".into())).is_err());
+    }
+    #[test]
+    fn host_registry_transport_verifies_the_signed_digest_and_deploys_only_image_id() {
+        use std::cell::RefCell;
+        let target = DockerComposeConfig {
+            daemon_url: "unix:///var/run/docker.sock".into(),
+            registry_transport: Some("127.0.0.1:17450".into()),
+            project_name: "local-nativehost".into(),
+            service: "app".into(),
+            port: 17420,
+            preview_port: 17430,
+            container_port: 8080,
+            health_host: "127.0.0.1".into(),
+            preview_url: "http://127.0.0.1:17430".into(),
+            health_path: "/healthz".into(),
+            volume_name: None,
+            runtime_env: Default::default(),
+        };
+        let digest = format!("registry:5000/local/app@sha256:{}", "a".repeat(64));
+        let pull = format!("127.0.0.1:17450/local/app@sha256:{}", "a".repeat(64));
+        let image_id = format!("sha256:{}", "d".repeat(64));
+        let commit = "b".repeat(40);
+        let tree = "c".repeat(40);
+        let captured = RefCell::new(None);
+        let runner = |a: &[&str]| -> Result<String, String> {
+            if a[0] == "pull" {
+                assert_eq!(a[1], pull);
+                return Ok(String::new());
+            }
+            if a[0] == "image" {
+                return Ok(json!([{"Id":image_id,"RepoDigests":[pull],"Config":{"Labels":{"org.opencontainers.image.revision":commit,"sh.horde.tree":tree}}}]).to_string());
+            }
+            if a.contains(&"up") {
+                assert!(a.windows(2).any(|p| p == ["--pull", "never"]));
+                let path = a.iter().position(|v| *v == "--file").unwrap() + 1;
+                *captured.borrow_mut() = Some(
+                    serde_json::from_reader::<_, Value>(std::fs::File::open(a[path]).unwrap())
+                        .unwrap(),
+                );
+                return Ok(String::new());
+            }
+            if a.contains(&"ps") {
+                return Ok("container-id".into());
+            }
+            Ok(
+                json!([{"Image":image_id,"Config":{"Image":image_id},"State":{"Running":true}}])
+                    .to_string(),
+            )
+        };
+        deploy_with(&target, &digest, &commit, &tree, &runner, &|_| true).unwrap();
+        let compose = captured.borrow();
+        let compose = compose.as_ref().unwrap();
+        assert_eq!(compose["services"]["app"]["image"], image_id);
+        assert_eq!(
+            compose["services"]["app"]["environment"]["IMAGE_DIGEST"],
+            digest
+        );
+        assert_eq!(
+            compose["services"]["app"]["ports"][0],
+            "127.0.0.1:17420:8080"
+        );
+        let wrong = |a: &[&str]| -> Result<String, String> {
+            if a[0] == "pull" {
+                Ok(String::new())
+            } else {
+                Ok(json!([{"Id":image_id,"RepoDigests":[format!("127.0.0.1:17450/local/app@sha256:{}","e".repeat(64))],"Config":{"Labels":{"org.opencontainers.image.revision":commit,"sh.horde.tree":tree}}}]).to_string())
+            }
+        };
+        assert!(verified_image(&target, &digest, &commit, &tree, &wrong).is_err());
     }
 }
