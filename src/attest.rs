@@ -4,6 +4,7 @@ use hmac::{Hmac, Mac};
 use sha2::Sha256;
 
 type HmacSha256 = Hmac<Sha256>;
+const NATIVE_DOMAIN: &[u8] = b"horde-native-checkpoint-v1\0";
 const DOMAIN: &[u8] = b"horde-run-checkpoint-v1\0";
 const ACCEPTANCE_DOMAIN: &[u8] = b"adam-run-acceptance-v1\0";
 const FOUNDRY_ACCEPTANCE_DOMAIN: &[u8] = b"foundry-run-acceptance-v2\0";
@@ -20,13 +21,22 @@ pub fn verify(payload_b64: &str, signature: &str, key: &[u8]) -> Result<Checkpoi
     let payload = STANDARD
         .decode(payload_b64)
         .map_err(|_| "invalid checkpoint base64")?;
+    if payload.len() > 1024 * 1024 {
+        return Err("checkpoint is too large".into());
+    }
+    let checkpoint: Checkpoint =
+        serde_json::from_slice(&payload).map_err(|_| "invalid checkpoint payload")?;
+    let native = checkpoint.artifact_protocol_version.is_some() || checkpoint.artifact.is_some();
+    if native {
+        crate::native::artifact(&checkpoint)?;
+    }
     let bytes = hex::decode(signature).map_err(|_| "invalid checkpoint signature encoding")?;
     let mut mac = HmacSha256::new_from_slice(key).map_err(|_| "invalid attestation key")?;
-    mac.update(DOMAIN);
+    mac.update(if native { NATIVE_DOMAIN } else { DOMAIN });
     mac.update(&payload);
     mac.verify_slice(&bytes)
         .map_err(|_| "invalid checkpoint signature")?;
-    serde_json::from_slice(&payload).map_err(|_| "invalid checkpoint payload".into())
+    Ok(checkpoint)
 }
 
 pub fn verify_acceptance(

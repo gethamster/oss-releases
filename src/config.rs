@@ -1,3 +1,4 @@
+pub use crate::native::NativeProcessConfig;
 use serde::{Deserialize, Serialize};
 use std::{
     collections::{BTreeMap, HashSet},
@@ -24,11 +25,14 @@ pub struct ProjectConfig {
     #[serde(default = "default_main")]
     pub main_branch: String,
     pub required_checks: Vec<Vec<String>>,
+    #[serde(default)]
     pub allowed_image_prefix: String,
     #[serde(default)]
     pub cloud_run: CloudRunConfig,
     #[serde(default)]
     pub docker_compose: Option<DockerComposeConfig>,
+    #[serde(default)]
+    pub native_process: Option<NativeProcessConfig>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -99,6 +103,8 @@ pub struct CloudRunConfig {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct DockerComposeConfig {
     pub daemon_url: String,
+    #[serde(default)]
+    pub registry_transport: Option<String>,
     pub project_name: String,
     pub service: String,
     pub port: u16,
@@ -141,6 +147,7 @@ impl Config {
         let mut seen = HashSet::new();
         let mut docker_projects = HashSet::new();
         let mut docker_ports = HashSet::new();
+        let mut native_roots = HashSet::<std::path::PathBuf>::new();
         for project in &result.projects {
             if let Some(github) = &project.github {
                 github.validate()?;
@@ -152,7 +159,7 @@ impl Config {
                 || project.project_id.is_empty()
                 || project.git_remote.is_empty()
                 || project.required_checks.is_empty()
-                || project.allowed_image_prefix.is_empty()
+                || (project.native_process.is_none() && project.allowed_image_prefix.is_empty())
             {
                 return Err(
                     "project identity, Git remote, required checks and image prefix are required"
@@ -186,10 +193,53 @@ impl Config {
                     return Err("Git remote must not embed credentials, query, or fragment".into());
                 }
             }
+            if project.native_process.is_some()
+                && (project.docker_compose.is_some() || !project.cloud_run.project.is_empty())
+            {
+                return Err("deployment targets are mutually exclusive".into());
+            }
+            if let Some(target) = &project.native_process {
+                target.validate()?;
+                let root = target
+                    .runtime_root
+                    .canonicalize()
+                    .unwrap_or_else(|_| target.runtime_root.clone());
+                if native_roots
+                    .iter()
+                    .any(|prior| prior.starts_with(&root) || root.starts_with(prior))
+                    || !native_roots.insert(root)
+                {
+                    return Err("native runtime roots must be exclusive".into());
+                }
+                for port in [target.port, target.preview_port] {
+                    if !docker_ports.insert((String::from("host-loopback"), port)) {
+                        return Err("native ports must be exclusive".into());
+                    }
+                }
+                continue;
+            }
             if let Some(target) = &project.docker_compose {
+                if let Some(transport) = &target.registry_transport {
+                    let u = url::Url::parse(&format!("http://{transport}"))?;
+                    if u.host_str().is_none()
+                        || u.port().is_none()
+                        || u.path() != "/"
+                        || !u.username().is_empty()
+                        || u.password().is_some()
+                        || u.query().is_some()
+                        || u.fragment().is_some()
+                    {
+                        return Err("invalid registry transport authority".into());
+                    }
+                }
+                let port_namespace = if target.daemon_url.starts_with("unix:") {
+                    String::from("host-loopback")
+                } else {
+                    target.daemon_url.clone()
+                };
                 if !docker_projects.insert((&target.daemon_url, &target.project_name))
-                    || !docker_ports.insert((&target.daemon_url, target.port))
-                    || !docker_ports.insert((&target.daemon_url, target.preview_port))
+                    || !docker_ports.insert((port_namespace.clone(), target.port))
+                    || !docker_ports.insert((port_namespace.clone(), target.preview_port))
                 {
                     return Err(
                         "Docker project names and ports must be exclusive per daemon".into(),
@@ -219,16 +269,24 @@ impl Config {
                     return Err("local preview_url must be a loopback HTTP origin".into());
                 }
                 let daemon = url::Url::parse(&target.daemon_url)?;
-                if daemon.scheme() != "tcp"
-                    || daemon.host_str().is_none()
-                    || daemon.port().is_none()
+                if !((daemon.scheme() == "tcp"
+                    && daemon.host_str().is_some()
+                    && daemon.port().is_some())
+                    || (daemon.scheme() == "unix"
+                        && daemon.host_str().is_none()
+                        && daemon.path().starts_with('/')
+                        && daemon.path() != "/"))
                     || !daemon.username().is_empty()
                     || daemon.password().is_some()
                     || daemon.query().is_some()
                     || daemon.fragment().is_some()
                     || !safe_name(&target.project_name)
                     || !safe_name(&target.service)
-                    || !safe_name(&target.health_host)
+                    || target.health_host.is_empty()
+                    || !target
+                        .health_host
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b".-".contains(&b))
                     || target.port == 0
                     || target.preview_port == 0
                     || target.container_port == 0
@@ -290,7 +348,7 @@ mod tests {
         assert!(Config::load(&path).is_err());
     }
     #[test]
-    fn docker_target_needs_no_gcp_and_rejects_hostglobal_or_ambiguous_target() {
+    fn docker_target_accepts_explicit_host_socket_and_rejects_malformed_target() {
         let dir = tempfile::tempdir().unwrap();
         let path = dir.path().join("config.json");
         let mut config: serde_json::Value =
@@ -304,6 +362,10 @@ mod tests {
         assert!(Config::load(&path).is_ok());
         config["projects"][0]["docker_compose"]["daemon_url"] =
             serde_json::json!("unix:///var/run/docker.sock");
+        std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
+        assert!(Config::load(&path).is_ok());
+        config["projects"][0]["docker_compose"]["daemon_url"] =
+            serde_json::json!("unix://malicious-host/var/run/docker.sock");
         std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
         assert!(Config::load(&path).is_err());
     }

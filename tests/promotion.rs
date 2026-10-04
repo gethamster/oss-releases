@@ -151,6 +151,8 @@ fn setup_with_verification(
         expected_main_head: None,
         artifact_digest: None,
         build_id: None,
+        artifact_protocol_version: None,
+        artifact: None,
     };
     let payload = serde_json::to_vec(&checkpoint).unwrap();
     let key = vec![7u8; 32];
@@ -467,6 +469,7 @@ fn config_for(f: &Fixture) -> Config {
             required_checks: vec![vec!["cargo".into(), "test".into()]],
             allowed_image_prefix: "us-docker.pkg.dev/t/p/app".into(),
             docker_compose: None,
+            native_process: None,
             cloud_run: CloudRunConfig {
                 project: "target".into(),
                 region: "us-central1".into(),

@@ -59,6 +59,7 @@ fn fixture() -> TestResult<Fixture> {
         required_checks: vec![vec!["cargo".into(), "test".into()]],
         allowed_image_prefix: "us-docker.pkg.dev/example/builds/app".into(),
         docker_compose: None,
+        native_process: None,
         cloud_run: CloudRunConfig {
             project: "tenant-gcp".into(),
             region: "us-central1".into(),
@@ -85,6 +86,8 @@ fn fixture() -> TestResult<Fixture> {
         expected_main_head: None,
         artifact_digest: None,
         build_id: None,
+        artifact_protocol_version: None,
+        artifact: None,
     };
     let store = Store::open(dir.path().join("releases.sqlite"))?;
     Ok(Fixture {
