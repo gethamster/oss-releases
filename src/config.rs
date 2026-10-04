@@ -122,7 +122,12 @@ pub struct DockerComposeConfig {
 pub(crate) fn application_env_key(key: &str) -> bool {
     matches!(
         key,
-        "TENANT_TOKENS_JSON" | "CLICKHOUSE_URL" | "DATABASE_PATH" | "LISTEN_ADDR" | "PORT"
+        "TENANT_TOKENS_JSON"
+            | "CLICKHOUSE_URL"
+            | "DATABASE_PATH"
+            | "SQLITE_PATH"
+            | "LISTEN_ADDR"
+            | "PORT"
     )
 }
 
