@@ -56,7 +56,7 @@ fn real_native_preview_promotes_verified_archive_and_recovers_owned_process() {
     );
     git(&work, &["push", "origin", "main"]);
     git(&work, &["checkout", "-b", "run-native"]);
-    let source = r#"use std::{net::TcpListener,io::{Read,Write}};fn main(){let listener=TcpListener::bind(std::env::var("LISTEN_ADDR").unwrap()).unwrap();for stream in listener.incoming(){let mut stream=stream.unwrap();let mut data=[0;4096];let _=stream.read(&mut data);let body=std::env::var("SYSTEM_RELEASE_SOURCE_COMMIT").unwrap();write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();}}"#;
+    let source = r#"use std::{net::TcpListener,io::{Read,Write}};fn main(){let state=std::env::var("SYSTEM_RELEASE_STATE_DIR").unwrap();let sqlite=std::env::var("SQLITE_PATH").unwrap();assert_eq!(sqlite,format!("{state}/notes.sqlite"));std::fs::write(sqlite,"slot-owned state").unwrap();let listener=TcpListener::bind(std::env::var("LISTEN_ADDR").unwrap()).unwrap();for stream in listener.incoming(){let mut stream=stream.unwrap();let mut data=[0;4096];let _=stream.read(&mut data);let body=std::env::var("SYSTEM_RELEASE_SOURCE_COMMIT").unwrap();write!(stream,"HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",body.len(),body).unwrap();}}"#;
     fs::write(work.join("server.rs"), source).unwrap();
     git(&work, &["add", "."]);
     git(&work, &["commit", "-m", "native server"]);
@@ -131,6 +131,9 @@ fn real_native_preview_promotes_verified_archive_and_recovers_owned_process() {
     let store_root = tmp.path().join("archives");
     fs::create_dir(&store_root).unwrap();
     fs::write(store_root.join(format!("{hash}.tar")), &bytes).unwrap();
+    unsafe {
+        std::env::set_var("NATIVE_TEST_SQLITE_PATH", "{state_dir}/notes.sqlite");
+    }
     let target = NativeProcessConfig {
         launcher: Some(std::path::PathBuf::from(env!("CARGO_BIN_EXE_releases"))),
         store_root,
@@ -138,8 +141,12 @@ fn real_native_preview_promotes_verified_archive_and_recovers_owned_process() {
         port: port(),
         preview_port: port(),
         health_path: "/healthz".into(),
-        runtime_env: Default::default(),
+        runtime_env: std::collections::BTreeMap::from([(
+            "SQLITE_PATH".into(),
+            "NATIVE_TEST_SQLITE_PATH".into(),
+        )]),
     };
+    target.validate().unwrap();
     struct Cleanup(NativeProcessConfig);
     impl Drop for Cleanup {
         fn drop(&mut self) {
@@ -298,6 +305,29 @@ fn real_native_preview_promotes_verified_archive_and_recovers_owned_process() {
         fs::read(&preview_state).unwrap(),
         original,
         "restart must reuse the exact owned ready process"
+    );
+    for slot in ["preview", "accepted"] {
+        assert_eq!(
+            fs::read_to_string(target.runtime_root.join(slot).join("state/notes.sqlite")).unwrap(),
+            "slot-owned state"
+        );
+    }
+    unsafe {
+        std::env::set_var("NATIVE_TEST_SQLITE_PATH", tmp.path().join("escaped.sqlite"));
+    }
+    let escaped = releases::native::deploy(&target, &checkpoint, true);
+    unsafe {
+        std::env::set_var("NATIVE_TEST_SQLITE_PATH", "{state_dir}/notes.sqlite");
+    }
+    assert!(
+        escaped.is_err(),
+        "SQLITE_PATH must stay in its selected private slot"
+    );
+    assert!(!tmp.path().join("escaped.sqlite").exists());
+    assert_eq!(
+        fs::read(&preview_state).unwrap(),
+        original,
+        "invalid SQLite configuration must not replace the owned process"
     );
     let mut fake: serde_json::Value = serde_json::from_slice(&original).unwrap();
     fake["pid"] = serde_json::json!(std::process::id());

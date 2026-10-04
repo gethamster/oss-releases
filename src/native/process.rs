@@ -306,7 +306,7 @@ pub fn deploy(
         if matches!(key.as_str(), "PORT" | "LISTEN_ADDR") && environment.get(key) != Some(&value) {
             return Err("native environment cannot change the target loopback listener".into());
         }
-        if key == "DATABASE_PATH" {
+        if matches!(key.as_str(), "DATABASE_PATH" | "SQLITE_PATH") {
             let path = Path::new(&value);
             if !path.is_absolute()
                 || fs::symlink_metadata(path).is_ok_and(|m| m.file_type().is_symlink())
