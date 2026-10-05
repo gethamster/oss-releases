@@ -205,18 +205,43 @@ fn read_state(directory: &Path) -> Result<Option<OwnedProcess>, String> {
         .map(Some)
         .map_err(|_| "invalid native process state".into())
 }
+#[cfg(target_os = "linux")]
+fn owned_zombie(state: &OwnedProcess) -> Result<bool, String> {
+    if state.uid != unsafe { libc::geteuid() } || started(state.pid)? != state.started {
+        return Err("native PID identity changed".into());
+    }
+    let stat = fs::read_to_string(format!("/proc/{}/stat", state.pid))
+        .map_err(|_| "native process inspection failed")?;
+    Ok(stat
+        .rsplit_once(')')
+        .and_then(|(_, fields)| fields.split_whitespace().next())
+        == Some("Z"))
+}
 fn stop_owned(state: &OwnedProcess) -> Result<(), String> {
+    if state.pid == 0 || state.pid > i32::MAX as u32 || state.uid != unsafe { libc::geteuid() } {
+        return Err("native PID identity changed".into());
+    }
     if unsafe { libc::kill(state.pid as i32, 0) } != 0 {
         if std::io::Error::last_os_error().raw_os_error() == Some(libc::ESRCH) {
             return Ok(());
         }
         return Err("native process ownership is unavailable".into());
     }
+    // A zombie has exited and has no executable link. Verify its recorded birth
+    // and account before treating it as stopped; never signal or adopt it.
+    #[cfg(target_os = "linux")]
+    if owned_zombie(state)? {
+        return Ok(());
+    }
     executable_owned(state)?;
     unsafe { libc::kill(state.pid as i32, libc::SIGTERM) };
     let deadline = Instant::now() + Duration::from_secs(3);
     while Instant::now() < deadline {
         if started(state.pid).is_err() {
+            return Ok(());
+        }
+        #[cfg(target_os = "linux")]
+        if owned_zombie(state)? {
             return Ok(());
         }
         std::thread::sleep(Duration::from_millis(50));
@@ -446,4 +471,63 @@ pub(super) fn committed_start(
         return Err("native startup receipt does not own this exact process".into());
     }
     Ok(())
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn stopping_owned_zombie_requires_exact_birth_and_uid() {
+        let mut child = Command::new("/bin/sleep").arg("0.1").spawn().unwrap();
+        let executable = fs::read_link(format!("/proc/{}/exe", child.id())).unwrap();
+        let executable_hash = hash_file(&executable).unwrap();
+        let state = OwnedProcess {
+            pid: child.id(),
+            uid: unsafe { libc::geteuid() },
+            started: started(child.id()).unwrap(),
+            executable,
+            executable_hash,
+            artifact_digest: String::new(),
+            configuration_digest: String::new(),
+            port: 0,
+        };
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !fs::read_to_string(format!("/proc/{}/stat", child.id()))
+            .unwrap()
+            .rsplit_once(')')
+            .unwrap()
+            .1
+            .trim_start()
+            .starts_with("Z ")
+        {
+            assert!(Instant::now() < deadline);
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        assert!(fs::read_link(format!("/proc/{}/exe", child.id())).is_err());
+        let mismatched = OwnedProcess {
+            started: "different birth".into(),
+            ..state
+        };
+        assert!(stop_owned(&mismatched).is_err());
+        let state = OwnedProcess {
+            started: started(child.id()).unwrap(),
+            ..mismatched
+        };
+        let foreign = OwnedProcess {
+            uid: state.uid.wrapping_add(1),
+            ..state
+        };
+        assert!(stop_owned(&foreign).is_err());
+        let state = OwnedProcess {
+            uid: unsafe { libc::geteuid() },
+            ..foreign
+        };
+        let result = stop_owned(&state);
+        child.wait().unwrap();
+        assert!(
+            result.is_ok(),
+            "matching dead process should be stopped: {result:?}"
+        );
+    }
 }
