@@ -16,6 +16,17 @@ The service uses the standard Git protocol for its configured remote. A WALGIT U
 
 ## Run locally
 
+An unenrolled native tenant may start `releases serve` with
+`SYSTEM_SETUP_ONLY=1`. It listens only on a numeric loopback `RELEASES_BIND`
+(default `127.0.0.1:8082`) without loading project configuration, opening a
+database, or starting synchronization or deployment workers. `GET`/`HEAD` `/`,
+`/healthz`, and `/setup/status` return HTTP 200 with `status: "setup_required"`,
+`configured: false`, and `execution_enabled: false`. All other HTTP requests
+return 503; `promote` and `native-exec` are also denied. SIGTERM and Ctrl-C stop
+the standby server gracefully. Remove the flag (or set it to `0`) and restart
+with valid ordinary configuration to enable Releases. Other flag values fail
+closed. The normal requirement for at least one configured project is unchanged.
+
 Install Rust 1.98 or newer and Git. Docker Compose targets require the Docker CLI with its Compose plugin; Cloud Run targets require the Google Cloud CLI. Copy `config.example.json` to a private path and edit its project mapping. Set `RELEASES_CONFIG`, `RELEASES_DB`, `RELEASES_API_TOKEN` (at least 32 bytes), `RELEASES_HORDE_ATTESTATION_KEY` (base64 of the shared 32-byte Horde checkpoint key), and `RELEASES_ADAM_ACCEPTANCE_KEY` (base64 of the separate 32-byte Adam acceptance key). Use `cargo run -- serve`; the default listener is `127.0.0.1:8082`, and `/healthz` returns 200. Set `RELEASES_BIND=0.0.0.0:8082` only behind an authenticated service boundary.
 
 The Cloud Run project, region, service, image repository prefix, build identity, deploy identity, and Git remote come from operator-owned configuration. Clients cannot select arbitrary targets. `gcloud` uses service account impersonation; the runtime identity needs permission to impersonate the configured identities. The target application's health endpoint must use HTTPS.

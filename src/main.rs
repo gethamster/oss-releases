@@ -15,6 +15,8 @@ use releases::{
 };
 use tokio::sync::Mutex;
 
+mod setup_only;
+
 #[derive(Parser)]
 struct Cli {
     #[command(subcommand)]
@@ -47,6 +49,13 @@ struct AppState {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if setup_only::enabled_from_env()? {
+        if !matches!(cli.command, Command::Serve) {
+            return Err("work is unavailable until tenant setup is complete".into());
+        }
+        setup_only::serve().await?;
+        return Ok(());
+    }
     if let Command::NativeExec { request, gate_fd } = &cli.command {
         return releases::native::execute(request, *gate_fd).map_err(Into::into);
     }
