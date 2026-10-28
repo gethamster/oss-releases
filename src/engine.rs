@@ -17,11 +17,11 @@ pub struct Engine {
     store: Store,
     attestation_key: Vec<u8>,
     acceptance_key: Vec<u8>,
-    foundry_acceptance: Option<FoundryAcceptance>,
+    studio_acceptance: Option<StudioAcceptance>,
     deployer: Box<dyn Deployer>,
 }
 
-type FoundryAcceptance = (Vec<u8>, Vec<(String, String)>);
+type StudioAcceptance = (Vec<u8>, Vec<(String, String)>);
 
 fn validate_id(value: &str) -> bool {
     (8..=128).contains(&value.len())
@@ -49,7 +49,7 @@ impl Engine {
             store,
             attestation_key,
             acceptance_key,
-            foundry_acceptance: None,
+            studio_acceptance: None,
             deployer: Box::new(crate::compose::TargetDeployer),
         }
     }
@@ -66,7 +66,7 @@ impl Engine {
             store,
             attestation_key,
             acceptance_key,
-            foundry_acceptance: None,
+            studio_acceptance: None,
             deployer,
         }
     }
@@ -84,8 +84,8 @@ impl Engine {
     }
 
     /// Select the permitted acceptance issuer using the signed checkpoint scope.
-    /// Configured Foundry projects never fall back to an Adam acceptance proof.
-    pub fn with_foundry_acceptance(
+    /// Configured Studio projects never fall back to an Adam acceptance proof.
+    pub fn with_studio_acceptance(
         mut self,
         key: Vec<u8>,
         projects: Vec<(String, String)>,
@@ -102,9 +102,9 @@ impl Engine {
                         .any(|p| p.tenant_id == *tenant && p.project_id == *project)
             })
         {
-            return Err("invalid Foundry acceptance issuer configuration".into());
+            return Err("invalid Studio acceptance issuer configuration".into());
         }
-        self.foundry_acceptance = Some((key, projects));
+        self.studio_acceptance = Some((key, projects));
         Ok(self)
     }
 
@@ -160,13 +160,13 @@ impl Engine {
             &req.checkpoint_signature_hex,
             &self.attestation_key,
         )?;
-        let acceptance = match &self.foundry_acceptance {
+        let acceptance = match &self.studio_acceptance {
             Some((key, projects))
                 if projects.iter().any(|(tenant, project)| {
                     *tenant == checkpoint.tenant_id && *project == checkpoint.project_id
                 }) =>
             {
-                attest::verify_foundry_acceptance(
+                attest::verify_studio_acceptance(
                     &req.acceptance_payload_b64,
                     &req.acceptance_signature_hex,
                     key,
