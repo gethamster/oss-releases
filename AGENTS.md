@@ -1,0 +1,43 @@
+# oss-releases
+
+Read and apply the [shared contributor guide](.agents/oss-delivery/AGENTS.md)
+from [oss-delivery](https://github.com/gethamster/oss-delivery), pinned at
+`1fa9eb4630de5885ae521d6af3b080245a3e9965` in [.agents/oss-delivery/lock.json](.agents/oss-delivery/lock.json).
+The complete pack is available locally in `.agents/skills/`; `.claude/skills/`
+contains regular-file entrypoints to the same instructions.
+
+Always apply [verified-delivery](.agents/skills/verified-delivery/SKILL.md) and
+[workspace-cleanup](.agents/skills/workspace-cleanup/SKILL.md). Solve the requested
+problem, use proportionate proof, run relevant existing staging smoke/evals,
+and ship once the outcome and actual repository gates pass. Reuse valid evidence.
+Temporary repro tests may be removed when they add no continuing value. Do not
+add coverage quotas, mandatory test-first work, independent review, full-suite
+reruns, or another approval round by default. Carry existing user authorization
+through delivery; ask only for a genuinely missing decision or permission.
+
+These notes and nested contributor files add repository facts and affected
+commands, not extra process gates. Product authorization and data boundaries
+remain part of correct behavior. Runtime-agent instructions describe agents
+running inside the product and do not override this contributor workflow.
+Update shared guidance in oss-delivery, then sync the pinned copy; do not fork
+its managed files locally.
+
+## Repository scope
+
+Releases owns preview and promotion of validated source and artifact identities.
+Keep the Horde validation checkpoint, Adam acceptance, preview identity, expected
+main head, and deployed digest consistent. Do not replace its promotion protocol
+with a GitHub-triggered bypass or replay an uncertain promotion as a new operation.
+
+Keep signing keys, API credentials, project configuration secrets, and SQLite
+runtime state out of Git. Deployment destinations come from trusted operator
+configuration, not arbitrary client requests. Google Cloud access uses CLI tools
+with an explicit project; the operator performs expired authentication.
+
+## Relevant checks and delivery
+
+Use the affected Rust tests and [CI](.github/workflows/ci.yml) for formatting,
+lint, and test requirements. [README.md](README.md) documents the service contract,
+local setup, and supported deployment paths. A process health check alone does
+not verify promotion. Smoke-test the affected path when behavior changes; do not
+require a promotion or application release for guidance-only changes.
