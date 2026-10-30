@@ -2,7 +2,7 @@
 
 Read and apply the [shared contributor guide](.agents/oss-delivery/AGENTS.md)
 from [oss-delivery](https://github.com/gethamster/oss-delivery), pinned at
-`1fa9eb4630de5885ae521d6af3b080245a3e9965` in [.agents/oss-delivery/lock.json](.agents/oss-delivery/lock.json).
+`4b515bf38dc40b1d4228226b4eac6b0ebfe21e5e` in [.agents/oss-delivery/lock.json](.agents/oss-delivery/lock.json).
 The complete pack is available locally in `.agents/skills/`; `.claude/skills/`
 contains regular-file entrypoints to the same instructions.
 
@@ -41,3 +41,6 @@ lint, and test requirements. [README.md](README.md) documents the service contra
 local setup, and supported deployment paths. A process health check alone does
 not verify promotion. Smoke-test the affected path when behavior changes; do not
 require a promotion or application release for guidance-only changes.
+
+Contributor-only changes are excluded from application CI. Code and mixed changes
+keep the existing checks.

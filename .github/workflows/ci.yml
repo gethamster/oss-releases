@@ -1,7 +1,17 @@
 name: CI
 on:
   pull_request:
+    paths-ignore:
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - ".agents/**"
+      - ".claude/skills/**"
   push:
+    paths-ignore:
+      - "AGENTS.md"
+      - "CLAUDE.md"
+      - ".agents/**"
+      - ".claude/skills/**"
     branches: [main]
 jobs:
   verify:
