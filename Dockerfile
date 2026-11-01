@@ -1,6 +1,6 @@
 FROM rust:1.98-bookworm AS build
 WORKDIR /src
-COPY Cargo.toml Cargo.lock ./
+COPY Cargo.toml Cargo.lock LICENSE ./
 COPY src ./src
 RUN --mount=type=cache,id=release-cargo-registry,target=/usr/local/cargo/registry,sharing=locked \
     --mount=type=cache,id=release-cargo-git,target=/usr/local/cargo/git,sharing=locked \
@@ -14,6 +14,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
     apt-get update && apt-get install -y --no-install-recommends google-cloud-cli && \
     rm -rf /var/lib/apt/lists/*
 COPY --from=build /out/releases /usr/local/bin/releases
+COPY --from=build /src/LICENSE /usr/local/share/licenses/releases/LICENSE
 RUN groupadd --gid 10001 releases && useradd --uid 10001 --gid 10001 --no-create-home releases && \
     mkdir -p /var/lib/releases && chown 10001:10001 /var/lib/releases
 USER 10001:10001
@@ -27,6 +28,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends ca-certificates
 COPY --from=docker:27.5.1-cli /usr/local/bin/docker /usr/local/bin/docker
 COPY --from=docker:27.5.1-cli /usr/local/libexec/docker/cli-plugins/docker-compose /usr/local/libexec/docker/cli-plugins/docker-compose
 COPY --from=build /out/releases /usr/local/bin/releases
+COPY --from=build /src/LICENSE /usr/local/share/licenses/releases/LICENSE
 RUN groupadd --gid 10001 releases && useradd --uid 10001 --gid 10001 --no-create-home releases && \
     mkdir -p /var/lib/releases && chown 10001:10001 /var/lib/releases
 ARG SOURCE_COMMIT

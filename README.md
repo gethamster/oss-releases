@@ -160,3 +160,12 @@ After deployment health succeeds, the same SQLite transaction that saves release
 `GET /v1/sync?tenant_id=<tenant>&project_id=<project>` returns schema version 1, exact scope, enabled status, observations, and publications. `POST /v1/sync/<release-id>/retry` uses the same query scope and returns that status as JSON with HTTP 202. Both require the existing Releases bearer token and a registered exact tenant/project pair. This API is a trusted internal service boundary; Adam enforces end-user project authorization before proxying requests. Publication states are separate from release states: `pending`, `published`, `retryable_failure`, and `held`. Per-project database claims expire after 120 seconds, renew every 15 seconds, and fence Git operations and database commits against stale owners. The existing single active promotion-replica requirement remains.
 
 Local host Docker and verified native process targets are documented in [deployment profiles](docs/deployment-profiles.md).
+
+## License
+
+Hamster-authored work and modifications are source-available under the
+[Apache License 2.0 with Commons Clause License Condition v1.0](LICENSE).
+The Commons Clause restricts selling the software as defined in that license;
+this combination is not an OSI-approved open source license. Separately licensed
+upstream and third-party materials retain their existing licenses and notices.
+Licenses already granted for earlier versions remain in effect.
