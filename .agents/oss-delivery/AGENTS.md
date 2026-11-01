@@ -30,11 +30,33 @@ must be explicitly selected and reviewed for that audience.
 
 ## Delivery
 
+Always fast-forward. Work against the current canonical architecture and fix forward. Do
+not plan for, implement, or maintain rollbacks, legacy adapters, dual protocols,
+backports that preserve obsolete architectures, or speculative compatibility layers. Do
+not create technical debt to accommodate old instances. Update affected consumers
+coherently, remove superseded implementation paths within the authorized scope, and
+verify the real current user flow.
+
+Drive changes through the shortest authorized loop: make the smallest complete
+increment work locally with relevant checks, push, release; repeat. Production is
+the goal unless the user specifies a narrower endpoint. Preserve upstream as the
+foundation. Status updates and local usability are progress, not extra gates or
+stopping points. Report real blockers promptly and keep independent work moving.
+
 Always apply [verified-delivery](../skills/verified-delivery/SKILL.md): solve
 the requested problem, run relevant staging smoke/evals and required checks,
 decide pass or fail, and ship. Do not turn a bounded fix into speculative
 engineering, permanent test infrastructure, or repeated review loops. Honor
 narrower requests and existing protections; do not ask again for granted authority.
+
+Local development is authorized without additional approval. Create and iterate
+installation-owned local services, isolated test databases, test users and agent
+principals, and disposable development credentials as needed to build and verify
+the system. This includes local configuration, restarts, token exchange, and
+credential rotation within those development resources. Preserve shared local
+state and other contributors' work, and keep credentials out of logs and Git.
+This standing authorization does not extend to production credentials, remote
+customer resources, spending money, or irreversible deletion of existing data.
 
 Verified-delivery governs the amount of process across this pack. Specialist skills
 and source digests guide the affected work; they do not add tests, reviews, CI jobs,
@@ -66,7 +88,7 @@ journeys they support.
 
 Use [domain-language](../skills/domain-language/SKILL.md) when naming or
 editing domain terms in prose or identifiers. Preserve established meanings and
-treat published identifier changes as compatibility work.
+update published identifiers and affected consumers coherently on the current architecture.
 
 Use [technical-documentation](../skills/technical-documentation/SKILL.md)
 when documenting or changing service contracts, architecture, or operational

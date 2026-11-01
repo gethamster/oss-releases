@@ -545,7 +545,7 @@ mod tests {
         let target = DockerComposeConfig {
             registry_transport: None,
             daemon_url: "tcp://docker:2375".into(),
-            project_name: "foundry-system".into(),
+            project_name: "studio-system".into(),
             service: "app".into(),
             port: 17320,
             preview_port: 17330,
