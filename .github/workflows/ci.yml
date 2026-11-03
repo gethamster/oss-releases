@@ -13,6 +13,9 @@ on:
       - ".agents/**"
       - ".claude/skills/**"
     branches: [main]
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   verify:
     runs-on: oss-ubuntu24-x64
