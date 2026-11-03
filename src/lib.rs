@@ -17,3 +17,5 @@ pub use model::{ReleaseRecord, ReleaseRequest};
 pub mod sync;
 
 pub mod native;
+
+pub mod telemetry;

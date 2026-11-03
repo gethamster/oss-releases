@@ -147,7 +147,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .route("/v1/events", get(events))
                 .route("/v1/sync", get(sync_status))
                 .route("/v1/sync/{release_id}/retry", post(sync_retry))
-                .with_state(state);
+                .with_state(state)
+                .layer(axum::middleware::from_fn(releases::telemetry::observe));
             let bind: SocketAddr = std::env::var("RELEASES_BIND")
                 .unwrap_or_else(|_| "127.0.0.1:8082".into())
                 .parse()?;

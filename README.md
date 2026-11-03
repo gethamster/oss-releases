@@ -169,3 +169,13 @@ The Commons Clause restricts selling the software as defined in that license;
 this combination is not an OSI-approved open source license. Separately licensed
 upstream and third-party materials retain their existing licenses and notices.
 Licenses already granted for earlier versions remain in effect.
+
+## Request telemetry
+
+Set `OTEL_EXPORTER_OTLP_ENDPOINT` to the private Signals ingestion origin and
+`SYSTEM_TELEMETRY_TOKEN_FILE` to a regular mode-0600 file containing a producer
+credential. Use a dedicated `delivery` scope credential for Releases, bound to
+the installation's tenant/project/environment. The HTTP server exports request
+method, matched route, response status, and duration through a bounded asynchronous
+queue. It does not export request bodies, credentials, or acceptance keys.
+Export failures are reported on stderr and do not interrupt release operations.
