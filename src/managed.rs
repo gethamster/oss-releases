@@ -9,6 +9,9 @@ use std::{
     path::{Component, Path},
 };
 
+mod leases;
+pub use leases::Claim;
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {
@@ -95,6 +98,12 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         tenant_id TEXT NOT NULL,
         project_id TEXT NOT NULL,
         record_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS managed_build_leases (
+        build_id TEXT PRIMARY KEY REFERENCES managed_builds(id),
+        worker TEXT NOT NULL,
+        token TEXT NOT NULL,
+        expires_at INTEGER NOT NULL
     );",
     )?;
     Ok(())

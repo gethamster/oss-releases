@@ -1,0 +1,89 @@
+use super::{Build, State};
+use crate::store::Store;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use std::error::Error;
+
+/// A bounded execution lease. Its token fences results from an expired worker.
+#[derive(Clone, Debug)]
+pub struct Claim {
+    pub build: Build,
+    pub token: String,
+    pub expires_at: i64,
+}
+
+fn expiry(now: i64, seconds: i64) -> Result<i64, Box<dyn Error>> {
+    if now < 0 || !(1..=3600).contains(&seconds) {
+        return Err("invalid managed build lease duration".into());
+    }
+    now.checked_add(seconds)
+        .ok_or_else(|| "lease expiry overflow".into())
+}
+
+impl Store {
+    /// Claim queued work or recover expired work atomically across dispatchers.
+    /// Time is supplied by the trusted service clock, never by a worker request.
+    pub fn claim_build(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        worker: &str,
+        now: i64,
+        seconds: i64,
+    ) -> Result<Option<Claim>, Box<dyn Error>> {
+        let expires_at = expiry(now, seconds)?;
+        if worker.is_empty() || worker.len() > 256 || worker.chars().any(char::is_control) {
+            return Err("invalid managed build worker".into());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let json: Option<String> = tx.query_row(
+            "SELECT record_json FROM managed_builds WHERE id=?1 AND tenant_id=?2 AND project_id=?3",
+            params![id, tenant, project], |row| row.get(0),
+        ).optional()?;
+        let Some(json) = json else { return Ok(None) };
+        let mut build: Build = serde_json::from_str(&json)?;
+        if !matches!(build.state, State::Queued | State::Running) {
+            return Ok(None);
+        }
+        let token = uuid::Uuid::new_v4().to_string();
+        let changed = tx.execute(
+            "INSERT INTO managed_build_leases(build_id,worker,token,expires_at) VALUES(?1,?2,?3,?4)
+            ON CONFLICT(build_id) DO UPDATE SET worker=excluded.worker,token=excluded.token,expires_at=excluded.expires_at
+            WHERE managed_build_leases.expires_at<=?5",
+            params![id, worker, token, expires_at, now],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        build.state = State::Running;
+        tx.execute(
+            "UPDATE managed_builds SET record_json=?2 WHERE id=?1",
+            params![id, serde_json::to_string(&build)?],
+        )?;
+        tx.commit()?;
+        Ok(Some(Claim {
+            build,
+            token,
+            expires_at,
+        }))
+    }
+
+    /// Renew only the current live lease; expiration always requires a new claim.
+    pub fn renew_build(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        now: i64,
+        seconds: i64,
+    ) -> Result<bool, Box<dyn Error>> {
+        let expires_at = expiry(now, seconds)?;
+        Ok(self.conn.execute(
+            "UPDATE managed_build_leases SET expires_at=MAX(expires_at,?1)
+            WHERE build_id=?2 AND token=?3 AND expires_at>?4
+            AND EXISTS(SELECT 1 FROM managed_builds WHERE id=?2 AND tenant_id=?5 AND project_id=?6)",
+            params![expires_at,id,token,now,tenant,project],
+        )? == 1)
+    }
+}
