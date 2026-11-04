@@ -47,6 +47,9 @@ pub struct Execute {
     result: PathBuf,
     #[arg(long,default_value_t=900,value_parser=clap::value_parser!(u64).range(1..=3540))]
     timeout_seconds: u64,
+    /// Read resolved secrets from stdin; never from argv or a control file.
+    #[arg(long)]
+    secrets_stdin: bool,
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
@@ -135,7 +138,19 @@ impl Execute {
             Duration::from_secs(self.timeout_seconds),
             256 * 1024 * 1024,
         )?;
-        let execution = runner.execute(&snapshot, &build, &spool)?;
+        let secrets = if self.secrets_stdin {
+            let mut bytes = Vec::new();
+            std::io::stdin()
+                .take(512 * 1024 + 1)
+                .read_to_end(&mut bytes)?;
+            if bytes.len() > 512 * 1024 {
+                return Err("secret input exceeds its limit".into());
+            }
+            serde_json::from_slice(&bytes).map_err(|_| "invalid secret input")?
+        } else {
+            std::collections::BTreeMap::new()
+        };
+        let execution = runner.execute_with_secrets(&snapshot, &build, &spool, &secrets)?;
         execution.verify(&build, &spool)?;
         let mut output = stage(&self.result)?;
         serde_json::to_writer(output.as_file_mut(), &execution)?;

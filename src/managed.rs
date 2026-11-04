@@ -10,6 +10,7 @@ use std::{
     path::{Component, Path},
 };
 
+mod secret_input;
 mod secrets;
 pub use secrets::SecretBinding;
 mod leases;

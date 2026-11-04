@@ -19,6 +19,10 @@ pub struct DaggerRecipe {
     checks: BTreeMap<String, String>,
     #[serde(default)]
     variables_argument: Option<String>,
+    #[serde(default)]
+    secret_arguments: BTreeMap<String, String>,
+    #[serde(default)]
+    secret_versions_argument: Option<String>,
 }
 
 impl DaggerRecipe {
@@ -38,6 +42,11 @@ impl DaggerRecipe {
                 "recipe must declare variables_argument to receive configured build variables"
                     .into(),
             );
+        }
+        if recipe.secret_arguments.keys().collect::<BTreeSet<_>>()
+            != build.configuration.secrets.keys().collect::<BTreeSet<_>>()
+        {
+            return Err("recipe secret arguments differ from configured build bindings".into());
         }
         let root = snapshot.path().canonicalize()?;
         let module = snapshot.path().join(&recipe.module).canonicalize()?;
@@ -67,6 +76,24 @@ impl DaggerRecipe {
             || self.variables_argument.as_ref().is_some_and(|argument| {
                 !function(argument) || ["platform", "source"].contains(&argument.as_str())
             })
+            || self.secret_arguments.values().any(|arg| {
+                !function(arg)
+                    || ["source", "platform"].contains(&arg.as_str())
+                    || Some(arg) == self.variables_argument.as_ref()
+            })
+            || self
+                .secret_arguments
+                .values()
+                .collect::<BTreeSet<_>>()
+                .len()
+                != self.secret_arguments.len()
+            || (!self.secret_arguments.is_empty() && self.secret_versions_argument.is_none())
+            || self.secret_versions_argument.as_ref().is_some_and(|arg| {
+                !function(arg)
+                    || ["source", "platform"].contains(&arg.as_str())
+                    || Some(arg) == self.variables_argument.as_ref()
+                    || self.secret_arguments.values().any(|other| other == arg)
+            })
             || !function(&self.build)
             || self.module.is_empty()
             || self.module.len() > 1024
@@ -84,6 +111,13 @@ impl DaggerRecipe {
 
     pub fn variables_argument(&self) -> Option<&str> {
         self.variables_argument.as_deref()
+    }
+
+    pub fn secret_arguments(&self) -> &BTreeMap<String, String> {
+        &self.secret_arguments
+    }
+    pub fn secret_versions_argument(&self) -> Option<&str> {
+        self.secret_versions_argument.as_deref()
     }
 
     pub fn module(&self) -> &str {
