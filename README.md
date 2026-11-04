@@ -78,6 +78,38 @@ not execute a recipe, publish artifacts, merge source, or deploy software. Worke
 leases, completion evidence, and a private artifact spool are available through
 the managed library for the subsequent execution integration.
 
+### Managed artifact publication
+
+Publish a completed managed build separately from execution:
+
+```sh
+releases managed-publish --config /private/destination.json \
+  --database /private/releases.db --artifact-spool /private/artifacts \
+  --tenant example-tenant --project example-project --build BUILD_ID
+```
+
+The build must have succeeded with its required evidence and have `publish` or
+`deploy` mode. The destination file contains metadata and credential references:
+
+```json
+{
+  "endpoint": "https://s3.example.com",
+  "bucket": "private-artifacts",
+  "region": "us-east-1",
+  "prefix": "releases",
+  "access_key_env": "ARTIFACT_ACCESS_KEY",
+  "secret_key_env": "ARTIFACT_SECRET_KEY"
+}
+```
+
+Credentials belong to the publication process, outside the build sandbox. S3
+and R2 endpoints must support atomic `If-None-Match: *` object creation. This
+uploader handles files up to 256 MiB, verifies uploaded bytes, and does not
+request public access. Larger objects require the forthcoming multipart path.
+Publication identity, success, and failure are durable and separate from the
+build result. Retrying the command reconciles immutable objects without running
+Dagger. The artifact spool must remain available until publication completes.
+
 ### Promotion API
 
 `POST /v1/previews` accepts `{checkpoint_payload_b64, checkpoint_signature_hex}`. The checkpoint payload is the exact JSON bytes emitted by Horde, base64 encoded. The signature is lowercase hex HMAC-SHA256 over `horde-run-checkpoint-v1\0` plus those bytes using the dedicated shared key. The decoded payload contains tenant, project, Thread, Brief, Run, branch ref, commit SHA, validation ID, and passed check command arrays. A preview is keyed to one Run commit and validation; the Cloud Run service URL remains stable for the Run while later checkpoints can replace its image. `GET /v1/previews/{preview_id}` returns its state, commit, image digest, build ID, and URL.

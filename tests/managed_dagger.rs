@@ -109,16 +109,16 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     assert_eq!(artifact.name, "hello.txt");
     let file = spool.verify("tenant", "project", artifact).unwrap();
     assert_eq!(std::fs::read(file).unwrap(), b"Hello from linux/amd64\n");
-    let publisher = S3Destination {
+    let destination = S3Destination {
         endpoint: std::env::var("SYSTEM_KNOWLEDGE_S3_ENDPOINT").unwrap(),
         bucket: std::env::var("SYSTEM_KNOWLEDGE_S3_BUCKET").unwrap(),
         region: "us-east-1".into(),
         prefix: format!("dagger-fixture-{}", uuid::Uuid::new_v4()),
         access_key_env: "SYSTEM_KNOWLEDGE_S3_ACCESS_KEY".into(),
         secret_key_env: "SYSTEM_KNOWLEDGE_S3_SECRET_KEY".into(),
-    }
-    .connect()
-    .unwrap();
+    };
+    let config = root.path().join("destination.json");
+    std::fs::write(&config, serde_json::to_vec(&destination).unwrap()).unwrap();
     store
         .finish_build(
             "tenant",
@@ -129,13 +129,38 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
             execution.outcome,
         )
         .unwrap();
-    let published = publisher
-        .publish_build(&store, &spool, "tenant", "project", &build.id)
-        .await
+    let response = Command::new(env!("CARGO_BIN_EXE_releases"))
+        .args([
+            "managed-publish",
+            "--tenant",
+            "tenant",
+            "--project",
+            "project",
+            "--build",
+            &build.id,
+            "--config",
+        ])
+        .arg(config)
+        .arg("--database")
+        .arg(root.path().join("releases.db"))
+        .arg("--artifact-spool")
+        .arg(root.path().join("artifacts"))
+        .env_remove("RELEASES_CONFIG")
+        .env_remove("RELEASES_HORDE_ATTESTATION_KEY")
+        .env_remove("RELEASES_ADAM_ACCEPTANCE_KEY")
+        .output()
         .unwrap();
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    let published: releases::managed::Publication =
+        serde_json::from_slice(&response.stdout).unwrap();
     assert_eq!(published.artifacts.len(), 1);
     drop(store);
     let store = Store::open(root.path().join("releases.db")).unwrap();
+    let publisher = destination.connect().unwrap();
     assert_eq!(
         publisher
             .publish_build(&store, &spool, "tenant", "project", &build.id)
@@ -148,7 +173,7 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
         State::Succeeded
     );
     println!(
-        "verified merged source → Dagger → retained artifact in {:?}",
+        "verified merged source → Dagger → durable S3 publication in {:?}",
         started.elapsed()
     );
 }
