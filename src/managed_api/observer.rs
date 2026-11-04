@@ -75,7 +75,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn polling_restarts_deduplicate_and_disabled_projects_stop_observation() {
+    async fn polling_observes_only_merged_branches_and_deduplicates() {
         let root = tempfile::tempdir().unwrap();
         let source = root.path().join("source");
         std::fs::create_dir(&source).unwrap();
