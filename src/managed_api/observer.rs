@@ -29,7 +29,14 @@ pub(super) async fn run(api: Api, mut stop: tokio::sync::watch::Receiver<bool>) 
             _=stop.changed()=>return,
             _=interval.tick()=>{}
         }
-        let batch = stream::iter(api.scopes.iter()).for_each_concurrent(4, |scope| async {
+        let scopes = match api.configured_scopes() {
+            Ok(scopes) => scopes,
+            Err(_) => {
+                eprintln!("managed project discovery failed");
+                continue;
+            }
+        };
+        let batch = stream::iter(scopes.iter()).for_each_concurrent(4, |scope| async {
             if once(&api, scope).await.is_err() {
                 eprintln!(
                     "managed source reconciliation failed for {}/{}",
@@ -95,6 +102,7 @@ mod tests {
             database: root.path().join("releases.db"),
             artifact_spool: None,
             scopes: Arc::new(BTreeSet::from([scope.clone()])),
+            enrollment_tenants: Arc::default(),
             token: Arc::new("unused".into()),
         };
         let store = Store::open(&api.database).unwrap();

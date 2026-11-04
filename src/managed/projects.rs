@@ -40,6 +40,15 @@ impl Store {
         Ok(())
     }
 
+    /// List configured project identities for an authorized controller to filter.
+    pub fn managed_project_scopes(&self) -> Result<Vec<(String, String)>, Box<dyn Error>> {
+        let mut statement = self.conn.prepare(
+            "SELECT tenant_id,project_id FROM managed_projects ORDER BY tenant_id,project_id",
+        )?;
+        let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
+        rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)
+    }
+
     /// Return only the configuration owned by the specified tenant and project.
     pub fn managed_project(
         &self,

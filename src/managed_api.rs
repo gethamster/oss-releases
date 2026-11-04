@@ -25,6 +25,9 @@ pub struct Serve {
     scopes: PathBuf,
     #[arg(long)]
     artifact_spool: Option<PathBuf>,
+    /// JSON array of enrolled Studio organization UUIDs; new project UUIDs may configure themselves.
+    #[arg(long)]
+    enrollment_tenants: Option<PathBuf>,
     #[arg(long)]
     publications: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8083")]
@@ -43,6 +46,7 @@ struct Api {
     database: PathBuf,
     artifact_spool: Option<PathBuf>,
     scopes: Arc<BTreeSet<Scope>>,
+    enrollment_tenants: Arc<BTreeSet<String>>,
     token: Arc<String>,
 }
 
@@ -51,18 +55,37 @@ impl Api {
         if !crate::authorized(headers, &self.token) {
             return Err(StatusCode::UNAUTHORIZED);
         }
-        if !self.scopes.contains(&Scope {
-            tenant_id: scope.0.clone(),
-            project_id: scope.1.clone(),
-        }) {
+        if !self.allows(scope) {
             return Err(StatusCode::FORBIDDEN);
         }
         Ok(())
+    }
+    fn allows(&self, scope: &(String, String)) -> bool {
+        self.scopes.contains(&Scope {
+            tenant_id: scope.0.clone(),
+            project_id: scope.1.clone(),
+        }) || (self.enrollment_tenants.contains(&scope.0)
+            && uuid::Uuid::parse_str(&scope.1).is_ok())
+    }
+
+    fn configured_scopes(&self) -> Result<Vec<Scope>, StatusCode> {
+        let store = Store::open(&self.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        Ok(store
+            .managed_project_scopes()
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .into_iter()
+            .filter(|scope| self.allows(scope))
+            .map(|(tenant_id, project_id)| Scope {
+                tenant_id,
+                project_id,
+            })
+            .collect())
     }
 }
 
 fn router(api: Api) -> Router {
     Router::new()
+        .route("/v1/managed/projects", get(projects))
         .route(
             "/v1/managed/{tenant}/{project}/configuration",
             get(configuration).put(configure),
@@ -95,6 +118,16 @@ fn router(api: Api) -> Router {
         )
         .layer(DefaultBodyLimit::max(65_536))
         .with_state(api)
+}
+
+async fn projects(
+    State(api): State<Api>,
+    headers: HeaderMap,
+) -> Result<Json<Vec<Scope>>, StatusCode> {
+    if !crate::authorized(&headers, &api.token) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    api.configured_scopes().map(Json)
 }
 
 async fn reconcile(
@@ -206,7 +239,20 @@ async fn configure(
 impl Serve {
     pub async fn run(&self) -> Result<(), Box<dyn Error>> {
         let scopes: BTreeSet<Scope> = crate::managed_worker::read_json(&self.scopes)?;
-        if scopes.is_empty()
+        let enrollment_tenants: BTreeSet<String> = self
+            .enrollment_tenants
+            .as_deref()
+            .map(crate::managed_worker::read_json)
+            .transpose()?
+            .unwrap_or_default();
+        if enrollment_tenants.len() > 1024
+            || enrollment_tenants
+                .iter()
+                .any(|id| uuid::Uuid::parse_str(id).is_err())
+        {
+            return Err("enrolled tenants must be Studio organization UUIDs".into());
+        }
+        if (scopes.is_empty() && enrollment_tenants.is_empty())
             || scopes.len() > 1024
             || scopes.iter().any(|s| {
                 [&s.tenant_id, &s.project_id]
@@ -230,6 +276,7 @@ impl Serve {
             database: self.database.clone(),
             artifact_spool: self.artifact_spool.clone(),
             scopes: Arc::new(scopes),
+            enrollment_tenants: Arc::new(enrollment_tenants),
             token: Arc::new(token),
         };
         let (stop, receiver) = tokio::sync::watch::channel(false);
@@ -263,6 +310,24 @@ mod tests {
     use super::*;
     use serde_json::json;
 
+    #[test]
+    fn organization_enrollment_admits_only_its_project_ids() {
+        let root = tempfile::tempdir().unwrap();
+        let tenant = uuid::Uuid::new_v4().to_string();
+        let project = uuid::Uuid::new_v4().to_string();
+        let api = Api {
+            database: root.path().join("releases.db"),
+            artifact_spool: None,
+            scopes: Arc::default(),
+            token: Arc::new("t".repeat(40)),
+            enrollment_tenants: Arc::new(BTreeSet::from([tenant.clone()])),
+        };
+        assert!(api.allows(&(tenant.clone(), project.clone())));
+        assert!(!api.allows(&("other".into(), project)));
+        assert!(!api.allows(&(tenant, "not-a-project-id".into())));
+        assert!(api.configured_scopes().unwrap().is_empty());
+    }
+
     #[tokio::test]
     async fn private_settings_enforce_scope_versions_and_survive_service_restart() {
         let root = tempfile::tempdir().unwrap();
@@ -273,6 +338,7 @@ mod tests {
                 tenant_id: "tenant".into(),
                 project_id: "project".into(),
             }])),
+            enrollment_tenants: Arc::default(),
             token: Arc::new("t".repeat(40)),
         };
         Store::open(&api.database).unwrap();
