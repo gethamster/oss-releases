@@ -2,7 +2,7 @@
 use super::{Api, Scope};
 use futures_util::{StreamExt, stream};
 use releases::{
-    managed::{ArtifactStore, S3Destination, S3Publisher},
+    managed::{ArtifactStore, Destination, Publisher},
     store::Store,
 };
 use serde::Deserialize;
@@ -13,12 +13,12 @@ use std::{collections::BTreeSet, error::Error, path::Path, sync::Arc, time::Dura
 struct Configuration {
     tenant_id: String,
     project_id: String,
-    destination: S3Destination,
+    destination: Destination,
 }
 
 pub(super) struct Target {
     scope: Scope,
-    publisher: S3Publisher,
+    publisher: Publisher,
 }
 
 pub(super) fn load(

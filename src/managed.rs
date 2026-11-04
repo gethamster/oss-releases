@@ -22,6 +22,8 @@ mod recipe;
 pub use recipe::DaggerRecipe;
 mod runner;
 pub use runner::{DaggerRunner, Execution};
+mod destination;
+pub use destination::{Destination, Publisher};
 mod github;
 pub use github::{GithubDestination, GithubPublisher};
 mod publication;

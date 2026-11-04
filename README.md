@@ -72,7 +72,7 @@ publication credentials.
 To publish successful builds automatically, supply
 `--publications /private/publication-targets.json` to `managed-serve`. The file
 is an array of `{ "tenant_id": "...", "project_id": "...", "destination": ... }`,
-where `destination` is the S3 configuration described below. Each target must
+where `destination` is one of the destination configurations described below. Each target must
 have a unique enrolled scope. An artifact spool is required, and the project's
 current mode must be `publish` or `deploy`. Without this file automatic
 publication remains disabled.
@@ -267,6 +267,25 @@ request public access. Larger objects require the forthcoming multipart path.
 Publication identity, success, and failure are durable and separate from the
 build result. Retrying the command reconciles immutable objects without running
 Dagger. The artifact spool must remain available until publication completes.
+
+For GitHub Release assets, select an existing release instead:
+
+```json
+{
+  "repository": "example-owner/example-repository",
+  "release_id": 123,
+  "token_env": "GITHUB_PUBLICATION_TOKEN"
+}
+```
+
+The credential needs repository Contents write permission. The same destination
+works with `managed-publish` or the automatic publication configuration. It does
+not require a GitHub Actions build. The publisher never creates or changes a Git
+tag, creates a release, changes repository visibility, or deletes an asset.
+Names contain each artifact digest; retries inspect existing assets and download
+their bytes before accepting them. A conflicting or incomplete asset fails the
+publication and remains available for operator inspection. Successful publication
+and failed publication retain separate status from the original successful build.
 
 ### Promotion API
 
