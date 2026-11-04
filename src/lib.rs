@@ -8,6 +8,7 @@ pub mod git;
 pub mod model;
 pub mod preview;
 pub mod publish;
+pub mod source;
 pub mod store;
 
 pub use config::Config;

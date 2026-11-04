@@ -1,0 +1,225 @@
+//! Read the configured release branch without merging or writing any source ref.
+//!
+//! The source host owns review and merge policy. This snapshot records what was
+//! actually merged; it does not interpret a delivery result as approval.
+use base64::Engine as _;
+use serde::{Deserialize, Serialize};
+use std::{
+    error::Error,
+    io::{Read, Seek, SeekFrom},
+    path::Path,
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+use tempfile::TempDir;
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Source {
+    pub provider: Provider,
+    pub tenant_id: String,
+    pub project_id: String,
+    pub repository_id: String,
+    pub remote: String,
+    pub branch: String,
+    pub credential_env: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Provider {
+    Github,
+    OurGit,
+}
+
+/// Immutable input to a managed build, independent of the delivery agent.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct MergedRevision {
+    pub schema_version: u32,
+    pub tenant_id: String,
+    pub project_id: String,
+    pub repository_id: String,
+    pub branch_ref: String,
+    pub commit_sha: String,
+    pub tree_sha: String,
+}
+
+pub struct Snapshot {
+    directory: TempDir,
+    pub revision: MergedRevision,
+}
+
+impl Snapshot {
+    pub fn path(&self) -> &Path {
+        self.directory.path()
+    }
+}
+
+fn git(
+    directory: &Path,
+    args: &[&str],
+    source: &Source,
+    authenticate: bool,
+) -> Result<String, Box<dyn Error>> {
+    let mut command = Command::new("git");
+    command
+        .env_clear()
+        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .args([
+            "-c",
+            "core.hooksPath=/dev/null",
+            "-c",
+            "credential.helper=",
+            "-c",
+            "http.followRedirects=false",
+        ])
+        .args(args)
+        .current_dir(directory)
+        .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_CONFIG_GLOBAL", "/dev/null")
+        .env("GIT_CONFIG_SYSTEM", "/dev/null")
+        .stdin(Stdio::null())
+        .stderr(Stdio::null());
+    if authenticate && let Some(name) = &source.credential_env {
+        let token = std::env::var(name).map_err(|_| "source credential is unavailable")?;
+        if token.is_empty() || token.contains(['\r', '\n']) {
+            return Err("source credential is invalid".into());
+        }
+        let header = match source.provider {
+            Provider::Github => format!(
+                "Basic {}",
+                base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{token}"))
+            ),
+            Provider::OurGit => format!("Bearer {token}"),
+        };
+        command
+            .env("GIT_CONFIG_COUNT", "1")
+            .env(
+                "GIT_CONFIG_KEY_0",
+                format!("http.{}.extraHeader", source.remote),
+            )
+            .env("GIT_CONFIG_VALUE_0", format!("Authorization: {header}"));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut output = tempfile::tempfile()?;
+    command.stdout(Stdio::from(output.try_clone()?));
+    let mut child = command.spawn()?;
+    let deadline = Instant::now() + Duration::from_secs(30);
+    loop {
+        if let Some(status) = child.try_wait()? {
+            if !status.success() {
+                return Err("cannot read the configured source branch".into());
+            }
+            break;
+        }
+        if Instant::now() >= deadline {
+            #[cfg(unix)]
+            // SAFETY: the child owns its new process group; kill only that group.
+            unsafe {
+                libc::kill(-(child.id() as i32), libc::SIGKILL);
+            }
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err("source read timed out".into());
+        }
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    output.seek(SeekFrom::Start(0))?;
+    let mut result = String::new();
+    output.take(65_537).read_to_string(&mut result)?;
+    if result.len() > 65_536 {
+        return Err("source response exceeds its limit".into());
+    }
+    Ok(result.trim().to_owned())
+}
+
+impl Source {
+    pub fn observe(&self) -> Result<Snapshot, Box<dyn Error>> {
+        for value in [&self.tenant_id, &self.project_id, &self.repository_id] {
+            if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
+                return Err("source identity is missing or invalid".into());
+            }
+        }
+        let reference = format!("refs/heads/{}", self.branch);
+        if !crate::git::valid_ref(&reference) || self.branch.starts_with("refs/") {
+            return Err("source branch must be a valid short branch name".into());
+        }
+        if self.remote.is_empty() || self.remote.starts_with('-') || self.remote.contains('\0') {
+            return Err("invalid source remote".into());
+        }
+        if self.remote.contains("://") {
+            let remote = url::Url::parse(&self.remote)?;
+            if !matches!(remote.scheme(), "http" | "https")
+                || !remote.username().is_empty()
+                || remote.password().is_some()
+                || remote.query().is_some()
+                || remote.fragment().is_some()
+            {
+                return Err(
+                    "source remote must not contain credentials or query parameters".into(),
+                );
+            }
+        } else if !Path::new(&self.remote).is_absolute() {
+            return Err("a local source remote must be an absolute path".into());
+        }
+        let directory = tempfile::tempdir()?;
+        git(directory.path(), &["init", "--quiet"], self, false)?;
+        git(
+            directory.path(),
+            &["remote", "add", "origin", &self.remote],
+            self,
+            false,
+        )?;
+        git(
+            directory.path(),
+            &[
+                "fetch",
+                "--quiet",
+                "--no-tags",
+                "--depth=1",
+                "origin",
+                &reference,
+            ],
+            self,
+            true,
+        )?;
+        let commit_sha = git(
+            directory.path(),
+            &["rev-parse", "FETCH_HEAD^{commit}"],
+            self,
+            false,
+        )?;
+        let tree_sha = git(
+            directory.path(),
+            &["rev-parse", "FETCH_HEAD^{tree}"],
+            self,
+            false,
+        )?;
+        if !crate::git::valid_sha(&commit_sha) || !crate::git::valid_sha(&tree_sha) {
+            return Err("source returned an invalid object identity".into());
+        }
+        git(
+            directory.path(),
+            &["checkout", "--quiet", "--detach", &commit_sha],
+            self,
+            false,
+        )?;
+        Ok(Snapshot {
+            directory,
+            revision: MergedRevision {
+                schema_version: 1,
+                tenant_id: self.tenant_id.clone(),
+                project_id: self.project_id.clone(),
+                repository_id: self.repository_id.clone(),
+                branch_ref: reference,
+                commit_sha,
+                tree_sha,
+            },
+        })
+    }
+}
