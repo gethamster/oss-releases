@@ -9,6 +9,7 @@ use clap::Args;
 use releases::{managed::Project, store::Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
+mod artifacts;
 mod observer;
 
 #[derive(Args)]
@@ -17,6 +18,8 @@ pub struct Serve {
     database: PathBuf,
     #[arg(long)]
     scopes: PathBuf,
+    #[arg(long)]
+    artifact_spool: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8083")]
     bind: SocketAddr,
 }
@@ -31,6 +34,7 @@ struct Scope {
 #[derive(Clone)]
 struct Api {
     database: PathBuf,
+    artifact_spool: Option<PathBuf>,
     scopes: Arc<BTreeSet<Scope>>,
     token: Arc<String>,
 }
@@ -58,6 +62,10 @@ fn router(api: Api) -> Router {
         )
         .route("/v1/managed/{tenant}/{project}/builds", get(builds))
         .route("/v1/managed/{tenant}/{project}/builds/{id}", get(build))
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/artifacts/{digest}",
+            get(artifacts::download),
+        )
         .route(
             "/v1/managed/{tenant}/{project}/reconcile",
             axum::routing::post(reconcile),
@@ -180,6 +188,7 @@ impl Serve {
         let listener = tokio::net::TcpListener::bind(self.bind).await?;
         let api = Api {
             database: self.database.clone(),
+            artifact_spool: self.artifact_spool.clone(),
             scopes: Arc::new(scopes),
             token: Arc::new(token),
         };
@@ -217,6 +226,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let api = Api {
             database: root.path().join("releases.db"),
+            artifact_spool: Some(root.path().join("artifacts")),
             scopes: Arc::new(BTreeSet::from([Scope {
                 tenant_id: "tenant".into(),
                 project_id: "project".into(),
