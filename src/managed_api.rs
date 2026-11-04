@@ -12,6 +12,7 @@ use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, s
 mod artifacts;
 mod claims;
 mod observer;
+mod source;
 
 #[derive(Args)]
 pub struct Serve {
@@ -63,6 +64,10 @@ fn router(api: Api) -> Router {
         )
         .route("/v1/managed/{tenant}/{project}/builds", get(builds))
         .route("/v1/managed/{tenant}/{project}/builds/{id}", get(build))
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/source",
+            get(source::download),
+        )
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/claim",
             axum::routing::post(claims::claim),
