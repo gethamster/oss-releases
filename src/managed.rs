@@ -15,6 +15,8 @@ mod results;
 pub use results::{Artifact, Check, Outcome, Receipt};
 mod artifacts;
 pub use artifacts::ArtifactStore;
+mod reconcile;
+pub use reconcile::Project;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]

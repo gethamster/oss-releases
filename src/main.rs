@@ -26,6 +26,13 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve,
+    /// Reconcile one trusted project without enabling legacy delivery or promotion.
+    ManagedReconcile {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        database: PathBuf,
+    },
     /// Internal one-shot exec gate; it never listens or supervises a service.
     NativeExec {
         #[arg(long)]
@@ -58,6 +65,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Command::NativeExec { request, gate_fd } = &cli.command {
         return releases::native::execute(request, *gate_fd).map_err(Into::into);
+    }
+    if let Command::ManagedReconcile { config, database } = &cli.command {
+        let project: releases::managed::Project = serde_json::from_slice(&std::fs::read(config)?)?;
+        let build = project.reconcile(&Store::open(database)?)?;
+        println!("{}", serde_json::to_string(&build)?);
+        return Ok(());
     }
     let config = Config::load(&std::env::var("RELEASES_CONFIG")?)?;
     let db_path = std::env::var("RELEASES_DB")?;
@@ -96,6 +109,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     match cli.command {
         Command::NativeExec { .. } => {
             unreachable!("native exec exits before service configuration")
+        }
+        Command::ManagedReconcile { .. } => {
+            unreachable!("managed reconciliation exits before legacy configuration")
         }
         Command::Promote { request } => {
             let req = serde_json::from_slice(&std::fs::read(request)?)?;

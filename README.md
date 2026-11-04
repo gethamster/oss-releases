@@ -33,6 +33,53 @@ The Cloud Run project, region, service, image repository prefix, build identity,
 
 ## API
 
+### Managed source reconciliation
+
+Managed releases are opt-in and independent of the promotion API below. A
+trusted operator can reconcile one project's selected release branch with:
+
+```sh
+releases managed-reconcile --config /private/project.json --database /private/releases.db
+```
+
+The configuration names the source host, branch, source-controlled recipe, and
+required checks:
+
+```json
+{
+  "source": {
+    "provider": "github",
+    "tenant_id": "example-tenant",
+    "project_id": "example-project",
+    "repository_id": "github:example/project",
+    "remote": "https://github.com/example/project.git",
+    "branch": "main",
+    "credential_env": "PROJECT_SOURCE_TOKEN"
+  },
+  "mode": "build_only",
+  "revision": 1,
+  "recipe": "ci/release.json",
+  "platform": "linux/amd64",
+  "required_checks": ["test"]
+}
+```
+
+Omitting `mode`, or selecting `disabled`, performs no source read or dispatch.
+For an Our Git source, use `provider: "our_git"` and its configured remote.
+Keep credentials in the authorized process environment, never in the URL or
+configuration file. The source reader consumes `credential_env`; it does not
+pass that credential to builds.
+
+The command returns a durable queued-build record (or `null` when disabled).
+It records the actual branch commit, tree, recipe digest, configuration revision,
+platform, and required checks. Repeated calls reuse the same record; an unmerged
+thread branch is not observed. This command currently queues work only. It does
+not execute a recipe, publish artifacts, merge source, or deploy software. Worker
+leases, completion evidence, and a private artifact spool are available through
+the managed library for the subsequent execution integration.
+
+### Promotion API
+
 `POST /v1/previews` accepts `{checkpoint_payload_b64, checkpoint_signature_hex}`. The checkpoint payload is the exact JSON bytes emitted by Horde, base64 encoded. The signature is lowercase hex HMAC-SHA256 over `horde-run-checkpoint-v1\0` plus those bytes using the dedicated shared key. The decoded payload contains tenant, project, Thread, Brief, Run, branch ref, commit SHA, validation ID, and passed check command arrays. A preview is keyed to one Run commit and validation; the Cloud Run service URL remains stable for the Run while later checkpoints can replace its image. `GET /v1/previews/{preview_id}` returns its state, commit, image digest, build ID, and URL.
 
 `POST /v1/releases` accepts:

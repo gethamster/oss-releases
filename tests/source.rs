@@ -16,6 +16,69 @@ fn git(path: &Path, args: &[&str]) -> String {
 }
 
 #[test]
+fn managed_cli_reconciles_merged_source_without_legacy_service_configuration() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path();
+    git(path, &["init", "--quiet", "-b", "main"]);
+    git(path, &["config", "user.name", "Source test"]);
+    git(path, &["config", "user.email", "source@example.test"]);
+    std::fs::write(path.join("recipe.json"), "{}").unwrap();
+    git(path, &["add", "."]);
+    git(path, &["commit", "--quiet", "-m", "recipe"]);
+    let merged = git(path, &["rev-parse", "HEAD"]);
+    let project = serde_json::json!({"source": {
+        "provider":"our_git", "tenant_id":"tenant", "project_id":"project", "repository_id":"repo",
+        "remote":path, "branch":"main", "credential_env":null
+    },"mode":"build_only","revision":1,"recipe":"recipe.json","platform":"linux/amd64","required_checks":["test"]});
+    let config = path.join("project.json");
+    std::fs::write(&config, serde_json::to_vec(&project).unwrap()).unwrap();
+    let database = path.join("release.db");
+    let run = || {
+        let output = Command::new(env!("CARGO_BIN_EXE_releases"))
+            .args(["managed-reconcile", "--config"])
+            .arg(&config)
+            .arg("--database")
+            .arg(&database)
+            .env_remove("RELEASES_CONFIG")
+            .env_remove("RELEASES_HORDE_ATTESTATION_KEY")
+            .env_remove("RELEASES_ADAM_ACCEPTANCE_KEY")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        serde_json::from_slice::<releases::managed::Build>(&output.stdout).unwrap()
+    };
+    let first = run();
+    assert_eq!(first.source.commit_sha, merged);
+    assert_eq!(run(), first);
+    git(path, &["checkout", "--quiet", "-b", "thread/work"]);
+    std::fs::write(path.join("recipe.json"), "{\"changed\":true}").unwrap();
+    git(path, &["commit", "--quiet", "-am", "unmerged work"]);
+    assert_eq!(run(), first);
+    git(path, &["checkout", "--quiet", "main"]);
+    git(path, &["merge", "--quiet", "--ff-only", "thread/work"]);
+    let next = run();
+    assert_ne!(next.id, first.id);
+    assert_ne!(
+        next.configuration.recipe_sha256,
+        first.configuration.recipe_sha256
+    );
+    let mut disabled = project;
+    disabled["mode"] = serde_json::json!("disabled");
+    disabled["source"]["remote"] = serde_json::json!("/does-not-exist");
+    let disabled: releases::managed::Project = serde_json::from_value(disabled).unwrap();
+    assert!(
+        disabled
+            .reconcile(&releases::store::Store::open(database).unwrap())
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
 fn snapshots_only_the_selected_merged_branch_without_changing_it() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path();
