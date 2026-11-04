@@ -15,6 +15,7 @@ mod completion;
 mod observer;
 mod publication;
 mod receiving;
+mod secrets;
 mod source;
 
 #[derive(Args)]
@@ -86,6 +87,10 @@ impl Api {
 
 fn router(api: Api) -> Router {
     Router::new()
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/secrets",
+            axum::routing::post(secrets::resolve),
+        )
         .route("/v1/managed/projects", get(projects))
         .route(
             "/v1/managed/{tenant}/{project}/capabilities",
