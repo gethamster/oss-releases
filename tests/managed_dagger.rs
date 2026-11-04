@@ -95,6 +95,10 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     .unwrap();
     let started = Instant::now();
     let execution = runner.execute(&snapshot, &claim.build, &spool).unwrap();
+    execution.verify(&claim.build, &spool).unwrap();
+    let mut wrong = execution.clone();
+    wrong.build_id = "another-build".into();
+    assert!(wrong.verify(&claim.build, &spool).is_err());
     assert_eq!(execution.logs.len(), 2);
     for log in &execution.logs {
         spool.verify("tenant", "project", log).unwrap();
