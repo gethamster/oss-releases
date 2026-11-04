@@ -33,6 +33,21 @@ enum Command {
         #[arg(long)]
         database: PathBuf,
     },
+    /// Publish retained build artifacts without executing source code.
+    ManagedPublish {
+        #[arg(long)]
+        config: PathBuf,
+        #[arg(long)]
+        database: PathBuf,
+        #[arg(long)]
+        artifact_spool: PathBuf,
+        #[arg(long)]
+        tenant: String,
+        #[arg(long)]
+        project: String,
+        #[arg(long)]
+        build: String,
+    },
     /// Internal one-shot exec gate; it never listens or supervises a service.
     NativeExec {
         #[arg(long)]
@@ -70,6 +85,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         let project: releases::managed::Project = serde_json::from_slice(&std::fs::read(config)?)?;
         let build = project.reconcile(&Store::open(database)?)?;
         println!("{}", serde_json::to_string(&build)?);
+        return Ok(());
+    }
+    if let Command::ManagedPublish {
+        config,
+        database,
+        artifact_spool,
+        tenant,
+        project,
+        build,
+    } = &cli.command
+    {
+        let destination: releases::managed::S3Destination =
+            serde_json::from_slice(&std::fs::read(config)?)?;
+        let publisher = destination.connect()?;
+        let store = Store::open(database)?;
+        let spool = releases::managed::ArtifactStore::open(artifact_spool, 256 * 1024 * 1024)?;
+        let publication = publisher
+            .publish_build(&store, &spool, tenant, project, build)
+            .await?;
+        println!("{}", serde_json::to_string(&publication)?);
         return Ok(());
     }
     let config = Config::load(&std::env::var("RELEASES_CONFIG")?)?;
@@ -112,6 +147,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::ManagedReconcile { .. } => {
             unreachable!("managed reconciliation exits before legacy configuration")
+        }
+        Command::ManagedPublish { .. } => {
+            unreachable!("managed publication exits before legacy configuration")
         }
         Command::Promote { request } => {
             let req = serde_json::from_slice(&std::fs::read(request)?)?;
