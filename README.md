@@ -191,6 +191,20 @@ claim. The service clock determines lease validity. Before acting on a recovered
 claim, reconcile its existing runtime operation so a lost response does not
 launch duplicate work.
 
+`GET .../builds/{id}/source` exports that build's retained revision as a tar
+archive, with `x-source-commit` and `x-source-tree` headers. The server reads the
+source using its own credential reference; Git control files and credentials
+are excluded from the transfer. The worker independently verifies the tree.
+
+Controllers return each artifact or log with
+`PUT .../builds/{id}/artifacts/{sha256}`, the service bearer, an
+`x-release-claim` header containing the current fencing token, and an exact
+`Content-Length`. Transfers are limited to 256 MiB and five minutes. The service
+verifies the size and digest and returns 204 only after immutable retention.
+An expired or replaced claim returns 409; a byte mismatch returns 422. Repeating
+a valid transfer reuses the retained bytes. Uploading bytes does not complete a
+build or make unverified output downloadable.
+
 ### Managed artifact publication
 
 Publish a completed managed build separately from execution:
