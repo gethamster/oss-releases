@@ -13,6 +13,7 @@ class ReleasesBuild:
         return (
             dag.container(platform=dagger.Platform(platform))
             .from_(RUST)
+            .with_exec(["sh", "-ec", "apt-get update && apt-get install -y --no-install-recommends lsof && rm -rf /var/lib/apt/lists/*"])
             .with_mounted_cache("/usr/local/cargo/registry", dag.cache_volume("releases-cargo-registry"))
             .with_mounted_cache("/usr/local/cargo/git", dag.cache_volume("releases-cargo-git"))
             .with_mounted_cache("/target", dag.cache_volume("releases-target-" + platform.replace("/", "-")))
