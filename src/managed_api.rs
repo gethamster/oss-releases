@@ -110,7 +110,7 @@ fn router(api: Api) -> Router {
         )
         .route(
             "/v1/managed/{tenant}/{project}/actions/{id}/complete",
-            axum::routing::post(actions::complete),
+            axum::routing::post(actions::complete).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
             "/v1/managed/{tenant}/{project}/actions/{id}/logs/{digest}",

@@ -39,7 +39,7 @@ pub(super) async fn pending(
     tokio::task::spawn_blocking(move || {
         Store::open(api.database)
             .map_err(internal)?
-            .pending_actions(&tenant, &project, 100)
+            .pending_actions(&tenant, &project, 1)
             .map(Json)
             .map_err(internal)
     })
