@@ -638,6 +638,18 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
         .complete_publication("tenant", "project", &retry.id, vec![uploaded.clone()])
         .unwrap();
     assert_eq!(done.state, PublicationState::Succeeded);
+    assert_eq!(
+        store
+            .build_publications("tenant", "project", &build.id)
+            .unwrap(),
+        vec![done.clone()]
+    );
+    assert!(
+        store
+            .build_publications("other", "project", &build.id)
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         store
             .pending_publications("tenant", "project", &destination, 1)

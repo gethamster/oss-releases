@@ -27,6 +27,25 @@ pub struct Publication {
 }
 
 impl Store {
+    /// Recent destination attempts for this exact build, without credentials.
+    pub fn build_publications(
+        &self,
+        tenant: &str,
+        project: &str,
+        build: &str,
+    ) -> Result<Vec<Publication>, Box<dyn Error>> {
+        let mut query = self.conn.prepare(
+            "SELECT record_json FROM managed_publications
+             WHERE tenant_id=?1 AND project_id=?2
+               AND json_extract(record_json,'$.build_id')=?3
+             ORDER BY rowid DESC LIMIT 20",
+        )?;
+        let rows = query.query_map(params![tenant, project, build], |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
     /// Successful, currently authorized builds still awaiting this destination.
     pub fn pending_publications(
         &self,

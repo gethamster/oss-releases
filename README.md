@@ -64,6 +64,8 @@ history and superseded settings are excluded; a separate fenced claim still
 decides whether a controller can execute a returned build.
 `GET .../builds/{id}` returns `build` and its
 optional durable `result`, including check evidence and artifact/log metadata.
+Its `publications` array contains the latest twenty destination attempts for
+that exact build, keeping publication failures separate from build success.
 These responses do not include artifact bytes, repository credentials, or
 publication credentials.
 
