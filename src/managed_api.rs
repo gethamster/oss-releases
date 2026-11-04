@@ -121,3 +121,115 @@ impl Serve {
         Ok(())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn private_settings_enforce_scope_versions_and_survive_service_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let api = Api {
+            database: root.path().join("releases.db"),
+            scopes: Arc::new(BTreeSet::from([Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            token: Arc::new("t".repeat(40)),
+        };
+        Store::open(&api.database).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(api.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let path = format!("{url}/v1/managed/tenant/project/configuration");
+        let client = reqwest::Client::new();
+        assert_eq!(
+            client.get(&path).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let auth = format!("Bearer {}", api.token);
+        let empty = client
+            .get(&path)
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(empty.text().await.unwrap(), "null");
+        let mut project = json!({"source":{
+            "provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo",
+            "remote":"/not-read-by-settings","branch":"main","credential_env":null
+        },"mode":"disabled","revision":1,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]});
+        let save = |body: serde_json::Value| {
+            client
+                .put(&path)
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+        };
+        let mut foreign = project.clone();
+        foreign["source"]["project_id"] = "other".into();
+        assert_eq!(save(foreign).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            save(project.clone()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let mut secret = project.clone();
+        secret["source"]["secret_value"] = "must-not-be-stored".into();
+        assert_eq!(
+            save(secret).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        project["mode"] = "build_only".into();
+        assert_eq!(
+            save(project.clone()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        project["revision"] = 2.into();
+        assert_eq!(
+            save(project.clone()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            client
+                .get(format!("{url}/v1/managed/other/project/configuration"))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{url}/v1/releases/promote"))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        server.abort();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/managed/tenant/project/configuration",
+            listener.local_addr().unwrap()
+        );
+        let app = router(api);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let read = client
+            .get(url)
+            .header("authorization", auth)
+            .send()
+            .await
+            .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&read.text().await.unwrap()).unwrap();
+        assert_eq!(persisted, project);
+        server.abort();
+    }
+}
