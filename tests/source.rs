@@ -119,6 +119,20 @@ fn snapshots_only_the_selected_merged_branch_without_changing_it() {
     );
     assert_eq!(first.revision.commit_sha, main);
     assert_eq!(first.revision.tenant_id, "tenant");
+    let revision = first.revision.clone();
+    drop(first);
+    let restored = source.checkout(&revision).unwrap();
+    assert_eq!(restored.revision, revision);
+    assert_eq!(
+        std::fs::read_to_string(restored.path().join("app.txt")).unwrap(),
+        "merged"
+    );
+    let mut wrong_tree = revision.clone();
+    wrong_tree.tree_sha = "f".repeat(40);
+    assert!(source.checkout(&wrong_tree).is_err());
+    let mut wrong_project = revision;
+    wrong_project.project_id = "other".into();
+    assert!(source.checkout(&wrong_project).is_err());
 }
 
 #[test]

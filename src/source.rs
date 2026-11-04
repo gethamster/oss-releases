@@ -158,6 +158,28 @@ fn git(
 
 impl Source {
     pub fn observe(&self) -> Result<Snapshot, Box<dyn Error>> {
+        self.snapshot(None)
+    }
+
+    /// Materialize a previously retained merged revision, even after the branch
+    /// advances. Callers obtain this identity from the trusted build record.
+    pub fn checkout(&self, revision: &MergedRevision) -> Result<Snapshot, Box<dyn Error>> {
+        revision.validate()?;
+        if revision.tenant_id != self.tenant_id
+            || revision.project_id != self.project_id
+            || revision.repository_id != self.repository_id
+            || revision.branch_ref != format!("refs/heads/{}", self.branch)
+        {
+            return Err("retained source does not belong to this project and branch".into());
+        }
+        let snapshot = self.snapshot(Some(&revision.commit_sha))?;
+        if &snapshot.revision != revision {
+            return Err("source objects differ from the retained merged revision".into());
+        }
+        Ok(snapshot)
+    }
+
+    fn snapshot(&self, target: Option<&str>) -> Result<Snapshot, Box<dyn Error>> {
         for value in [&self.tenant_id, &self.project_id, &self.repository_id] {
             if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
                 return Err("source identity is missing or invalid".into());
@@ -201,7 +223,7 @@ impl Source {
                 "--no-tags",
                 "--depth=1",
                 "origin",
-                &reference,
+                target.unwrap_or(&reference),
             ],
             self,
             true,
