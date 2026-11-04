@@ -13,6 +13,7 @@ mod artifacts;
 mod claims;
 mod completion;
 mod observer;
+mod publication;
 mod receiving;
 mod source;
 
@@ -24,6 +25,8 @@ pub struct Serve {
     scopes: PathBuf,
     #[arg(long)]
     artifact_spool: Option<PathBuf>,
+    #[arg(long)]
+    publications: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8083")]
     bind: SocketAddr,
 }
@@ -213,6 +216,10 @@ impl Serve {
             return Err("RELEASES_API_TOKEN must contain at least 32 bytes".into());
         }
         Store::open(&self.database)?;
+        let publications = publication::load(self.publications.as_deref(), &scopes)?;
+        if !publications.is_empty() && self.artifact_spool.is_none() {
+            return Err("automatic publication requires an artifact spool".into());
+        }
         let listener = tokio::net::TcpListener::bind(self.bind).await?;
         let api = Api {
             database: self.database.clone(),
@@ -221,12 +228,14 @@ impl Serve {
             token: Arc::new(token),
         };
         let (stop, receiver) = tokio::sync::watch::channel(false);
-        let observer = tokio::spawn(observer::run(api.clone(), receiver));
+        let observer = tokio::spawn(observer::run(api.clone(), receiver.clone()));
+        let publisher = tokio::spawn(publication::run(api.clone(), publications, receiver));
         let result = axum::serve(listener, router(api))
             .with_graceful_shutdown(shutdown())
             .await;
         let _ = stop.send(true);
         observer.await?;
+        publisher.await?;
         result.map_err(Into::into)
     }
 }
