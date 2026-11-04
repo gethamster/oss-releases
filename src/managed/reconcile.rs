@@ -42,6 +42,9 @@ impl Project {
             return Ok(None);
         }
         let snapshot = self.source.observe()?;
+        if !self.source.permits_revision(store, &snapshot.revision)? {
+            return Ok(None);
+        }
         let bytes = snapshot.source_file(&self.recipe)?;
         let configuration = Configuration {
             mode: self.mode.clone(),

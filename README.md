@@ -141,7 +141,15 @@ Keep credentials in the authorized process environment, never in the URL or
 configuration file. The source reader consumes `credential_env`; it does not
 pass that credential to builds.
 
-The command returns a durable queued-build record (or `null` when disabled).
+GitHub sources also require read access to pull requests. GitHub must confirm
+that the exact branch commit is a completed PR merge into that same repository
+and branch. Open PRs, test merge commits, and direct branch pushes do not qualify.
+Verified merge evidence is retained per source identity, avoiding another API
+request for unchanged source. Our Git continues to use its configured host's
+approval and merge policy.
+
+The command returns a durable queued-build record (or `null` when disabled or
+when the GitHub branch has no eligible merge).
 It records the actual branch commit, tree, recipe digest, configuration revision,
 platform, and required checks. Repeated calls reuse the same record; an unmerged
 thread branch is not observed. Reconciliation queues work; the controller and
