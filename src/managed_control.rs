@@ -2,7 +2,7 @@
 use crate::managed_worker::read_json;
 use clap::Args;
 use releases::{
-    managed::{ArtifactStore, Build, Claim, Execution, Mode, Project, State},
+    managed::{ArtifactStore, Claim, Execution, Mode, Project, State},
     store::Store,
 };
 use std::{error::Error, path::PathBuf};
@@ -35,33 +35,20 @@ pub struct Complete {
     artifact_spool: PathBuf,
 }
 
-fn configured(project: &Project, build: &Build) -> bool {
-    let config = &build.configuration;
-    let source = &build.source;
-    project.mode == config.mode
-        && project.revision == config.revision
-        && project.source.tenant_id == source.tenant_id
-        && project.source.project_id == source.project_id
-        && project.source.repository_id == config.repository_id
-        && project.source.branch == config.branch
-        && project.recipe == config.recipe
-        && project.platform == config.platform
-        && project.required_checks == config.required_checks
-}
-
 impl ClaimArgs {
     pub fn run(&self) -> Result<(), Box<dyn Error>> {
         let project: Project = read_json(&self.config)?;
+        let store = Store::open(&self.database)?;
+        store.configure_project(&project)?;
         if project.mode == Mode::Disabled {
             println!("null");
             return Ok(());
         }
-        let store = Store::open(&self.database)?;
         let source = &project.source;
         let build = store
             .find_build(&source.tenant_id, &source.project_id, &self.build)?
             .ok_or("build not found in project")?;
-        if !configured(&project, &build) {
+        if !project.accepts_build(&build) {
             return Err("queued build no longer matches the project configuration".into());
         }
         if !matches!(build.state, State::Queued | State::Running) {
