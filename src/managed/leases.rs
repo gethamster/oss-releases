@@ -22,6 +22,24 @@ fn expiry(now: i64, seconds: i64) -> Result<i64, Box<dyn Error>> {
 }
 
 impl Store {
+    /// Check a controller's current fence without extending its lease.
+    pub fn has_live_build_claim(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error>> {
+        if now < 0 {
+            return Err("invalid claim observation time".into());
+        }
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_build_leases l JOIN managed_builds b ON b.id=l.build_id WHERE b.tenant_id=?1 AND b.project_id=?2 AND b.id=?3 AND l.token=?4 AND l.expires_at>?5)",
+            params![tenant,project,id,token,now],|row|row.get(0),
+        )?)
+    }
+
     /// Claim queued work or recover expired work atomically across dispatchers.
     /// Time is supplied by the trusted service clock, never by a worker request.
     /// Repeating the same dispatch-operation worker ID recovers its current

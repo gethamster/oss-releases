@@ -12,6 +12,7 @@ use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, s
 mod artifacts;
 mod claims;
 mod observer;
+mod receiving;
 mod source;
 
 #[derive(Args)]
@@ -78,7 +79,7 @@ fn router(api: Api) -> Router {
         )
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/artifacts/{digest}",
-            get(artifacts::download),
+            get(artifacts::download).put(receiving::upload),
         )
         .route(
             "/v1/managed/{tenant}/{project}/reconcile",
