@@ -1,10 +1,12 @@
 use super::{Build, State};
 use crate::store::Store;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
 use std::error::Error;
 
 /// A bounded execution lease. Its token fences results from an expired worker.
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
 pub struct Claim {
     pub build: Build,
     pub token: String,

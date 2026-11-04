@@ -15,6 +15,7 @@ use releases::{
 };
 use tokio::sync::Mutex;
 
+mod managed_control;
 mod managed_worker;
 mod setup_only;
 
@@ -31,6 +32,10 @@ enum Command {
     ManagedArchive(managed_worker::Archive),
     /// Execute an already-approved source archive inside an isolated worker.
     ManagedExecute(managed_worker::Execute),
+    /// Claim queued work and retain the private controller lease.
+    ManagedClaim(managed_control::ClaimArgs),
+    /// Verify transferred artifacts and commit the current worker's result.
+    ManagedComplete(managed_control::Complete),
     /// Reconcile one trusted project without enabling legacy delivery or promotion.
     ManagedReconcile {
         #[arg(long)]
@@ -90,6 +95,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return args.run();
     }
     if let Command::ManagedExecute(args) = &cli.command {
+        return args.run();
+    }
+    if let Command::ManagedClaim(args) = &cli.command {
+        return args.run();
+    }
+    if let Command::ManagedComplete(args) = &cli.command {
         return args.run();
     }
     if let Command::ManagedReconcile { config, database } = &cli.command {
@@ -162,7 +173,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         Command::ManagedPublish { .. } => {
             unreachable!("managed publication exits before legacy configuration")
         }
-        Command::ManagedArchive(_) | Command::ManagedExecute(_) => {
+        Command::ManagedArchive(_)
+        | Command::ManagedExecute(_)
+        | Command::ManagedClaim(_)
+        | Command::ManagedComplete(_) => {
             unreachable!("worker commands exit before legacy configuration")
         }
         Command::Promote { request } => {

@@ -49,7 +49,7 @@ pub struct Execute {
     timeout_seconds: u64,
 }
 
-fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
+pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
     let mut data = Vec::new();
     fs::File::open(path)?
         .take(8 * 1024 * 1024 + 1)
