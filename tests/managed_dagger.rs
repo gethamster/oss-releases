@@ -1,0 +1,130 @@
+use releases::{
+    managed::{ArtifactStore, DaggerRunner, Mode, Outcome, Project, State},
+    source::{Provider, Source},
+    store::Store,
+};
+use std::{
+    path::Path,
+    process::Command,
+    time::{Duration, Instant},
+};
+
+fn git(path: &Path, args: &[&str]) {
+    let output = Command::new("git")
+        .arg("-c")
+        .arg("commit.gpgsign=false")
+        .args(args)
+        .current_dir(path)
+        .output()
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+#[ignore = "requires TEST_DAGGER_BIN and TEST_DAGGER_ENGINE for a dedicated local fixture engine"]
+fn merged_source_runs_checks_exports_bytes_and_records_completion() {
+    let root = tempfile::tempdir().unwrap();
+    let source_root = root.path().join("source");
+    std::fs::create_dir(&source_root).unwrap();
+    for name in [
+        "dagger.json",
+        ".dagger/pyproject.toml",
+        ".dagger/src/release_fixture/main.py",
+        ".dagger/src/release_fixture/__init__.py",
+    ] {
+        let output = source_root.join(name);
+        std::fs::create_dir_all(output.parent().unwrap()).unwrap();
+        std::fs::copy(
+            Path::new(env!("CARGO_MANIFEST_DIR"))
+                .join("tests/fixtures/managed-dagger")
+                .join(name),
+            output,
+        )
+        .unwrap();
+    }
+    std::fs::write(
+        source_root.join("release.json"),
+        r#"{"schema_version":1,"module":".","build":"build","checks":{"test":"test"}}"#,
+    )
+    .unwrap();
+    git(&source_root, &["init", "--quiet", "-b", "main"]);
+    git(&source_root, &["config", "user.name", "Release fixture"]);
+    git(
+        &source_root,
+        &["config", "user.email", "fixture@example.test"],
+    );
+    git(&source_root, &["add", "."]);
+    git(
+        &source_root,
+        &["commit", "--quiet", "-m", "Approved fixture"],
+    );
+    let project = Project {
+        source: Source {
+            provider: Provider::OurGit,
+            tenant_id: "tenant".into(),
+            project_id: "project".into(),
+            repository_id: "fixture".into(),
+            remote: source_root.to_str().unwrap().into(),
+            branch: "main".into(),
+            credential_env: None,
+        },
+        mode: Mode::BuildOnly,
+        revision: 1,
+        recipe: "release.json".into(),
+        platform: "linux/amd64".into(),
+        required_checks: vec!["test".into()],
+    };
+    let store = Store::open(root.path().join("releases.db")).unwrap();
+    let build = project.reconcile(&store).unwrap().unwrap();
+    let claim = store
+        .claim_build("tenant", "project", &build.id, "fixture-worker", 100, 300)
+        .unwrap()
+        .unwrap();
+    let snapshot = project.source.checkout(&claim.build.source).unwrap();
+    let spool = ArtifactStore::open(root.path().join("artifacts"), 8 * 1024 * 1024).unwrap();
+    let runner = DaggerRunner::new(
+        std::env::var("TEST_DAGGER_BIN").unwrap().into(),
+        std::env::var("TEST_DAGGER_ENGINE").unwrap(),
+        Duration::from_secs(180),
+        1024 * 1024,
+    )
+    .unwrap();
+    let started = Instant::now();
+    let execution = runner.execute(&snapshot, &claim.build, &spool).unwrap();
+    assert_eq!(execution.logs.len(), 2);
+    for log in &execution.logs {
+        spool.verify("tenant", "project", log).unwrap();
+    }
+    let Outcome::Succeeded { checks, artifacts } = &execution.outcome else {
+        panic!("Dagger fixture failed");
+    };
+    assert_eq!(checks.len(), 1);
+    assert!(checks[0].passed);
+    assert_eq!(artifacts.len(), 1);
+    let artifact = &artifacts[0];
+    assert_eq!(artifact.name, "hello.txt");
+    let file = spool.verify("tenant", "project", artifact).unwrap();
+    assert_eq!(std::fs::read(file).unwrap(), b"Hello from linux/amd64\n");
+    store
+        .finish_build(
+            "tenant",
+            "project",
+            &build.id,
+            &claim.token,
+            101,
+            execution.outcome,
+        )
+        .unwrap();
+    assert_eq!(
+        project.reconcile(&store).unwrap().unwrap().state,
+        State::Succeeded
+    );
+    println!(
+        "verified merged source → Dagger → retained artifact in {:?}",
+        started.elapsed()
+    );
+}
