@@ -4,7 +4,7 @@ from typing import Annotated
 import dagger
 from dagger import DefaultPath, dag, function, object_type
 
-RUST = "rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2"
+RUST = "rust@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd39922"
 
 
 @object_type

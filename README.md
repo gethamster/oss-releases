@@ -48,6 +48,16 @@ defaults to `127.0.0.1:8083`; expose it only through the installation's private,
 authenticated service boundary. Studio must authorize the project administrator
 before forwarding requests and must keep the service credential out of browsers.
 
+For Studio installations, `--enrollment-tenants /private/organizations.json`
+accepts a JSON array of explicitly enrolled organization UUIDs. Projects use
+that organization as `tenant_id` and their Studio UUID as `project_id`; existing
+explicit scopes remain supported. `GET /v1/managed/projects` authenticates the
+same service bearer and returns configured, admitted project identities for the
+persistent controller. It never enumerates another tenant's configurations.
+
+`GET .../{tenant}/{project}/capabilities` reports whether an operator-configured
+publication destination exists. Enabling publication without one returns 409.
+
 `GET` and `PUT /v1/managed/{tenant}/{project}/configuration` require that bearer
 and an enrolled scope. `GET` returns the retained project configuration, or
 `null` when none exists and managed releases are disabled. `PUT` accepts the
@@ -117,7 +127,7 @@ required checks:
     "provider": "github",
     "tenant_id": "example-tenant",
     "project_id": "example-project",
-    "repository_id": "github:example/project",
+    "repository_id": "123456789",
     "remote": "https://github.com/example/project.git",
     "branch": "main",
     "credential_env": "PROJECT_SOURCE_TOKEN"
@@ -140,6 +150,15 @@ For an Our Git source, use `provider: "our_git"` and its configured remote.
 Keep credentials in the authorized process environment, never in the URL or
 configuration file. The source reader consumes `credential_env`; it does not
 pass that credential to builds.
+
+Studio-created configuration uses `"credential_broker": "studio"` instead of
+`credential_env`. Set `RELEASES_SOURCE_BROKER_URL` to Studio's private
+`/internal/managed-releases` URL. The control service sends its
+`RELEASES_API_TOKEN`, project identity, repository, and branch; Studio verifies
+them against its selected Source and returns a short-lived, repository-scoped
+GitHub App token. That token stays in control-service memory. Redirects are
+rejected, and workers receive only the approved source archive. Configure one
+credential mechanism per source.
 
 GitHub sources also require read access to pull requests. GitHub must confirm
 that the exact branch commit is a completed PR merge into that same repository
