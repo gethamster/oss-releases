@@ -86,3 +86,133 @@ pub(super) async fn download(
         .body(file_body(file))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed_api::Scope;
+    use releases::{
+        managed::{Mode, Project},
+        source::{Provider, Snapshot, Source},
+    };
+    use std::{collections::BTreeSet, process::Command, sync::Arc};
+
+    #[tokio::test]
+    async fn approved_source_is_scoped_and_round_trips_without_git_credentials() {
+        let root = tempfile::tempdir().unwrap();
+        let repository = root.path().join("repo");
+        std::fs::create_dir(&repository).unwrap();
+        let git = |args: &[&str]| {
+            let output = Command::new("git")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                ])
+                .args(args)
+                .current_dir(&repository)
+                .output()
+                .unwrap();
+            assert!(
+                output.status.success(),
+                "{}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        std::fs::write(repository.join("release.json"), "{}").unwrap();
+        std::fs::write(repository.join("approved.txt"), "approved").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "Approved"]);
+        let api = Api {
+            database: root.path().join("releases.db"),
+            artifact_spool: None,
+            scopes: Arc::new(BTreeSet::from([Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            token: Arc::new("fixture-token".into()),
+        };
+        let store = Store::open(&api.database).unwrap();
+        let project = Project {
+            source: Source {
+                provider: Provider::OurGit,
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+                repository_id: "repo".into(),
+                remote: repository.to_str().unwrap().into(),
+                branch: "main".into(),
+                credential_env: None,
+            },
+            mode: Mode::BuildOnly,
+            revision: 1,
+            recipe: "release.json".into(),
+            platform: "linux/amd64".into(),
+            required_checks: vec!["test".into()],
+        };
+        let build = project.reconcile(&store).unwrap().unwrap();
+        git(&["checkout", "--quiet", "-b", "thread/work"]);
+        std::fs::write(repository.join("pending.txt"), "unmerged").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "Unmerged"]);
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", "Bearer fixture-token".parse().unwrap());
+        let response = download(
+            State(api.clone()),
+            headers.clone(),
+            Path(("tenant".into(), "project".into(), build.id.clone())),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            response.headers()["x-source-commit"],
+            build.source.commit_sha
+        );
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let restored = Snapshot::from_archive(build.source, bytes.as_ref()).unwrap();
+        assert_eq!(
+            std::fs::read(restored.path().join("approved.txt")).unwrap(),
+            b"approved"
+        );
+        assert!(!restored.path().join("pending.txt").exists());
+        assert_eq!(
+            download(
+                State(api.clone()),
+                HeaderMap::new(),
+                Path(("tenant".into(), "project".into(), build.id.clone()))
+            )
+            .await
+            .unwrap_err(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            download(
+                State(api),
+                headers,
+                Path(("other".into(), "project".into(), build.id))
+            )
+            .await
+            .unwrap_err(),
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    #[test]
+    fn transfer_limit_rejects_overflow_before_writing_it() {
+        let mut output = Bounded {
+            file: tempfile::tempfile().unwrap(),
+            remaining: 3,
+            exhausted: false,
+        };
+        output.write_all(b"abc").unwrap();
+        assert!(output.write_all(b"d").is_err());
+        assert!(output.exhausted);
+        assert_eq!(output.file.metadata().unwrap().len(), 3);
+    }
+}
