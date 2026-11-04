@@ -141,15 +141,35 @@ impl Store {
         spool: &ArtifactStore,
     ) -> Result<Receipt, Box<dyn Error>> {
         let source = &claim.build.source;
+        self.finish_transferred_execution(
+            &source.tenant_id,
+            &source.project_id,
+            &claim.build.id,
+            &claim.token,
+            execution,
+            spool,
+        )
+    }
+
+    /// Commit a transferred result using only authoritative stored build inputs.
+    pub fn finish_transferred_execution(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        execution: Execution,
+        spool: &ArtifactStore,
+    ) -> Result<Receipt, Box<dyn Error>> {
         let build = self
-            .find_build(&source.tenant_id, &source.project_id, &claim.build.id)?
+            .find_build(tenant, project, id)?
             .ok_or("claimed build is not recorded in this project")?;
         execution.verify(&build, spool)?;
         self.finish_with_evidence(
-            &source.tenant_id,
-            &source.project_id,
+            tenant,
+            project,
             &build.id,
-            &claim.token,
+            token,
             chrono::Utc::now().timestamp(),
             Evidence {
                 outcome: execution.outcome,

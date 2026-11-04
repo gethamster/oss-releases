@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
 mod artifacts;
 mod claims;
+mod completion;
 mod observer;
 mod receiving;
 mod source;
@@ -76,6 +77,10 @@ fn router(api: Api) -> Router {
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/renew",
             axum::routing::post(claims::renew),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/complete",
+            axum::routing::post(completion::complete).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/artifacts/{digest}",
