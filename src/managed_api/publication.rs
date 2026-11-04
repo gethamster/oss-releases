@@ -17,7 +17,7 @@ struct Configuration {
 }
 
 pub(super) struct Target {
-    scope: Scope,
+    pub(super) scope: Scope,
     publisher: Publisher,
 }
 
