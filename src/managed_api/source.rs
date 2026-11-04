@@ -134,6 +134,7 @@ mod tests {
                 tenant_id: "tenant".into(),
                 project_id: "project".into(),
             }])),
+            enrollment_tenants: Arc::default(),
             token: Arc::new("fixture-token".into()),
         };
         let store = Store::open(&api.database).unwrap();
