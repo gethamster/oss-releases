@@ -67,6 +67,7 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
             remote: source_root.to_str().unwrap().into(),
             branch: "main".into(),
             credential_env: None,
+            credential_broker: None,
         },
         mode: Mode::Publish,
         revision: 1,

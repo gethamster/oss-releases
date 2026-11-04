@@ -75,6 +75,7 @@ impl Snapshot {
                 .ok_or("source is not a branch revision")?
                 .into(),
             credential_env: None,
+            credential_broker: None,
         };
         git(directory.path(), &["init", "--quiet"], &source, false)?;
         git(

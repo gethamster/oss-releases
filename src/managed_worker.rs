@@ -15,7 +15,7 @@ use std::{
     time::Duration,
 };
 
-#[derive(Args)]
+#[derive(Args, Clone)]
 pub struct Archive {
     #[arg(long)]
     config: PathBuf,

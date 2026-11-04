@@ -13,6 +13,7 @@ use std::{
 };
 use tempfile::TempDir;
 mod archive;
+mod credentials;
 mod github;
 mod store;
 pub(crate) use store::schema;
@@ -27,6 +28,15 @@ pub struct Source {
     pub remote: String,
     pub branch: String,
     pub credential_env: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub credential_broker: Option<CredentialBroker>,
+}
+
+/// An installation-owned credential broker; destinations are never supplied by tenants.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CredentialBroker {
+    Studio,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -134,11 +144,7 @@ fn git(
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    if authenticate && let Some(name) = &source.credential_env {
-        let token = std::env::var(name).map_err(|_| "source credential is unavailable")?;
-        if token.is_empty() || token.contains(['\r', '\n']) {
-            return Err("source credential is invalid".into());
-        }
+    if authenticate && let Some(token) = source.credential()? {
         let header = match source.provider {
             Provider::Github => format!(
                 "Basic {}",
@@ -215,6 +221,9 @@ impl Source {
     }
 
     pub(crate) fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.credential_broker.is_some() && self.credential_env.is_some() {
+            return Err("choose one source credential provider".into());
+        }
         for value in [&self.tenant_id, &self.project_id, &self.repository_id] {
             if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
                 return Err("source identity is missing or invalid".into());
