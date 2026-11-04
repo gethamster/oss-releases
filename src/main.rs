@@ -95,7 +95,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return releases::native::execute(request, *gate_fd).map_err(Into::into);
     }
     if let Command::ManagedArchive(args) = &cli.command {
-        return args.run();
+        let args = args.clone();
+        tokio::task::spawn_blocking(move || args.run().map_err(|error| error.to_string()))
+            .await??;
+        return Ok(());
     }
     if let Command::ManagedExecute(args) = &cli.command {
         return args.run();

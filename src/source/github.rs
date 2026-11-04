@@ -99,8 +99,7 @@ fn read_merge(source: &Source, revision: &MergedRevision, api: &Url) -> Result<O
         "x-github-api-version",
         header::HeaderValue::from_static("2022-11-28"),
     );
-    if let Some(name) = &source.credential_env {
-        let token = std::env::var(name).map_err(|_| "GitHub source credential unavailable")?;
+    if let Some(token) = source.credential()? {
         let mut value = header::HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| "invalid GitHub source credential")?;
         value.set_sensitive(true);
@@ -294,6 +293,7 @@ mod tests {
             remote: "https://github.com/owner/repo.git".into(),
             branch: "main".into(),
             credential_env: None,
+            credential_broker: None,
         };
         let revision = MergedRevision {
             schema_version: 1,

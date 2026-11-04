@@ -146,6 +146,7 @@ mod tests {
                 remote: repository.to_str().unwrap().into(),
                 branch: "main".into(),
                 credential_env: None,
+                credential_broker: None,
             },
             mode: Mode::BuildOnly,
             revision: 1,
