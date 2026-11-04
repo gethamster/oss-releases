@@ -146,7 +146,10 @@ Increase `revision` whenever settings change, including when disabling releases.
 Reusing a revision requires identical settings; stale processes cannot restore
 an older enabled configuration. Dispatch checks the durable settings inside its
 claim transaction, so disabling a project also blocks already-queued work.
-For an Our Git source, use `provider: "our_git"` and its configured remote.
+For an Our Git source, use `provider: "our_git"` and its configured remote. Studio-managed Our Git also requires Source's
+`source-approval` readback for the exact merged commit and tree. A branch push
+without a retained Source approval cannot queue a build. Source performs merge
+finalization independently of whether managed Releases is enabled.
 Keep credentials in the authorized process environment, never in the URL or
 configuration file. The source reader consumes `credential_env`; it does not
 pass that credential to builds.
@@ -178,7 +181,7 @@ GitHub sources also require read access to pull requests. GitHub must confirm
 that the exact branch commit is a completed PR merge into that same repository
 and branch. Open PRs, test merge commits, and direct branch pushes do not qualify.
 Verified merge evidence is retained per source identity, avoiding another API
-request for unchanged source. Our Git continues to use its configured host's
+request for unchanged source. Independently configured Our Git continues to use its configured host's
 approval and merge policy.
 
 The command returns a durable queued-build record (or `null` when disabled or

@@ -1,5 +1,5 @@
 //! Short-lived source credentials are resolved only in the control service.
-use super::{CredentialBroker, Source};
+use super::{CredentialBroker, MergedRevision, Source};
 use reqwest::{blocking::Client, header};
 use serde::Deserialize;
 use serde_json::json;
@@ -47,7 +47,7 @@ impl Source {
     }
 }
 
-fn request(source: &Source, base: &str, authorization: &str) -> Result<String> {
+fn endpoint(source: &Source, base: &str, authorization: &str, action: &str) -> Result<Url> {
     let mut url = Url::parse(base).map_err(|_| "invalid source credential broker URL")?;
     if !matches!(url.scheme(), "http" | "https")
         || url.host_str().is_none()
@@ -62,7 +62,43 @@ fn request(source: &Source, base: &str, authorization: &str) -> Result<String> {
     url.path_segments_mut()
         .map_err(|_| "invalid source credential broker URL")?
         .pop_if_empty()
-        .extend([&source.tenant_id, &source.project_id, "source-credential"]);
+        .extend([&source.tenant_id, &source.project_id, action]);
+    Ok(url)
+}
+
+pub(super) fn approved(source: &Source, revision: &MergedRevision) -> Result<bool> {
+    let base = std::env::var("RELEASES_SOURCE_BROKER_URL")
+        .map_err(|_| "source approval broker is not configured")?;
+    let authorization = std::env::var("RELEASES_API_TOKEN")
+        .map_err(|_| "source approval authorization is missing")?;
+    let url = endpoint(source, &base, &authorization, "source-approval")?;
+    let mut auth = header::HeaderValue::from_str(&format!("Bearer {authorization}"))?;
+    auth.set_sensitive(true);
+    let response = Client::builder().timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none()).no_proxy().build()?
+        .post(url).header(header::AUTHORIZATION, auth)
+        .json(&json!({"repository_id":source.repository_id,"remote":source.remote,"branch":source.branch,"commit_sha":revision.commit_sha,"tree_sha":revision.tree_sha}))
+        .send().map_err(|_| "source approval broker unavailable")?;
+    if response.status() != reqwest::StatusCode::OK {
+        return Err("source approval broker denied this source".into());
+    }
+    let mut bytes = Vec::new();
+    response.take(4097).read_to_end(&mut bytes)?;
+    if bytes.len() > 4096 {
+        return Err("source approval response exceeds limit".into());
+    }
+    #[derive(Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Approval {
+        approved: bool,
+    }
+    Ok(serde_json::from_slice::<Approval>(&bytes)
+        .map_err(|_| "invalid source approval response")?
+        .approved)
+}
+
+fn request(source: &Source, base: &str, authorization: &str) -> Result<String> {
+    let url = endpoint(source, base, authorization, "source-credential")?;
     let mut auth = header::HeaderValue::from_str(&format!("Bearer {authorization}"))
         .map_err(|_| "invalid source credential broker authorization")?;
     auth.set_sensitive(true);

@@ -167,7 +167,13 @@ impl Source {
             return Err("merge evidence does not belong to this source".into());
         }
         if matches!(self.provider, Provider::OurGit) {
-            return Ok(true);
+            revision.validate()?;
+            return match self.credential_broker {
+                Some(super::CredentialBroker::Studio) => {
+                    super::credentials::approved(self, revision)
+                }
+                None => Ok(true), // Independently configured hosts own their approval policy.
+            };
         }
         self.permits_github_revision_at(store, revision, &Url::parse("https://api.github.com/")?)
     }
