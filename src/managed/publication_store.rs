@@ -27,6 +27,51 @@ pub struct Publication {
 }
 
 impl Store {
+    /// Successful, currently authorized builds still awaiting this destination.
+    pub fn pending_publications(
+        &self,
+        tenant: &str,
+        project: &str,
+        destination: &str,
+        limit: u32,
+    ) -> Result<Vec<super::Build>, Box<dyn Error>> {
+        if !(1..=100).contains(&limit)
+            || destination.len() != 64
+            || !destination.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return Err("invalid publication queue request".into());
+        }
+        let Some(configuration) = self.managed_project(tenant, project)? else {
+            return Ok(Vec::new());
+        };
+        if !matches!(configuration.mode, Mode::Publish | Mode::Deploy) {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT b.record_json FROM managed_builds b
+             WHERE b.tenant_id=?1 AND b.project_id=?2
+               AND json_extract(b.record_json,'$.state')='succeeded'
+               AND json_extract(b.record_json,'$.configuration.revision')=?3
+               AND NOT EXISTS (SELECT 1 FROM managed_publications p
+                   WHERE p.tenant_id=b.tenant_id AND p.project_id=b.project_id
+                     AND json_extract(p.record_json,'$.build_id')=b.id
+                     AND json_extract(p.record_json,'$.destination_id')=?4
+                     AND json_extract(p.record_json,'$.state')='succeeded')
+             ORDER BY b.rowid ASC LIMIT ?5",
+        )?;
+        let rows = statement.query_map(
+            params![tenant, project, configuration.revision, destination, limit],
+            |row| row.get::<_, String>(0),
+        )?;
+        let builds: Vec<super::Build> = rows
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect::<Result<_, Box<dyn Error>>>()?;
+        Ok(builds
+            .into_iter()
+            .filter(|build| configuration.accepts_build(build))
+            .collect())
+    }
+
     pub fn find_publication(
         &self,
         tenant: &str,

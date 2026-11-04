@@ -119,6 +119,10 @@ impl S3Destination {
 }
 
 impl S3Publisher {
+    pub fn destination_id(&self) -> &str {
+        &self.id
+    }
+
     /// Resume publication of a successful build. Destination retries never
     /// invoke the build runner and cannot replace a successful build outcome.
     pub async fn publish_build(
