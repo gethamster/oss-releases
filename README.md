@@ -494,3 +494,26 @@ secret-dependent work so rotation invalidates cached results; the opt-in
 values via `--secrets-stdin` and anonymous memory-backed descriptors, keeps logs in
 memory until redaction, and never writes secret input files to its persistent cache.
 Unbound or missing names fail before execution. macOS secret injection is not enabled.
+
+### Source-controlled publication and deployment
+
+Project and build configuration may include independent `publication` and
+`deployment` binding objects, each containing `variables` and versioned `secrets`.
+A configured `publication` selects the source recipe function instead of the
+installation's built-in destination. `deploy` mode requires a deployment binding;
+it runs after verified build success and successful publication.
+
+The recipe declares a `publication` and/or `deployment` object with `function`,
+`variables_argument`, `secret_arguments`, and `secret_versions_argument`. The
+function also receives `artifacts: Directory` and `execution: String`. The JSON
+execution context binds the stable `operation_id`, attempt, build, exact source,
+and artifact digests and sizes. Use the operation ID to reconcile an uncertain
+external effect before retrying. `release-actions.json` is an opt-in qualification
+example; it deliberately fails after writing a deployment manifest and recovers
+without rewriting it on the next attempt.
+
+The controller polls `/v1/managed/{tenant}/{project}/actions`, claims the action,
+and resolves only that phase's secret bindings under its lease. Separate attempt
+records preserve publication and deployment failures. Retried steps consume the
+existing build artifacts and never rerun its build or required checks. These
+steps do not modify the existing release-track promotion protocol.
