@@ -1,0 +1,34 @@
+"""Build and verify the release service with a project-local Rust cache."""
+from typing import Annotated
+
+import dagger
+from dagger import DefaultPath, dag, function, object_type
+
+RUST = "rust@sha256:e90e846de4124376164ddfbaab4b0774c7bdeef5e738866295e5a90a34a307a2"
+
+
+@object_type
+class ReleasesBuild:
+    def container(self, platform: str, source: dagger.Directory) -> dagger.Container:
+        return (
+            dag.container(platform=dagger.Platform(platform))
+            .from_(RUST)
+            .with_mounted_cache("/usr/local/cargo/registry", dag.cache_volume("releases-cargo-registry"))
+            .with_mounted_cache("/usr/local/cargo/git", dag.cache_volume("releases-cargo-git"))
+            .with_mounted_cache("/target", dag.cache_volume("releases-target-" + platform.replace("/", "-")))
+            .with_env_variable("CARGO_TARGET_DIR", "/target")
+            .with_env_variable("CARGO_BUILD_JOBS", "2")
+            .with_env_variable("CARGO_PROFILE_DEV_DEBUG", "0")
+            .with_env_variable("CARGO_INCREMENTAL", "0")
+            .with_directory("/source", source, exclude=["target", ".git"])
+            .with_workdir("/source")
+        )
+
+    @function
+    async def test(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")]) -> str:
+        return await self.container(platform, source).with_exec(["cargo", "test", "--locked"]).stdout()
+
+    @function
+    def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")]) -> dagger.Directory:
+        compiled = self.container(platform, source).with_exec(["cargo", "build", "--locked"])
+        return dag.directory().with_file("releases", compiled.file("/target/debug/releases"))
