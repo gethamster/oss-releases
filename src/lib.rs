@@ -5,6 +5,7 @@ pub mod compose;
 pub mod config;
 pub mod engine;
 pub mod git;
+pub mod managed;
 pub mod model;
 pub mod preview;
 pub mod publish;

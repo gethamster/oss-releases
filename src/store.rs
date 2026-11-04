@@ -136,6 +136,7 @@ impl Store {
         }
         crate::sync::schema(&conn)?;
         crate::source::schema(&conn)?;
+        crate::managed::schema(&conn)?;
         Ok(Self { conn })
     }
 
