@@ -50,6 +50,17 @@ pub(super) async fn download(
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/octet-stream")
+        .header("content-length", artifact.size.to_string())
+        .header("etag", format!("\"{}\"", artifact.sha256))
+        .header("x-content-sha256", artifact.sha256)
+        .body(file_body(file))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+pub(super) fn file_body(file: std::fs::File) -> Body {
     let stream =
         futures_util::stream::try_unfold(tokio::fs::File::from_std(file), |mut file| async move {
             let mut chunk = vec![0; 65536];
@@ -61,12 +72,5 @@ pub(super) async fn download(
                 Ok(Some((chunk, file)))
             }
         });
-    Response::builder()
-        .status(StatusCode::OK)
-        .header("content-type", "application/octet-stream")
-        .header("content-length", artifact.size.to_string())
-        .header("etag", format!("\"{}\"", artifact.sha256))
-        .header("x-content-sha256", artifact.sha256)
-        .body(Body::from_stream(stream))
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+    Body::from_stream(stream)
 }
