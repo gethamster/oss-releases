@@ -123,6 +123,8 @@ mod tests {
             recipe: "release.json".into(),
             platform: "linux/amd64".into(),
             required_checks: vec!["test".into()],
+            environment: String::new(),
+            variables: Default::default(),
         };
         store.configure_project(&project).unwrap();
         let (stop, receive) = tokio::sync::watch::channel(false);

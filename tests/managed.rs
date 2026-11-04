@@ -28,6 +28,8 @@ fn configuration() -> Configuration {
         recipe_sha256: "c".repeat(64),
         platform: "linux/amd64".into(),
         required_checks: vec!["test".into()],
+        environment: String::new(),
+        variables: Default::default(),
     }
 }
 
@@ -768,5 +770,69 @@ fn pending_builds_survive_long_history_and_configuration_changes() {
             .pending_builds("tenant", "project", 100)
             .unwrap()
             .is_empty()
+    );
+}
+
+#[test]
+fn build_variable_snapshots_are_immutable_and_part_of_execution_identity() {
+    let store = Store::open(":memory:").unwrap();
+    let source_id = store.record_source(&source()).unwrap();
+    let original = configuration();
+    let legacy_json = serde_json::to_value(&original).unwrap();
+    assert!(legacy_json.get("variables").is_none());
+    assert!(legacy_json.get("environment").is_none());
+    let replay: Configuration = serde_json::from_value(legacy_json).unwrap();
+    let first = store
+        .enqueue_build("tenant", "project", &source_id, original)
+        .unwrap();
+    assert_eq!(
+        store
+            .enqueue_build("tenant", "project", &source_id, replay)
+            .unwrap()
+            .id,
+        first.id
+    );
+    let mut changed = configuration();
+    changed.environment = "staging".into();
+    changed
+        .variables
+        .insert("BUILD_MESSAGE".into(), "literal ' \" $() ; value".into());
+    let with_variables = store
+        .enqueue_build("tenant", "project", &source_id, changed.clone())
+        .unwrap();
+    assert_ne!(first.id, with_variables.id);
+    assert_eq!(
+        store
+            .enqueue_build("tenant", "project", &source_id, changed.clone())
+            .unwrap()
+            .id,
+        with_variables.id
+    );
+    changed
+        .variables
+        .insert("BUILD_MESSAGE".into(), "updated".into());
+    assert_ne!(
+        store
+            .enqueue_build("tenant", "project", &source_id, changed.clone())
+            .unwrap()
+            .id,
+        with_variables.id
+    );
+    assert_eq!(
+        store
+            .find_build("tenant", "project", &with_variables.id)
+            .unwrap()
+            .unwrap()
+            .configuration
+            .variables["BUILD_MESSAGE"],
+        "literal ' \" $() ; value"
+    );
+    changed
+        .variables
+        .insert("INVALID-NAME".into(), "value".into());
+    assert!(
+        store
+            .enqueue_build("tenant", "project", &source_id, changed)
+            .is_err()
     );
 }

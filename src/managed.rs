@@ -5,6 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     error::Error,
     path::{Component, Path},
 };
@@ -53,11 +54,41 @@ pub struct Configuration {
     pub recipe_sha256: String,
     pub platform: String,
     pub required_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub environment: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variables: BTreeMap<String, String>,
+}
+
+fn validate_variables(
+    environment: &str,
+    variables: &BTreeMap<String, String>,
+) -> Result<(), Box<dyn Error>> {
+    if environment.len() > 128
+        || !environment
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+        || variables.len() > 256
+        || serde_json::to_vec(variables)?.len() > 32 * 1024
+        || variables.iter().any(|(name, value)| {
+            let mut bytes = name.bytes();
+            name.len() > 128
+                || !bytes
+                    .next()
+                    .is_some_and(|b| b.is_ascii_uppercase() || b == b'_')
+                || !bytes.all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+                || value.contains('\0')
+        })
+    {
+        return Err("invalid build environment or variable snapshot (maximum 32 KiB)".into());
+    }
+    Ok(())
 }
 
 impl Configuration {
     fn validate(&self, source: &MergedRevision) -> Result<(), Box<dyn Error>> {
         source.validate()?;
+        validate_variables(&self.environment, &self.variables)?;
         let path = Path::new(&self.recipe);
         if self.mode == Mode::Disabled {
             return Err("managed releases are disabled".into());

@@ -249,6 +249,11 @@ impl DaggerRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log.try_clone()?));
+        if let Some(argument) = recipe.variables_argument() {
+            command
+                .arg(format!("--{argument}"))
+                .arg(serde_json::to_string(&build.configuration.variables)?);
+        }
         if let Some(output) = output {
             command.args(["export", "--path"]).arg(output);
         }

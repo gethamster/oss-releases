@@ -9,6 +9,7 @@ impl Store {
     /// replaying the same revision must preserve every configured field.
     pub fn configure_project(&self, project: &Project) -> Result<(), Box<dyn Error>> {
         project.source.validate()?;
+        super::validate_variables(&project.environment, &project.variables)?;
         let revision = i64::try_from(project.revision)?;
         if revision < 1 {
             return Err("project configuration revision must be positive".into());

@@ -472,6 +472,8 @@ mod tests {
                     recipe_sha256: "c".repeat(64),
                     platform: "linux/amd64".into(),
                     required_checks: vec!["test".into()],
+                    environment: String::new(),
+                    variables: Default::default(),
                 },
             )
             .unwrap();

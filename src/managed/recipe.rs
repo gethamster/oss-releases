@@ -17,6 +17,8 @@ pub struct DaggerRecipe {
     module: String,
     build: String,
     checks: BTreeMap<String, String>,
+    #[serde(default)]
+    variables_argument: Option<String>,
 }
 
 impl DaggerRecipe {
@@ -31,6 +33,12 @@ impl DaggerRecipe {
         }
         let recipe: Self = serde_json::from_slice(&bytes)?;
         recipe.validate(&build.configuration.required_checks)?;
+        if !build.configuration.variables.is_empty() && recipe.variables_argument.is_none() {
+            return Err(
+                "recipe must declare variables_argument to receive configured build variables"
+                    .into(),
+            );
+        }
         let root = snapshot.path().canonicalize()?;
         let module = snapshot.path().join(&recipe.module).canonicalize()?;
         if !module.starts_with(&root)
@@ -56,6 +64,9 @@ impl DaggerRecipe {
         };
         let expected: BTreeSet<_> = required.iter().collect();
         if self.schema_version != 1
+            || self.variables_argument.as_ref().is_some_and(|argument| {
+                !function(argument) || ["platform", "source"].contains(&argument.as_str())
+            })
             || !function(&self.build)
             || self.module.is_empty()
             || self.module.len() > 1024
@@ -69,6 +80,10 @@ impl DaggerRecipe {
             return Err("invalid Dagger recipe or required-check mapping".into());
         }
         Ok(())
+    }
+
+    pub fn variables_argument(&self) -> Option<&str> {
+        self.variables_argument.as_deref()
     }
 
     pub fn module(&self) -> &str {
@@ -94,6 +109,10 @@ mod tests {
         assert!(recipe.validate(&["unit".into()]).is_ok());
         assert!(recipe.validate(&["integration".into()]).is_err());
         assert!(recipe.validate(&["unit".into(), "unit".into()]).is_err());
+        recipe.variables_argument = Some("platform".into());
+        assert!(recipe.validate(&["unit".into()]).is_err());
+        recipe.variables_argument = Some("variables".into());
+        assert!(recipe.validate(&["unit".into()]).is_ok());
         recipe.module = "../outside".into();
         assert!(recipe.validate(&["unit".into()]).is_err());
         recipe.module = ".".into();

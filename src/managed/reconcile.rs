@@ -2,7 +2,7 @@ use super::{Build, Configuration, Mode};
 use crate::{source::Source, store::Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::error::Error;
+use std::{collections::BTreeMap, error::Error};
 
 /// Authorized project settings; recipe identity is resolved from merged source.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -15,6 +15,10 @@ pub struct Project {
     pub recipe: String,
     pub platform: String,
     pub required_checks: Vec<String>,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub environment: String,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variables: BTreeMap<String, String>,
 }
 
 impl Project {
@@ -32,6 +36,8 @@ impl Project {
             && self.recipe == config.recipe
             && self.platform == config.platform
             && self.required_checks == config.required_checks
+            && self.environment == config.environment
+            && self.variables == config.variables
     }
 
     /// Reconcile authoritative source readback. Webhooks are only wake-up hints;
@@ -55,6 +61,8 @@ impl Project {
             recipe_sha256: hex::encode(Sha256::digest(bytes)),
             platform: self.platform.clone(),
             required_checks: self.required_checks.clone(),
+            environment: self.environment.clone(),
+            variables: self.variables.clone(),
         };
         configuration.validate(&snapshot.revision)?;
         let id = store.record_source(&snapshot.revision)?;
