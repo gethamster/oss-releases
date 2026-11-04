@@ -1,0 +1,222 @@
+//! Controller-only post-build leases and evidence. Values are resolved per phase.
+use super::*;
+use axum::body::Bytes;
+use releases::managed::{Action, Artifact, ArtifactStore};
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct LeaseInput {
+    operation_id: String,
+    #[serde(default = "duration")]
+    lease_seconds: u32,
+}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(super) struct RenewInput {
+    token: String,
+    #[serde(default = "duration")]
+    lease_seconds: u32,
+}
+fn duration() -> u32 {
+    3600
+}
+fn internal(_: impl std::fmt::Display) -> StatusCode {
+    StatusCode::INTERNAL_SERVER_ERROR
+}
+fn token(headers: &HeaderMap) -> Result<String, StatusCode> {
+    headers
+        .get("x-release-claim")
+        .and_then(|v| v.to_str().ok())
+        .map(str::to_owned)
+        .ok_or(StatusCode::UNAUTHORIZED)
+}
+
+pub(super) async fn pending(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project)): Path<(String, String)>,
+) -> Result<Json<Vec<Action>>, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    tokio::task::spawn_blocking(move || {
+        Store::open(api.database)
+            .map_err(internal)?
+            .pending_actions(&tenant, &project, 100)
+            .map(Json)
+            .map_err(internal)
+    })
+    .await
+    .map_err(internal)?
+}
+pub(super) async fn detail(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    let store = Store::open(api.database).map_err(internal)?;
+    let action = store
+        .find_action(&tenant, &project, &id)
+        .map_err(internal)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let build = store
+        .find_build(&tenant, &project, &action.build_id)
+        .map_err(internal)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    Ok(Json(serde_json::json!({"action":action,"build":build})))
+}
+pub(super) async fn claim(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+    Json(input): Json<LeaseInput>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    let worker = uuid::Uuid::parse_str(&input.operation_id)
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .to_string();
+    if !(1..=3600).contains(&input.lease_seconds) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let result = tokio::task::spawn_blocking(move || {
+        Store::open(api.database)
+            .map_err(internal)?
+            .claim_action(
+                &tenant,
+                &project,
+                &id,
+                &worker,
+                chrono::Utc::now().timestamp(),
+                input.lease_seconds.into(),
+            )
+            .map_err(internal)
+    })
+    .await
+    .map_err(internal)??;
+    Ok(([("cache-control", "no-store")], Json(result)))
+}
+pub(super) async fn renew(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+    Json(input): Json<RenewInput>,
+) -> Result<StatusCode, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    Store::open(api.database)
+        .map_err(internal)?
+        .renew_action(
+            &tenant,
+            &project,
+            &id,
+            &input.token,
+            chrono::Utc::now().timestamp(),
+            input.lease_seconds.into(),
+        )
+        .map_err(|_| StatusCode::CONFLICT)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub(super) async fn secrets(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    let token = token(&headers)?;
+    let values = tokio::task::spawn_blocking(move || {
+        let store = Store::open(api.database).map_err(internal)?;
+        if !store
+            .has_live_action_claim(
+                &tenant,
+                &project,
+                &id,
+                &token,
+                chrono::Utc::now().timestamp(),
+            )
+            .map_err(internal)?
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let action = store
+            .find_action(&tenant, &project, &id)
+            .map_err(internal)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let build = store
+            .find_build(&tenant, &project, &action.build_id)
+            .map_err(internal)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let bindings = action.phase.bindings(&build).ok_or(StatusCode::FORBIDDEN)?;
+        if bindings.secrets.is_empty() {
+            return Ok(std::collections::BTreeMap::new());
+        }
+        drop(store);
+        super::secrets::request(&build, &api.token, Some(&action))
+    })
+    .await
+    .map_err(internal)??;
+    Ok(([("cache-control", "no-store")], Json(values)))
+}
+pub(super) async fn upload(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id, digest)): Path<(String, String, String, String)>,
+    body: Bytes,
+) -> Result<StatusCode, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    let token = token(&headers)?;
+    let store = Store::open(api.database).map_err(internal)?;
+    if !store
+        .has_live_action_claim(
+            &tenant,
+            &project,
+            &id,
+            &token,
+            chrono::Utc::now().timestamp(),
+        )
+        .map_err(internal)?
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let spool = ArtifactStore::open(
+        api.artifact_spool.ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        256 * 1024 * 1024,
+    )
+    .map_err(internal)?;
+    let artifact = Artifact {
+        name: "action.log".into(),
+        sha256: digest,
+        size: body.len() as u64,
+    };
+    spool
+        .retain(&tenant, &project, &artifact, body.as_ref())
+        .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+pub(super) async fn complete(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+    Json(result): Json<Action>,
+) -> Result<Json<Action>, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    let token = token(&headers)?;
+    let store = Store::open(api.database).map_err(internal)?;
+    let spool = ArtifactStore::open(
+        api.artifact_spool.ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        256 * 1024 * 1024,
+    )
+    .map_err(internal)?;
+    for log in &result.logs {
+        spool
+            .verify(&tenant, &project, log)
+            .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+    }
+    store
+        .complete_action(
+            &tenant,
+            &project,
+            &id,
+            &token,
+            chrono::Utc::now().timestamp(),
+            &result,
+        )
+        .map(Json)
+        .map_err(|_| StatusCode::CONFLICT)
+}

@@ -9,6 +9,7 @@ use clap::Args;
 use releases::{managed::Project, store::Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
+mod actions;
 mod artifacts;
 mod claims;
 mod completion;
@@ -87,6 +88,34 @@ impl Api {
 
 fn router(api: Api) -> Router {
     Router::new()
+        .route(
+            "/v1/managed/{tenant}/{project}/actions",
+            get(actions::pending),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}",
+            get(actions::detail),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/claim",
+            axum::routing::post(actions::claim),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/renew",
+            axum::routing::post(actions::renew),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/secrets",
+            axum::routing::post(actions::secrets),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/complete",
+            axum::routing::post(actions::complete),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/logs/{digest}",
+            axum::routing::put(actions::upload).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/secrets",
             axum::routing::post(secrets::resolve),
@@ -223,8 +252,11 @@ async fn build(
     let publications = store
         .build_publications(&tenant, &project, &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let actions = store
+        .build_actions(&tenant, &project, &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(
-        serde_json::json!({"build":build,"result":result,"publications":publications}),
+        serde_json::json!({"build":build,"result":result,"publications":publications,"actions":actions}),
     ))
 }
 
