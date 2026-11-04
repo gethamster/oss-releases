@@ -413,6 +413,7 @@ mod tests {
             .await
             .unwrap();
         let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["publications"], serde_json::json!([]));
         assert_eq!(detail["build"]["id"], queued.id);
         assert!(detail["result"].is_null());
         use sha2::Digest;
