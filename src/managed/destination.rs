@@ -59,3 +59,25 @@ impl Publisher {
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn destinations_preserve_s3_configuration_and_reject_mixed_credentials() {
+        let s3 = serde_json::json!({"endpoint":"https://s3.example.com", "bucket":"artifacts", "region":"auto", "access_key_env":"S3_KEY", "secret_key_env":"S3_SECRET"});
+        assert!(matches!(
+            serde_json::from_value::<Destination>(s3).unwrap(),
+            Destination::S3(_)
+        ));
+        let github = serde_json::json!({"repository":"owner/repo", "release_id":12, "token_env":"GITHUB_TOKEN"});
+        assert!(matches!(
+            serde_json::from_value::<Destination>(github.clone()).unwrap(),
+            Destination::Github(_)
+        ));
+        let mut mixed = github;
+        mixed["secret_key_env"] = "S3_SECRET".into();
+        assert!(serde_json::from_value::<Destination>(mixed).is_err());
+    }
+}

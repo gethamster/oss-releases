@@ -425,6 +425,102 @@ mod tests {
         );
         assert_eq!(state.lock().unwrap().posts, 1);
         assert_eq!(state.lock().unwrap().bytes, b"bad");
+
+        let database = directory.path().join("publications.db");
+        let store = Store::open(&database).unwrap();
+        let source = crate::source::MergedRevision {
+            schema_version: 1,
+            tenant_id: "tenant".into(),
+            project_id: "project".into(),
+            repository_id: "repo".into(),
+            branch_ref: "refs/heads/main".into(),
+            commit_sha: "a".repeat(40),
+            tree_sha: "b".repeat(40),
+        };
+        let source_id = store.record_source(&source).unwrap();
+        let build = store
+            .enqueue_build(
+                "tenant",
+                "project",
+                &source_id,
+                super::super::Configuration {
+                    mode: super::super::Mode::Publish,
+                    revision: 1,
+                    repository_id: "repo".into(),
+                    branch: "main".into(),
+                    recipe: "release.json".into(),
+                    recipe_sha256: "c".repeat(64),
+                    platform: "linux/amd64".into(),
+                    required_checks: vec!["unit".into()],
+                },
+            )
+            .unwrap();
+        let claim = store
+            .claim_build("tenant", "project", &build.id, "fixture", 100, 30)
+            .unwrap()
+            .unwrap();
+        store
+            .finish_build(
+                "tenant",
+                "project",
+                &build.id,
+                &claim.token,
+                101,
+                Outcome::Succeeded {
+                    checks: vec![super::super::Check {
+                        name: "unit".into(),
+                        passed: true,
+                        evidence_sha256: "d".repeat(64),
+                    }],
+                    artifacts: vec![artifact.clone()],
+                },
+            )
+            .unwrap();
+        let original_build = store
+            .find_build("tenant", "project", &build.id)
+            .unwrap()
+            .unwrap();
+        assert!(
+            publisher
+                .publish_build(&store, &spool, "tenant", "project", &build.id)
+                .await
+                .is_err()
+        );
+        let failed = store
+            .build_publications("tenant", "project", &build.id)
+            .unwrap()
+            .remove(0);
+        assert_eq!(failed.state, PublicationState::Failed);
+        drop(store);
+        let store = Store::open(&database).unwrap();
+        state.lock().unwrap().bytes = b"abc".to_vec();
+        let complete = publisher
+            .publish_build(&store, &spool, "tenant", "project", &build.id)
+            .await
+            .unwrap();
+        assert_eq!(complete.id, failed.id);
+        assert_eq!(complete.state, PublicationState::Succeeded);
+        assert_eq!(
+            store
+                .find_build("tenant", "project", &build.id)
+                .unwrap()
+                .unwrap(),
+            original_build
+        );
+        assert_eq!(
+            publisher
+                .publish_build(&store, &spool, "tenant", "project", &build.id)
+                .await
+                .unwrap(),
+            complete
+        );
+        assert!(
+            publisher
+                .publish_build(&store, &spool, "other", "project", &build.id)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.lock().unwrap().posts, 1);
         server.abort();
     }
 
