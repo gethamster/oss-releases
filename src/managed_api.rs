@@ -12,6 +12,7 @@ use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, s
 mod artifacts;
 mod claims;
 mod observer;
+mod receiving;
 mod source;
 
 #[derive(Args)]
@@ -78,7 +79,7 @@ fn router(api: Api) -> Router {
         )
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/artifacts/{digest}",
-            get(artifacts::download),
+            get(artifacts::download).put(receiving::upload),
         )
         .route(
             "/v1/managed/{tenant}/{project}/reconcile",
@@ -397,9 +398,6 @@ mod tests {
         let spool =
             releases::managed::ArtifactStore::open(api.artifact_spool.as_ref().unwrap(), 1024)
                 .unwrap();
-        let file = spool
-            .retain("tenant", "project", &artifact, bytes.as_slice())
-            .unwrap();
         let download = format!("{builds_url}/{}/artifacts/{}", queued.id, artifact.sha256);
         assert_eq!(
             client
@@ -460,6 +458,48 @@ mod tests {
                 .status(),
             StatusCode::CONFLICT
         );
+        let upload = |data: Vec<u8>, token: &str| {
+            client
+                .put(&download)
+                .header("authorization", &auth)
+                .header("x-release-claim", token)
+                .body(data)
+                .send()
+        };
+        assert_eq!(
+            client
+                .put(&download)
+                .header("authorization", &auth)
+                .body(bytes.to_vec())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            upload(bytes.to_vec(), &uuid::Uuid::nil().to_string())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            upload(b"wrong bytes".to_vec(), &claim.token)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        assert_eq!(
+            upload(bytes.to_vec(), &claim.token).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            upload(bytes.to_vec(), &claim.token).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let file = spool.verify("tenant", "project", &artifact).unwrap();
         let now = chrono::Utc::now().timestamp();
         store
             .finish_build(
