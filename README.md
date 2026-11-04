@@ -73,10 +73,56 @@ pass that credential to builds.
 The command returns a durable queued-build record (or `null` when disabled).
 It records the actual branch commit, tree, recipe digest, configuration revision,
 platform, and required checks. Repeated calls reuse the same record; an unmerged
-thread branch is not observed. This command currently queues work only. It does
-not execute a recipe, publish artifacts, merge source, or deploy software. Worker
-leases, completion evidence, and a private artifact spool are available through
-the managed library for the subsequent execution integration.
+thread branch is not observed. Reconciliation queues work; the controller and
+worker commands below execute it without access to the legacy promotion API.
+
+### Managed worker handoff
+
+The trusted controller claims a build using current project configuration:
+
+```sh
+releases managed-claim --config /private/project.json --database /private/releases.db \
+  --build BUILD_ID --worker WORKER_ID --output /private/claim.json > /private/build.json
+releases managed-archive --config /private/project.json --database /private/releases.db \
+  --tenant example-tenant --project example-project --build BUILD_ID \
+  --output /private/source.tar
+```
+
+The claim file contains a lease capability and stays with the controller. Its
+permissions are restricted to the owner. Retrying with that same file renews the
+active lease and returns the same build request. An expired lease needs a new
+claim file. A disabled project, completed build, or build already claimed by
+another worker returns `null`; changed configuration rejects old queued work.
+Do not dispatch a `null` response. A failure before the claim file is retained
+leaves the work recoverable after lease expiry.
+
+Transfer only `build.json` and `source.tar` to the isolated sandbox, then run:
+
+```sh
+releases managed-execute --build /work/build.json --source-archive /work/source.tar \
+  --artifact-spool /work/artifacts --dagger /usr/local/bin/dagger \
+  --engine unix:///run/dagger/engine.sock --result /work/result.json
+```
+
+The worker requires Git and Dagger, but no repository credentials or release
+database. It verifies the archive's tree against the approved revision, runs
+required checks, exports artifacts, and retains bounded execution logs. A retry
+with an existing result verifies retained bytes and does not rerun the recipe.
+This command must run inside an authorized sandbox; it is not itself an
+isolation boundary.
+
+Return `result.json` and the artifact spool to controller-owned storage, then:
+
+```sh
+releases managed-complete --database /private/releases.db --claim /private/claim.json \
+  --result /private/result.json --artifact-spool /private/artifacts
+```
+
+Completion verifies artifact and log digests and records the result only while
+the claim is current. Repeated completion returns the durable receipt. Worker
+output cannot extend its lease. Execution and publication use separate commands,
+so a publication retry does not rebuild successful artifacts. These primitives
+do not yet provide automatic polling, dispatch, or project configuration APIs.
 
 ### Managed artifact publication
 
