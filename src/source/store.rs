@@ -11,6 +11,10 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         tenant_id TEXT NOT NULL,
         project_id TEXT NOT NULL,
         record_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS github_merge_evidence (
+        id TEXT PRIMARY KEY,
+        evidence_json TEXT NOT NULL
     );",
     )?;
     Ok(())

@@ -13,6 +13,7 @@ use std::{
 };
 use tempfile::TempDir;
 mod archive;
+mod github;
 mod store;
 pub(crate) use store::schema;
 
