@@ -1,7 +1,7 @@
 //! Private settings boundary for independently managed release projects.
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     routing::get,
 };
@@ -55,8 +55,56 @@ fn router(api: Api) -> Router {
             "/v1/managed/{tenant}/{project}/configuration",
             get(configuration).put(configure),
         )
+        .route("/v1/managed/{tenant}/{project}/builds", get(builds))
+        .route("/v1/managed/{tenant}/{project}/builds/{id}", get(build))
         .layer(DefaultBodyLimit::max(65_536))
         .with_state(api)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    #[serde(default = "default_limit")]
+    limit: u32,
+}
+
+fn default_limit() -> u32 {
+    20
+}
+
+async fn builds(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(scope): Path<(String, String)>,
+    Query(page): Query<Page>,
+) -> Result<Json<Vec<releases::managed::Build>>, StatusCode> {
+    api.authorize(&headers, &scope)?;
+    if !(1..=100).contains(&page.limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        store
+            .recent_builds(&scope.0, &scope.1, page.limit)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+async fn build(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let build = store
+        .find_build(&tenant, &project, &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let result = store
+        .build_result(&tenant, &project, &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({"build":build,"result":result})))
 }
 
 async fn configuration(

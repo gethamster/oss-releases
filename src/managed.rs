@@ -143,6 +143,25 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
 }
 
 impl Store {
+    /// Read a bounded page of builds in reverse submission order for one project.
+    pub fn recent_builds(
+        &self,
+        tenant: &str,
+        project: &str,
+        limit: u32,
+    ) -> Result<Vec<Build>, Box<dyn Error>> {
+        if !(1..=100).contains(&limit) {
+            return Err("build list limit must be between 1 and 100".into());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT record_json FROM managed_builds WHERE tenant_id=?1 AND project_id=?2 ORDER BY rowid DESC LIMIT ?3",
+        )?;
+        let rows = statement.query_map(params![tenant, project, limit], |row| {
+            row.get::<_, String>(0)
+        })?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
     /// The caller supplies trusted project configuration; a request cannot
     /// substitute an unobserved revision or a source in another project.
     pub fn enqueue_build(
