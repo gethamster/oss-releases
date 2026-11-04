@@ -15,6 +15,7 @@ use releases::{
 };
 use tokio::sync::Mutex;
 
+mod managed_api;
 mod managed_control;
 mod managed_worker;
 mod setup_only;
@@ -28,6 +29,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve,
+    /// Serve private managed-release settings without the legacy promotion runtime.
+    ManagedServe(managed_api::Serve),
     /// Export a retained source revision without repository control files.
     ManagedArchive(managed_worker::Archive),
     /// Execute an already-approved source archive inside an isolated worker.
@@ -102,6 +105,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Command::ManagedComplete(args) = &cli.command {
         return args.run();
+    }
+    if let Command::ManagedServe(args) = &cli.command {
+        return args.run().await;
     }
     if let Command::ManagedReconcile { config, database } = &cli.command {
         let project: releases::managed::Project = serde_json::from_slice(&std::fs::read(config)?)?;
@@ -179,6 +185,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         | Command::ManagedComplete(_) => {
             unreachable!("worker commands exit before legacy configuration")
         }
+        Command::ManagedServe(_) => unreachable!("managed API exits before legacy configuration"),
         Command::Promote { request } => {
             let req = serde_json::from_slice(&std::fs::read(request)?)?;
             println!("{}", serde_json::to_string_pretty(&engine.promote(req)?)?);

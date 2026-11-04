@@ -1,0 +1,235 @@
+//! Private settings boundary for independently managed release projects.
+use axum::{
+    Json, Router,
+    extract::{DefaultBodyLimit, Path, State},
+    http::{HeaderMap, StatusCode},
+    routing::get,
+};
+use clap::Args;
+use releases::{managed::Project, store::Store};
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
+
+#[derive(Args)]
+pub struct Serve {
+    #[arg(long)]
+    database: PathBuf,
+    #[arg(long)]
+    scopes: PathBuf,
+    #[arg(long, default_value = "127.0.0.1:8083")]
+    bind: SocketAddr,
+}
+
+#[derive(Clone, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(deny_unknown_fields)]
+struct Scope {
+    tenant_id: String,
+    project_id: String,
+}
+
+#[derive(Clone)]
+struct Api {
+    database: PathBuf,
+    scopes: Arc<BTreeSet<Scope>>,
+    token: Arc<String>,
+}
+
+impl Api {
+    fn authorize(&self, headers: &HeaderMap, scope: &(String, String)) -> Result<(), StatusCode> {
+        if !crate::authorized(headers, &self.token) {
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+        if !self.scopes.contains(&Scope {
+            tenant_id: scope.0.clone(),
+            project_id: scope.1.clone(),
+        }) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
+}
+
+fn router(api: Api) -> Router {
+    Router::new()
+        .route(
+            "/v1/managed/{tenant}/{project}/configuration",
+            get(configuration).put(configure),
+        )
+        .layer(DefaultBodyLimit::max(65_536))
+        .with_state(api)
+}
+
+async fn configuration(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(scope): Path<(String, String)>,
+) -> Result<Json<Option<Project>>, StatusCode> {
+    api.authorize(&headers, &scope)?;
+    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        store
+            .managed_project(&scope.0, &scope.1)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+async fn configure(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(scope): Path<(String, String)>,
+    Json(project): Json<Project>,
+) -> Result<StatusCode, StatusCode> {
+    api.authorize(&headers, &scope)?;
+    if project.source.tenant_id != scope.0 || project.source.project_id != scope.1 {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    store
+        .configure_project(&project)
+        .map_err(|_| StatusCode::CONFLICT)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+impl Serve {
+    pub async fn run(&self) -> Result<(), Box<dyn Error>> {
+        let scopes: BTreeSet<Scope> = crate::managed_worker::read_json(&self.scopes)?;
+        if scopes.is_empty()
+            || scopes.len() > 1024
+            || scopes.iter().any(|s| {
+                [&s.tenant_id, &s.project_id]
+                    .iter()
+                    .any(|v| v.is_empty() || v.len() > 256 || v.chars().any(char::is_control))
+            })
+        {
+            return Err("provide explicit valid tenant/project scopes for the managed API".into());
+        }
+        let token = std::env::var("RELEASES_API_TOKEN")?;
+        if token.len() < 32 {
+            return Err("RELEASES_API_TOKEN must contain at least 32 bytes".into());
+        }
+        Store::open(&self.database)?;
+        let listener = tokio::net::TcpListener::bind(self.bind).await?;
+        axum::serve(
+            listener,
+            router(Api {
+                database: self.database.clone(),
+                scopes: Arc::new(scopes),
+                token: Arc::new(token),
+            }),
+        )
+        .await?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[tokio::test]
+    async fn private_settings_enforce_scope_versions_and_survive_service_restart() {
+        let root = tempfile::tempdir().unwrap();
+        let api = Api {
+            database: root.path().join("releases.db"),
+            scopes: Arc::new(BTreeSet::from([Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            token: Arc::new("t".repeat(40)),
+        };
+        Store::open(&api.database).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let app = router(api.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let path = format!("{url}/v1/managed/tenant/project/configuration");
+        let client = reqwest::Client::new();
+        assert_eq!(
+            client.get(&path).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let auth = format!("Bearer {}", api.token);
+        let empty = client
+            .get(&path)
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(empty.status(), StatusCode::OK);
+        assert_eq!(empty.text().await.unwrap(), "null");
+        let mut project = json!({"source":{
+            "provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo",
+            "remote":"/not-read-by-settings","branch":"main","credential_env":null
+        },"mode":"disabled","revision":1,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]});
+        let save = |body: serde_json::Value| {
+            client
+                .put(&path)
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+        };
+        let mut foreign = project.clone();
+        foreign["source"]["project_id"] = "other".into();
+        assert_eq!(save(foreign).await.unwrap().status(), StatusCode::FORBIDDEN);
+        assert_eq!(
+            save(project.clone()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let mut secret = project.clone();
+        secret["source"]["secret_value"] = "must-not-be-stored".into();
+        assert_eq!(
+            save(secret).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        project["mode"] = "build_only".into();
+        assert_eq!(
+            save(project.clone()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        project["revision"] = 2.into();
+        assert_eq!(
+            save(project.clone()).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            client
+                .get(format!("{url}/v1/managed/other/project/configuration"))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!("{url}/v1/releases/promote"))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        server.abort();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/managed/tenant/project/configuration",
+            listener.local_addr().unwrap()
+        );
+        let app = router(api);
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let read = client
+            .get(url)
+            .header("authorization", auth)
+            .send()
+            .await
+            .unwrap();
+        let persisted: serde_json::Value =
+            serde_json::from_str(&read.text().await.unwrap()).unwrap();
+        assert_eq!(persisted, project);
+        server.abort();
+    }
+}
