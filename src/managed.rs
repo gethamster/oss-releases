@@ -11,6 +11,8 @@ use std::{
 
 mod leases;
 pub use leases::Claim;
+mod results;
+pub use results::{Artifact, Check, Outcome, Receipt};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -104,6 +106,11 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         worker TEXT NOT NULL,
         token TEXT NOT NULL,
         expires_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS managed_build_results (
+        build_id TEXT PRIMARY KEY REFERENCES managed_builds(id),
+        token TEXT NOT NULL,
+        record_json TEXT NOT NULL
     );",
     )?;
     Ok(())
