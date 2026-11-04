@@ -10,6 +10,8 @@ use std::{
     path::{Component, Path},
 };
 
+mod secrets;
+pub use secrets::SecretBinding;
 mod leases;
 pub use leases::Claim;
 mod results;
@@ -58,6 +60,8 @@ pub struct Configuration {
     pub environment: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variables: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, SecretBinding>,
 }
 
 fn validate_variables(
@@ -89,6 +93,7 @@ impl Configuration {
     fn validate(&self, source: &MergedRevision) -> Result<(), Box<dyn Error>> {
         source.validate()?;
         validate_variables(&self.environment, &self.variables)?;
+        secrets::validate(&self.variables, &self.secrets)?;
         let path = Path::new(&self.recipe);
         if self.mode == Mode::Disabled {
             return Err("managed releases are disabled".into());

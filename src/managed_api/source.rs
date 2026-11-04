@@ -157,6 +157,7 @@ mod tests {
             required_checks: vec!["test".into()],
             environment: String::new(),
             variables: Default::default(),
+            secrets: Default::default(),
         };
         let build = project.reconcile(&store).unwrap().unwrap();
         git(&["checkout", "--quiet", "-b", "thread/work"]);

@@ -10,6 +10,7 @@ impl Store {
     pub fn configure_project(&self, project: &Project) -> Result<(), Box<dyn Error>> {
         project.source.validate()?;
         super::validate_variables(&project.environment, &project.variables)?;
+        super::secrets::validate(&project.variables, &project.secrets)?;
         let revision = i64::try_from(project.revision)?;
         if revision < 1 {
             return Err("project configuration revision must be positive".into());
