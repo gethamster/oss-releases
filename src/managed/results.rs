@@ -1,4 +1,4 @@
-use super::{Build, State};
+use super::{ArtifactStore, Build, Claim, Execution, State};
 use crate::store::Store;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -43,6 +43,13 @@ pub struct Receipt {
     pub worker: String,
     pub completed_at: i64,
     pub outcome: Outcome,
+    #[serde(default)]
+    pub logs: Vec<Artifact>,
+}
+
+struct Evidence {
+    outcome: Outcome,
+    logs: Vec<Artifact>,
 }
 
 fn digest(value: &str) -> bool {
@@ -113,6 +120,54 @@ impl Store {
         now: i64,
         outcome: Outcome,
     ) -> Result<Receipt, Box<dyn Error>> {
+        self.finish_with_evidence(
+            tenant,
+            project,
+            id,
+            token,
+            now,
+            Evidence {
+                outcome,
+                logs: Vec::new(),
+            },
+        )
+    }
+
+    /// Verify transferred worker output before committing a fenced result.
+    pub fn finish_execution(
+        &self,
+        claim: &Claim,
+        execution: Execution,
+        spool: &ArtifactStore,
+    ) -> Result<Receipt, Box<dyn Error>> {
+        let source = &claim.build.source;
+        let build = self
+            .find_build(&source.tenant_id, &source.project_id, &claim.build.id)?
+            .ok_or("claimed build is not recorded in this project")?;
+        execution.verify(&build, spool)?;
+        self.finish_with_evidence(
+            &source.tenant_id,
+            &source.project_id,
+            &build.id,
+            &claim.token,
+            chrono::Utc::now().timestamp(),
+            Evidence {
+                outcome: execution.outcome,
+                logs: execution.logs,
+            },
+        )
+    }
+
+    fn finish_with_evidence(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        now: i64,
+        evidence: Evidence,
+    ) -> Result<Receipt, Box<dyn Error>> {
+        let Evidence { outcome, logs } = evidence;
         if now < 0 {
             return Err("invalid build completion time".into());
         }
@@ -154,6 +209,7 @@ impl Store {
             worker,
             completed_at: now,
             outcome,
+            logs,
         };
         tx.execute(
             "INSERT INTO managed_build_results(build_id,token,record_json) VALUES(?1,?2,?3)",

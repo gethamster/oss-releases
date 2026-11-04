@@ -77,7 +77,14 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     let store = Store::open(root.path().join("releases.db")).unwrap();
     let build = project.reconcile(&store).unwrap().unwrap();
     let claim = store
-        .claim_build("tenant", "project", &build.id, "fixture-worker", 100, 300)
+        .claim_build(
+            "tenant",
+            "project",
+            &build.id,
+            "fixture-worker",
+            chrono::Utc::now().timestamp(),
+            300,
+        )
         .unwrap()
         .unwrap();
     let project_file = root.path().join("project.json");
@@ -177,16 +184,8 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     };
     let config = root.path().join("destination.json");
     std::fs::write(&config, serde_json::to_vec(&destination).unwrap()).unwrap();
-    store
-        .finish_build(
-            "tenant",
-            "project",
-            &build.id,
-            &claim.token,
-            101,
-            execution.outcome,
-        )
-        .unwrap();
+    let receipt = store.finish_execution(&claim, execution, &spool).unwrap();
+    assert_eq!(receipt.logs.len(), 2);
     let response = Command::new(env!("CARGO_BIN_EXE_releases"))
         .args([
             "managed-publish",
