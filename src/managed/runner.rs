@@ -1,5 +1,6 @@
 use super::{Artifact, ArtifactStore, Build, Check, DaggerRecipe, Outcome, State};
 use crate::source::Snapshot;
+use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
     error::Error,
@@ -20,9 +21,42 @@ pub struct DaggerRunner {
     max_artifact_bytes: u64,
 }
 
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct Execution {
+    pub build_id: String,
     pub outcome: Outcome,
     pub logs: Vec<Artifact>,
+}
+
+impl Execution {
+    /// Check a worker response against its requested inputs and retained bytes.
+    pub fn verify(&self, build: &Build, spool: &ArtifactStore) -> Result<(), Box<dyn Error>> {
+        if self.build_id != build.id {
+            return Err("worker result belongs to another build".into());
+        }
+        self.outcome.validate(build)?;
+        let mut artifacts = self.logs.iter().collect::<Vec<_>>();
+        if let Outcome::Succeeded {
+            checks,
+            artifacts: outputs,
+        } = &self.outcome
+        {
+            if checks.iter().any(|check| {
+                !self
+                    .logs
+                    .iter()
+                    .any(|log| log.sha256 == check.evidence_sha256)
+            }) {
+                return Err("worker check evidence is missing".into());
+            }
+            artifacts.extend(outputs);
+        }
+        for artifact in artifacts {
+            spool.verify(&build.source.tenant_id, &build.source.project_id, artifact)?;
+        }
+        Ok(())
+    }
 }
 
 impl DaggerRunner {
@@ -88,6 +122,7 @@ impl DaggerRunner {
             logs.push(log);
             if !passed {
                 return Ok(Execution {
+                    build_id: build.id.clone(),
                     outcome: Outcome::Failed {
                         code: "check_failed".into(),
                     },
@@ -109,6 +144,7 @@ impl DaggerRunner {
         logs.push(log);
         if !passed {
             return Ok(Execution {
+                build_id: build.id.clone(),
                 outcome: Outcome::Failed {
                     code: "build_failed".into(),
                 },
@@ -155,6 +191,7 @@ impl DaggerRunner {
             artifacts.push(artifact);
         }
         Ok(Execution {
+            build_id: build.id.clone(),
             outcome: Outcome::Succeeded { checks, artifacts },
             logs,
         })

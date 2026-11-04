@@ -53,7 +53,7 @@ fn digest(value: &str) -> bool {
 }
 
 impl Outcome {
-    fn validate(&self, build: &Build) -> Result<(), Box<dyn Error>> {
+    pub(super) fn validate(&self, build: &Build) -> Result<(), Box<dyn Error>> {
         match self {
             Self::Failed { code } => {
                 if code.is_empty()
