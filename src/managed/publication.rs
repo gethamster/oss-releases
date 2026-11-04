@@ -211,3 +211,67 @@ impl S3Publisher {
         })
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    #[ignore = "requires an isolated S3 endpoint and bucket"]
+    async fn publication_replays_verified_objects_and_preserves_conflicting_bytes() {
+        let destination = S3Destination {
+            endpoint: std::env::var("SYSTEM_KNOWLEDGE_S3_ENDPOINT").unwrap(),
+            bucket: std::env::var("SYSTEM_KNOWLEDGE_S3_BUCKET").unwrap(),
+            region: "us-east-1".into(),
+            prefix: format!("managed-test-{}", uuid::Uuid::new_v4()),
+            access_key_env: "SYSTEM_KNOWLEDGE_S3_ACCESS_KEY".into(),
+            secret_key_env: "SYSTEM_KNOWLEDGE_S3_SECRET_KEY".into(),
+        };
+        let publisher = destination.connect().unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let spool = ArtifactStore::open(directory.path(), 1024).unwrap();
+        let artifact = Artifact {
+            name: "fixture.txt".into(),
+            sha256: hex::encode(Sha256::digest(b"release fixture\n")),
+            size: 16,
+        };
+        spool
+            .retain("tenant", "project", &artifact, &b"release fixture\n"[..])
+            .unwrap();
+        let first = publisher
+            .publish("tenant", "project", &artifact, &spool)
+            .await
+            .unwrap();
+        assert_eq!(
+            publisher
+                .publish("tenant", "project", &artifact, &spool)
+                .await
+                .unwrap(),
+            first
+        );
+        let path = Path::from(first.key.as_str());
+        publisher
+            .store
+            .put(&path, b"corrupt fixture\n".to_vec().into())
+            .await
+            .unwrap();
+        assert!(
+            publisher
+                .publish("tenant", "project", &artifact, &spool)
+                .await
+                .is_err()
+        );
+        assert_eq!(
+            &publisher
+                .store
+                .get(&path)
+                .await
+                .unwrap()
+                .bytes()
+                .await
+                .unwrap()[..],
+            b"corrupt fixture\n"
+        );
+        publisher.store.delete(&path).await.unwrap();
+    }
+}

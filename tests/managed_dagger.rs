@@ -1,5 +1,5 @@
 use releases::{
-    managed::{ArtifactStore, DaggerRunner, Mode, Outcome, Project, State},
+    managed::{ArtifactStore, DaggerRunner, Mode, Outcome, Project, S3Destination, State},
     source::{Provider, Source},
     store::Store,
 };
@@ -24,9 +24,9 @@ fn git(path: &Path, args: &[&str]) {
     );
 }
 
-#[test]
-#[ignore = "requires TEST_DAGGER_BIN and TEST_DAGGER_ENGINE for a dedicated local fixture engine"]
-fn merged_source_runs_checks_exports_bytes_and_records_completion() {
+#[tokio::test]
+#[ignore = "requires dedicated Dagger and S3 fixture endpoints"]
+async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     let root = tempfile::tempdir().unwrap();
     let source_root = root.path().join("source");
     std::fs::create_dir(&source_root).unwrap();
@@ -109,6 +109,27 @@ fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     assert_eq!(artifact.name, "hello.txt");
     let file = spool.verify("tenant", "project", artifact).unwrap();
     assert_eq!(std::fs::read(file).unwrap(), b"Hello from linux/amd64\n");
+    let publisher = S3Destination {
+        endpoint: std::env::var("SYSTEM_KNOWLEDGE_S3_ENDPOINT").unwrap(),
+        bucket: std::env::var("SYSTEM_KNOWLEDGE_S3_BUCKET").unwrap(),
+        region: "us-east-1".into(),
+        prefix: format!("dagger-fixture-{}", uuid::Uuid::new_v4()),
+        access_key_env: "SYSTEM_KNOWLEDGE_S3_ACCESS_KEY".into(),
+        secret_key_env: "SYSTEM_KNOWLEDGE_S3_SECRET_KEY".into(),
+    }
+    .connect()
+    .unwrap();
+    let published = publisher
+        .publish("tenant", "project", artifact, &spool)
+        .await
+        .unwrap();
+    assert_eq!(
+        publisher
+            .publish("tenant", "project", artifact, &spool)
+            .await
+            .unwrap(),
+        published
+    );
     store
         .finish_build(
             "tenant",
