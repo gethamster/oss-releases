@@ -10,6 +10,7 @@ use releases::{managed::Project, store::Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
 mod artifacts;
+mod claims;
 mod observer;
 
 #[derive(Args)]
@@ -62,6 +63,14 @@ fn router(api: Api) -> Router {
         )
         .route("/v1/managed/{tenant}/{project}/builds", get(builds))
         .route("/v1/managed/{tenant}/{project}/builds/{id}", get(build))
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/claim",
+            axum::routing::post(claims::claim),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/renew",
+            axum::routing::post(claims::renew),
+        )
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/artifacts/{digest}",
             get(artifacts::download),
@@ -397,11 +406,56 @@ mod tests {
                 .status(),
             StatusCode::CONFLICT
         );
+        let claim_url = format!("{builds_url}/{}/claim", queued.id);
+        let operation = uuid::Uuid::new_v4();
+        let request = json!({"operation_id":operation.to_string(),"lease_seconds":60});
+        let claim_request = |body: serde_json::Value| {
+            client
+                .post(&claim_url)
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(body.to_string())
+                .send()
+        };
+        let response = claim_request(request.clone()).await.unwrap();
+        assert_eq!(response.headers()["cache-control"], "no-store");
+        let claim: releases::managed::Claim =
+            serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        let replay: releases::managed::Claim =
+            serde_json::from_str(&claim_request(request).await.unwrap().text().await.unwrap())
+                .unwrap();
+        assert_eq!(claim.token, replay.token);
+        assert_eq!(claim.expires_at, replay.expires_at);
+        assert_eq!(
+            claim_request(json!({"operation_id":uuid::Uuid::new_v4().to_string()}))
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "null"
+        );
+        let renew_url = format!("{builds_url}/{}/renew", queued.id);
+        let renew = |token: &str| {
+            client
+                .post(&renew_url)
+                .header("authorization", &auth)
+                .header("content-type", "application/json")
+                .body(json!({"token":token,"lease_seconds":60}).to_string())
+                .send()
+        };
+        assert_eq!(
+            renew(&claim.token).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        assert_eq!(
+            renew(&uuid::Uuid::nil().to_string())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
         let now = chrono::Utc::now().timestamp();
-        let claim = store
-            .claim_build("tenant", "project", &queued.id, "fixture", now, 60)
-            .unwrap()
-            .unwrap();
         store
             .finish_build(
                 "tenant",
