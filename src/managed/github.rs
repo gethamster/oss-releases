@@ -454,6 +454,7 @@ mod tests {
                     required_checks: vec!["unit".into()],
                     environment: String::new(),
                     variables: Default::default(),
+                    secrets: Default::default(),
                 },
             )
             .unwrap();

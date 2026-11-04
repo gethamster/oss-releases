@@ -125,6 +125,7 @@ mod tests {
             required_checks: vec!["test".into()],
             environment: String::new(),
             variables: Default::default(),
+            secrets: Default::default(),
         };
         store.configure_project(&project).unwrap();
         let (stop, receive) = tokio::sync::watch::channel(false);

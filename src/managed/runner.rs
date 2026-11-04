@@ -116,6 +116,9 @@ impl DaggerRunner {
         if build.state != State::Running {
             return Err("managed build has no active execution".into());
         }
+        if !build.configuration.secrets.is_empty() {
+            return Err("build secrets require an authorized credential binding".into());
+        }
         let recipe = DaggerRecipe::load(snapshot, build)?;
         let work = tempfile::tempdir()?;
         let deadline = Instant::now() + self.timeout;

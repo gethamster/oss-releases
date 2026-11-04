@@ -1,0 +1,68 @@
+//! Secret values belong to the credential owner, never the durable build record.
+use serde::{Deserialize, Serialize};
+use std::{collections::BTreeMap, error::Error};
+
+/// A frozen, opaque reference to one project secret version.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SecretBinding {
+    pub id: String,
+    pub revision: u64,
+}
+
+pub(super) fn validate(
+    variables: &BTreeMap<String, String>,
+    secrets: &BTreeMap<String, SecretBinding>,
+) -> Result<(), Box<dyn Error>> {
+    if secrets.len() > 64 || variables.keys().any(|name| secrets.contains_key(name)) {
+        return Err("build secret names must be distinct from variables (maximum 64)".into());
+    }
+    // Reuse the same name contract without admitting values into this record.
+    super::validate_variables(
+        "",
+        &secrets
+            .keys()
+            .map(|name| (name.clone(), String::new()))
+            .collect(),
+    )?;
+    if secrets
+        .values()
+        .any(|binding| uuid::Uuid::parse_str(&binding.id).is_err() || binding.revision == 0)
+    {
+        return Err("build secrets require an opaque ID and positive revision".into());
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bindings_are_versioned_references_and_cannot_shadow_variables() {
+        let binding = SecretBinding {
+            id: uuid::Uuid::new_v4().to_string(),
+            revision: 1,
+        };
+        let mut secrets = BTreeMap::from([("BUILD_TOKEN".into(), binding)]);
+        assert!(validate(&BTreeMap::new(), &secrets).is_ok());
+        assert!(
+            validate(
+                &BTreeMap::from([("BUILD_TOKEN".into(), "value".into())]),
+                &secrets
+            )
+            .is_err()
+        );
+        let first = serde_json::to_string(&secrets).unwrap();
+        secrets.get_mut("BUILD_TOKEN").unwrap().revision = 2;
+        assert_ne!(first, serde_json::to_string(&secrets).unwrap());
+        secrets.get_mut("BUILD_TOKEN").unwrap().revision = 0;
+        assert!(validate(&BTreeMap::new(), &secrets).is_err());
+        assert!(
+            serde_json::from_str::<SecretBinding>(
+                r#"{"id":"opaque","revision":1,"value":"forbidden"}"#
+            )
+            .is_err()
+        );
+    }
+}

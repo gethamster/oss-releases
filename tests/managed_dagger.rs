@@ -76,6 +76,7 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
         required_checks: vec!["test".into()],
         environment: String::new(),
         variables: Default::default(),
+        secrets: Default::default(),
     };
     let store = Store::open(root.path().join("releases.db")).unwrap();
     let build = project.reconcile(&store).unwrap().unwrap();
