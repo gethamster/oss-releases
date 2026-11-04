@@ -39,7 +39,7 @@ pub(super) async fn pending(
     tokio::task::spawn_blocking(move || {
         Store::open(api.database)
             .map_err(internal)?
-            .pending_actions(&tenant, &project, 100)
+            .pending_actions(&tenant, &project, 1)
             .map(Json)
             .map_err(internal)
     })
@@ -219,4 +219,55 @@ pub(super) async fn complete(
         )
         .map(Json)
         .map_err(|_| StatusCode::CONFLICT)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::BTreeSet, sync::Arc};
+
+    #[tokio::test]
+    async fn completion_accepts_large_valid_manifests_and_bounds_oversized_requests() {
+        let root = tempfile::tempdir().unwrap();
+        let api = Api {
+            database: root.path().join("releases.db"),
+            artifact_spool: Some(root.path().join("artifacts")),
+            scopes: Arc::new(BTreeSet::from([Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            publication_scopes: Arc::default(),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("isolated-action-http-fixture".into()),
+        };
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, super::super::router(api))
+                .await
+                .unwrap()
+        });
+        let client = reqwest::Client::new();
+        let action = serde_json::json!({"id":"a".repeat(64),"build_id":"b".repeat(64),"phase":"publication","artifacts":[],"attempt":1,"state":"succeeded","logs":[],"failure_code":null});
+        let url = format!(
+            "http://{address}/v1/managed/tenant/project/actions/{}/complete",
+            "a".repeat(64)
+        );
+        for (padding, expected) in [
+            (70_000, StatusCode::CONFLICT),
+            (8 * 1024 * 1024, StatusCode::PAYLOAD_TOO_LARGE),
+        ] {
+            let response = client
+                .post(&url)
+                .header("authorization", "Bearer isolated-action-http-fixture")
+                .header("x-release-claim", "synthetic")
+                .header("content-type", "application/json")
+                .body(action.to_string() + &" ".repeat(padding))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), expected);
+        }
+        server.abort();
+    }
 }
