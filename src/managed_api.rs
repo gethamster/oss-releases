@@ -241,6 +241,74 @@ mod tests {
             save(project.clone()).await.unwrap().status(),
             StatusCode::NO_CONTENT
         );
+        let store = Store::open(&api.database).unwrap();
+        let source = releases::source::MergedRevision {
+            schema_version: 1,
+            tenant_id: "tenant".into(),
+            project_id: "project".into(),
+            repository_id: "repo".into(),
+            branch_ref: "refs/heads/main".into(),
+            commit_sha: "a".repeat(40),
+            tree_sha: "b".repeat(40),
+        };
+        let source_id = store.record_source(&source).unwrap();
+        let queued = store
+            .enqueue_build(
+                "tenant",
+                "project",
+                &source_id,
+                releases::managed::Configuration {
+                    mode: releases::managed::Mode::BuildOnly,
+                    revision: 2,
+                    repository_id: "repo".into(),
+                    branch: "main".into(),
+                    recipe: "release.json".into(),
+                    recipe_sha256: "c".repeat(64),
+                    platform: "linux/amd64".into(),
+                    required_checks: vec!["test".into()],
+                },
+            )
+            .unwrap();
+        let builds_url = format!("{url}/v1/managed/tenant/project/builds");
+        assert_eq!(
+            client.get(&builds_url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let listed = client
+            .get(&builds_url)
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<releases::managed::Build>>(&listed).unwrap(),
+            vec![queued.clone()]
+        );
+        assert_eq!(
+            client
+                .get(format!("{builds_url}?limit=101"))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let detail = client
+            .get(format!("{builds_url}/{}", queued.id))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["build"]["id"], queued.id);
+        assert!(detail["result"].is_null());
         assert_eq!(
             client
                 .get(format!("{url}/v1/managed/other/project/configuration"))
