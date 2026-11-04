@@ -104,3 +104,71 @@ fn rejects_other_repositories_branches_and_escaping_recipes() {
         Mode::Disabled
     );
 }
+
+#[test]
+fn restarted_workers_recover_expired_leases_and_fence_old_tokens() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("release.db");
+    let first = Store::open(&path).unwrap();
+    let source_id = first.record_source(&source()).unwrap();
+    let build = first
+        .enqueue_build("tenant", "project", &source_id, configuration())
+        .unwrap();
+    assert!(
+        first
+            .claim_build("other", "project", &build.id, "worker-a", 100, 30)
+            .unwrap()
+            .is_none()
+    );
+    let claim = first
+        .claim_build("tenant", "project", &build.id, "worker-a", 100, 30)
+        .unwrap()
+        .unwrap();
+    assert_eq!(claim.build.state, State::Running);
+    let second = Store::open(&path).unwrap();
+    assert!(
+        second
+            .claim_build("tenant", "project", &build.id, "worker-b", 101, 30)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        first
+            .renew_build("tenant", "project", &build.id, &claim.token, 120, 30)
+            .unwrap()
+    );
+    assert!(
+        second
+            .claim_build("tenant", "project", &build.id, "worker-b", 149, 30)
+            .unwrap()
+            .is_none()
+    );
+    drop(first);
+    let recovered = second
+        .claim_build("tenant", "project", &build.id, "worker-b", 150, 30)
+        .unwrap()
+        .unwrap();
+    assert_ne!(recovered.token, claim.token);
+    assert!(
+        !second
+            .renew_build("tenant", "project", &build.id, &claim.token, 151, 30)
+            .unwrap()
+    );
+    assert!(
+        !second
+            .renew_build("other", "project", &build.id, &recovered.token, 151, 30)
+            .unwrap()
+    );
+    assert_eq!(
+        second
+            .enqueue_build("tenant", "project", &source_id, configuration())
+            .unwrap()
+            .state,
+        State::Running
+    );
+    assert!(
+        !second
+            .renew_build("tenant", "project", &build.id, &recovered.token, 180, 30)
+            .unwrap()
+    );
+}
