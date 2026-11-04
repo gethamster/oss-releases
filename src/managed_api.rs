@@ -9,6 +9,7 @@ use clap::Args;
 use releases::{managed::Project, store::Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
+mod observer;
 
 #[derive(Args)]
 pub struct Serve {
@@ -57,8 +58,28 @@ fn router(api: Api) -> Router {
         )
         .route("/v1/managed/{tenant}/{project}/builds", get(builds))
         .route("/v1/managed/{tenant}/{project}/builds/{id}", get(build))
+        .route(
+            "/v1/managed/{tenant}/{project}/reconcile",
+            axum::routing::post(reconcile),
+        )
         .layer(DefaultBodyLimit::max(65_536))
         .with_state(api)
+}
+
+async fn reconcile(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(scope): Path<(String, String)>,
+) -> Result<Json<Option<releases::managed::Build>>, StatusCode> {
+    api.authorize(&headers, &scope)?;
+    let scope = Scope {
+        tenant_id: scope.0,
+        project_id: scope.1,
+    };
+    observer::once(&api, &scope)
+        .await
+        .map(Json)
+        .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
 #[derive(Deserialize)]
@@ -157,17 +178,33 @@ impl Serve {
         }
         Store::open(&self.database)?;
         let listener = tokio::net::TcpListener::bind(self.bind).await?;
-        axum::serve(
-            listener,
-            router(Api {
-                database: self.database.clone(),
-                scopes: Arc::new(scopes),
-                token: Arc::new(token),
-            }),
-        )
-        .await?;
-        Ok(())
+        let api = Api {
+            database: self.database.clone(),
+            scopes: Arc::new(scopes),
+            token: Arc::new(token),
+        };
+        let (stop, receiver) = tokio::sync::watch::channel(false);
+        let observer = tokio::spawn(observer::run(api.clone(), receiver));
+        let result = axum::serve(listener, router(api))
+            .with_graceful_shutdown(shutdown())
+            .await;
+        let _ = stop.send(true);
+        observer.await?;
+        result.map_err(Into::into)
     }
+}
+
+async fn shutdown() {
+    #[cfg(unix)]
+    {
+        if let Ok(mut term) =
+            tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate())
+        {
+            tokio::select! { _=tokio::signal::ctrl_c()=>{}, _=term.recv()=>{} }
+            return;
+        }
+    }
+    let _ = tokio::signal::ctrl_c().await;
 }
 
 #[cfg(test)]
@@ -206,6 +243,23 @@ mod tests {
             .unwrap();
         assert_eq!(empty.status(), StatusCode::OK);
         assert_eq!(empty.text().await.unwrap(), "null");
+        let wake = format!("{url}/v1/managed/tenant/project/reconcile");
+        assert_eq!(
+            client.post(&wake).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(&wake)
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "null"
+        );
         let mut project = json!({"source":{
             "provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo",
             "remote":"/not-read-by-settings","branch":"main","credential_env":null

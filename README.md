@@ -63,6 +63,14 @@ optional durable `result`, including check evidence and artifact/log metadata.
 These responses do not include artifact bytes, repository credentials, or
 publication credentials.
 
+The service reconciles configured projects every 30 seconds, with at most four
+source reads in flight. `POST /v1/managed/{tenant}/{project}/reconcile` uses the
+same authorization to request immediate readback. It accepts no source revision:
+the configured branch determines the commit. Repeated hints and service restarts
+reuse the same queued build. Missing or disabled configuration performs no source
+read. This observer queues work; the controller/worker handoff below dispatches
+and records execution separately.
+
 Managed releases are opt-in and independent of the promotion API below. A
 trusted operator can reconcile one project's selected release branch with:
 
