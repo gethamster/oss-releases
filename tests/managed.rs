@@ -1,5 +1,5 @@
 use releases::{
-    managed::{Artifact, Check, Configuration, Mode, Outcome, State},
+    managed::{Artifact, ArtifactStore, Check, Configuration, Mode, Outcome, State},
     source::MergedRevision,
     store::Store,
 };
@@ -318,5 +318,49 @@ fn completion_requires_live_ownership_and_evidence_and_replays_without_changing_
             .unwrap()
             .state,
         State::Succeeded
+    );
+}
+
+#[test]
+fn retained_artifacts_survive_restart_and_refuse_conflicting_bytes() {
+    use sha2::{Digest, Sha256};
+    let directory = tempfile::tempdir().unwrap();
+    let store = ArtifactStore::open(directory.path(), 1024).unwrap();
+    let artifact = Artifact {
+        name: "fixture.txt".into(),
+        size: 7,
+        sha256: hex::encode(Sha256::digest(b"fixture")),
+    };
+    assert!(
+        store
+            .retain("tenant", "project", &artifact, &b"invalid"[..])
+            .is_err()
+    );
+    let path = store
+        .retain("tenant", "project", &artifact, &b"fixture"[..])
+        .unwrap();
+    drop(store);
+    let store = ArtifactStore::open(directory.path(), 1024).unwrap();
+    assert_eq!(store.verify("tenant", "project", &artifact).unwrap(), path);
+    assert!(store.verify("other", "project", &artifact).is_err());
+    assert_eq!(
+        store
+            .retain("tenant", "project", &artifact, std::io::empty())
+            .unwrap(),
+        path
+    );
+    std::fs::write(&path, b"corrupt").unwrap();
+    assert!(
+        store
+            .retain("tenant", "project", &artifact, &b"fixture"[..])
+            .is_err()
+    );
+    assert_eq!(std::fs::read(&path).unwrap(), b"corrupt");
+    let mut too_large = artifact.clone();
+    too_large.size = 1025;
+    assert!(
+        store
+            .retain("tenant", "project", &too_large, std::io::empty())
+            .is_err()
     );
 }

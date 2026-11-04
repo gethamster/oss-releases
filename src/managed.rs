@@ -13,6 +13,8 @@ mod leases;
 pub use leases::Claim;
 mod results;
 pub use results::{Artifact, Check, Outcome, Receipt};
+mod artifacts;
+pub use artifacts::ArtifactStore;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
