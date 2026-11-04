@@ -42,4 +42,3 @@ class ReleasesBuild:
             "sh", "-ec", "cargo build --locked && mkdir -p /output && cp /target/debug/releases /output/releases"
         ])
         return compiled.directory("/output")
-
