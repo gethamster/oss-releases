@@ -1,4 +1,4 @@
-use super::{Build, State};
+use super::{Build, Project, State};
 use crate::store::Store;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -46,6 +46,19 @@ impl Store {
         let mut build: Build = serde_json::from_str(&json)?;
         if !matches!(build.state, State::Queued | State::Running) {
             return Ok(None);
+        }
+        let configured: Option<String> = tx
+            .query_row(
+                "SELECT record_json FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
+                params![tenant, project],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(json) = configured {
+            let project: Project = serde_json::from_str(&json)?;
+            if !project.accepts_build(&build) {
+                return Ok(None);
+            }
         }
         let token = uuid::Uuid::new_v4().to_string();
         let changed = tx.execute(

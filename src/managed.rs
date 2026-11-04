@@ -17,6 +17,7 @@ mod artifacts;
 pub use artifacts::ArtifactStore;
 mod reconcile;
 pub use reconcile::Project;
+mod projects;
 mod recipe;
 pub use recipe::DaggerRecipe;
 mod runner;
@@ -107,7 +108,14 @@ pub struct Build {
 
 pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS managed_builds (
+        "CREATE TABLE IF NOT EXISTS managed_projects (
+        tenant_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        record_json TEXT NOT NULL,
+        PRIMARY KEY(tenant_id,project_id)
+    );
+    CREATE TABLE IF NOT EXISTS managed_builds (
         id TEXT PRIMARY KEY,
         tenant_id TEXT NOT NULL,
         project_id TEXT NOT NULL,

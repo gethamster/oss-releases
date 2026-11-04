@@ -18,9 +18,26 @@ pub struct Project {
 }
 
 impl Project {
+    /// Check frozen build inputs against the currently authorized settings.
+    pub fn accepts_build(&self, build: &Build) -> bool {
+        let config = &build.configuration;
+        let source = &build.source;
+        self.mode != Mode::Disabled
+            && self.mode == config.mode
+            && self.revision == config.revision
+            && self.source.tenant_id == source.tenant_id
+            && self.source.project_id == source.project_id
+            && self.source.repository_id == config.repository_id
+            && self.source.branch == config.branch
+            && self.recipe == config.recipe
+            && self.platform == config.platform
+            && self.required_checks == config.required_checks
+    }
+
     /// Reconcile authoritative source readback. Webhooks are only wake-up hints;
     /// repeating this operation after restart retains the same build identity.
     pub fn reconcile(&self, store: &Store) -> Result<Option<Build>, Box<dyn Error>> {
+        store.configure_project(self)?;
         if self.mode == Mode::Disabled {
             return Ok(None);
         }

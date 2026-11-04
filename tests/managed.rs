@@ -38,8 +38,10 @@ fn controller_claims_obey_configuration_and_recover_saved_handoffs() {
     let database = directory.path().join("release.db");
     let store = Store::open(&database).unwrap();
     let source_id = store.record_source(&source()).unwrap();
+    let mut configured = configuration();
+    configured.revision = 3;
     let build = store
-        .enqueue_build("tenant", "project", &source_id, configuration())
+        .enqueue_build("tenant", "project", &source_id, configured)
         .unwrap();
     let config = directory.path().join("project.json");
     let claim = directory.path().join("claim.json");
@@ -75,7 +77,7 @@ fn controller_claims_obey_configuration_and_recover_saved_handoffs() {
     std::fs::write(&config, serde_json::to_vec(&project).unwrap()).unwrap();
     assert!(!run(&claim).status.success());
     assert!(!claim.exists());
-    project["revision"] = 1.into();
+    project["revision"] = 3.into();
     std::fs::write(&config, serde_json::to_vec(&project).unwrap()).unwrap();
     let first = run(&claim);
     assert!(
@@ -96,6 +98,45 @@ fn controller_claims_obey_configuration_and_recover_saved_handoffs() {
     let other = run(&directory.path().join("other.json"));
     assert!(other.status.success());
     assert_eq!(other.stdout, b"null\n");
+
+    let mut disabled: releases::managed::Project = serde_json::from_value(project).unwrap();
+    disabled.mode = Mode::Disabled;
+    disabled.revision = 4;
+    store.configure_project(&disabled).unwrap();
+    drop(store);
+    let store = Store::open(&database).unwrap();
+    assert_eq!(
+        store
+            .managed_project("tenant", "project")
+            .unwrap()
+            .unwrap()
+            .mode,
+        Mode::Disabled
+    );
+    assert!(store.managed_project("other", "project").unwrap().is_none());
+    assert!(
+        store
+            .configure_project(
+                &serde_json::from_slice::<releases::managed::Project>(
+                    &std::fs::read(&config).unwrap()
+                )
+                .unwrap()
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .claim_build(
+                "tenant",
+                "project",
+                &build.id,
+                "next-worker",
+                chrono::Utc::now().timestamp() + 3601,
+                60
+            )
+            .unwrap()
+            .is_none()
+    );
 }
 
 #[test]

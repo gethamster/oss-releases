@@ -213,7 +213,7 @@ impl Source {
         Ok(snapshot)
     }
 
-    fn snapshot(&self, target: Option<&str>) -> Result<Snapshot, Box<dyn Error>> {
+    pub(crate) fn validate(&self) -> Result<(), Box<dyn Error>> {
         for value in [&self.tenant_id, &self.project_id, &self.repository_id] {
             if value.is_empty() || value.len() > 256 || value.chars().any(char::is_control) {
                 return Err("source identity is missing or invalid".into());
@@ -241,6 +241,12 @@ impl Source {
         } else if !Path::new(&self.remote).is_absolute() {
             return Err("a local source remote must be an absolute path".into());
         }
+        Ok(())
+    }
+
+    fn snapshot(&self, target: Option<&str>) -> Result<Snapshot, Box<dyn Error>> {
+        self.validate()?;
+        let reference = format!("refs/heads/{}", self.branch);
         let directory = tempfile::tempdir()?;
         git(directory.path(), &["init", "--quiet"], self, false)?;
         git(
