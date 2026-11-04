@@ -1,7 +1,7 @@
 //! Private settings boundary for independently managed release projects.
 use axum::{
     Json, Router,
-    extract::{DefaultBodyLimit, Path, State},
+    extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
     routing::get,
 };
@@ -55,8 +55,56 @@ fn router(api: Api) -> Router {
             "/v1/managed/{tenant}/{project}/configuration",
             get(configuration).put(configure),
         )
+        .route("/v1/managed/{tenant}/{project}/builds", get(builds))
+        .route("/v1/managed/{tenant}/{project}/builds/{id}", get(build))
         .layer(DefaultBodyLimit::max(65_536))
         .with_state(api)
+}
+
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Page {
+    #[serde(default = "default_limit")]
+    limit: u32,
+}
+
+fn default_limit() -> u32 {
+    20
+}
+
+async fn builds(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(scope): Path<(String, String)>,
+    Query(page): Query<Page>,
+) -> Result<Json<Vec<releases::managed::Build>>, StatusCode> {
+    api.authorize(&headers, &scope)?;
+    if !(1..=100).contains(&page.limit) {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        store
+            .recent_builds(&scope.0, &scope.1, page.limit)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+async fn build(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let build = store
+        .find_build(&tenant, &project, &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let result = store
+        .build_result(&tenant, &project, &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({"build":build,"result":result})))
 }
 
 async fn configuration(
@@ -193,6 +241,74 @@ mod tests {
             save(project.clone()).await.unwrap().status(),
             StatusCode::NO_CONTENT
         );
+        let store = Store::open(&api.database).unwrap();
+        let source = releases::source::MergedRevision {
+            schema_version: 1,
+            tenant_id: "tenant".into(),
+            project_id: "project".into(),
+            repository_id: "repo".into(),
+            branch_ref: "refs/heads/main".into(),
+            commit_sha: "a".repeat(40),
+            tree_sha: "b".repeat(40),
+        };
+        let source_id = store.record_source(&source).unwrap();
+        let queued = store
+            .enqueue_build(
+                "tenant",
+                "project",
+                &source_id,
+                releases::managed::Configuration {
+                    mode: releases::managed::Mode::BuildOnly,
+                    revision: 2,
+                    repository_id: "repo".into(),
+                    branch: "main".into(),
+                    recipe: "release.json".into(),
+                    recipe_sha256: "c".repeat(64),
+                    platform: "linux/amd64".into(),
+                    required_checks: vec!["test".into()],
+                },
+            )
+            .unwrap();
+        let builds_url = format!("{url}/v1/managed/tenant/project/builds");
+        assert_eq!(
+            client.get(&builds_url).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let listed = client
+            .get(&builds_url)
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        assert_eq!(
+            serde_json::from_str::<Vec<releases::managed::Build>>(&listed).unwrap(),
+            vec![queued.clone()]
+        );
+        assert_eq!(
+            client
+                .get(format!("{builds_url}?limit=101"))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::BAD_REQUEST
+        );
+        let detail = client
+            .get(format!("{builds_url}/{}", queued.id))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .text()
+            .await
+            .unwrap();
+        let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
+        assert_eq!(detail["build"]["id"], queued.id);
+        assert!(detail["result"].is_null());
         assert_eq!(
             client
                 .get(format!("{url}/v1/managed/other/project/configuration"))

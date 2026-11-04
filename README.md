@@ -56,6 +56,13 @@ stale or conflicting configuration returns 409. Configuration contains source
 metadata and credential environment names, never secret values. This API does
 not dispatch builds or run source synchronization.
 
+The same authorization applies to `GET /v1/managed/{tenant}/{project}/builds`,
+which returns recent builds in reverse submission order. `limit` defaults to
+20 and must be between 1 and 100. `GET .../builds/{id}` returns `build` and its
+optional durable `result`, including check evidence and artifact/log metadata.
+These responses do not include artifact bytes, repository credentials, or
+publication credentials.
+
 Managed releases are opt-in and independent of the promotion API below. A
 trusted operator can reconcile one project's selected release branch with:
 

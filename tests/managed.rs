@@ -32,6 +32,41 @@ fn configuration() -> Configuration {
 }
 
 #[test]
+fn recent_builds_are_scoped_bounded_and_keep_submission_order() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("release.db")).unwrap();
+    let id = store.record_source(&source()).unwrap();
+    let first = store
+        .enqueue_build("tenant", "project", &id, configuration())
+        .unwrap();
+    let mut next = configuration();
+    next.revision = 2;
+    let second = store.enqueue_build("tenant", "project", &id, next).unwrap();
+    assert_eq!(
+        store.recent_builds("tenant", "project", 1).unwrap(),
+        vec![second.clone()]
+    );
+    assert_eq!(
+        store.recent_builds("tenant", "project", 20).unwrap(),
+        vec![second, first]
+    );
+    assert!(
+        store
+            .recent_builds("other", "project", 20)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .recent_builds("tenant", "other", 20)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.recent_builds("tenant", "project", 0).is_err());
+    assert!(store.recent_builds("tenant", "project", 101).is_err());
+}
+
+#[test]
 fn controller_claims_obey_configuration_and_recover_saved_handoffs() {
     use std::{os::unix::fs::PermissionsExt, process::Command};
     let directory = tempfile::tempdir().unwrap();
