@@ -134,8 +134,12 @@ permissions are restricted to the owner. Retrying with that same file renews the
 active lease and returns the same build request. An expired lease needs a new
 claim file. A disabled project, completed build, or build already claimed by
 another worker returns `null`; changed configuration rejects old queued work.
+The worker ID identifies a dispatch operation. Repeating it recovers that
+operation's live token even if the claim response was lost, without extending
+its expiry. Inspect the recorded runtime operation before dispatching it again.
 Do not dispatch a `null` response. A failure before the claim file is retained
-leaves the work recoverable after lease expiry.
+can be recovered with that same operation ID; another operation must wait for
+lease expiry.
 
 Transfer only `build.json` and `source.tar` to the isolated sandbox, then run:
 
