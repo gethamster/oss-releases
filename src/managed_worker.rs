@@ -169,7 +169,7 @@ impl Execute {
     }
 }
 
-fn lock_result(result: &Path) -> Result<fs::File, Box<dyn Error>> {
+pub(crate) fn lock_result(result: &Path) -> Result<fs::File, Box<dyn Error>> {
     let mut name = result.as_os_str().to_os_string();
     name.push(".lock");
     let lock = fs::OpenOptions::new()
