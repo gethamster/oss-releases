@@ -58,7 +58,11 @@ not dispatch builds or run source synchronization.
 
 The same authorization applies to `GET /v1/managed/{tenant}/{project}/builds`,
 which returns recent builds in reverse submission order. `limit` defaults to
-20 and must be between 1 and 100. `GET .../builds/{id}` returns `build` and its
+20 and must be between 1 and 100. Controllers use `?pending=true` to obtain the
+oldest unfinished builds matching current enabled project settings. Completed
+history and superseded settings are excluded; a separate fenced claim still
+decides whether a controller can execute a returned build.
+`GET .../builds/{id}` returns `build` and its
 optional durable `result`, including check evidence and artifact/log metadata.
 These responses do not include artifact bytes, repository credentials, or
 publication credentials.
