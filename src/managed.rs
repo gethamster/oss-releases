@@ -23,6 +23,8 @@ mod runner;
 pub use runner::{DaggerRunner, Execution};
 mod publication;
 pub use publication::{PublishedArtifact, S3Destination, S3Publisher};
+mod publication_store;
+pub use publication_store::{Publication, PublicationState};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -120,6 +122,12 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     CREATE TABLE IF NOT EXISTS managed_build_results (
         build_id TEXT PRIMARY KEY REFERENCES managed_builds(id),
         token TEXT NOT NULL,
+        record_json TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS managed_publications (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
         record_json TEXT NOT NULL
     );",
     )?;
