@@ -38,10 +38,18 @@ struct Asset {
 
 impl GithubDestination {
     pub fn connect(&self) -> Result<GithubPublisher> {
-        self.connect_at("https://api.github.com/", "https://uploads.github.com/")
+        let token = std::env::var(&self.token_env)
+            .ok()
+            .filter(|value| !value.is_empty())
+            .ok_or("GitHub publication credential unavailable")?;
+        self.connect_at(
+            "https://api.github.com/",
+            "https://uploads.github.com/",
+            &token,
+        )
     }
 
-    fn connect_at(&self, api: &str, uploads: &str) -> Result<GithubPublisher> {
+    fn connect_at(&self, api: &str, uploads: &str, token: &str) -> Result<GithubPublisher> {
         let parts: Vec<_> = self.repository.split('/').collect();
         if parts.len() != 2
             || parts.iter().any(|part| {
@@ -63,10 +71,6 @@ impl GithubDestination {
         {
             return Err("invalid GitHub release destination".into());
         }
-        let token = std::env::var(&self.token_env)
-            .ok()
-            .filter(|value| !value.is_empty())
-            .ok_or("GitHub publication credential unavailable")?;
         let mut authorization = header::HeaderValue::from_str(&format!("Bearer {token}"))
             .map_err(|_| "invalid GitHub publication credential")?;
         authorization.set_sensitive(true);
@@ -284,4 +288,131 @@ async fn bounded(mut response: reqwest::Response, limit: u64) -> Result<Vec<u8>>
         bytes.extend_from_slice(&chunk);
     }
     Ok(bytes)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use axum::{
+        Json, Router,
+        extract::{Query, State},
+        response::IntoResponse,
+        routing::any,
+    };
+    use std::{
+        collections::HashMap,
+        sync::{Arc, Mutex},
+    };
+
+    #[derive(Default)]
+    struct Fixture {
+        bytes: Vec<u8>,
+        name: String,
+        posts: usize,
+    }
+
+    async fn assets(
+        State(state): State<Arc<Mutex<Fixture>>>,
+        Query(query): Query<HashMap<String, String>>,
+        headers: header::HeaderMap,
+        method: axum::http::Method,
+        body: axum::body::Bytes,
+    ) -> axum::response::Response {
+        assert_eq!(headers[header::AUTHORIZATION], "Bearer fixture-only-token");
+        let mut state = state.lock().unwrap();
+        if method == axum::http::Method::POST {
+            state.posts += 1;
+            state.name = query["name"].clone();
+            state.bytes = body.to_vec();
+            // Commit the bytes, then lose the successful response.
+            return StatusCode::BAD_GATEWAY.into_response();
+        }
+        if state.posts == 0 {
+            return Json(serde_json::json!([])).into_response();
+        }
+        Json(serde_json::json!([{"id":12,"name":state.name,"size":state.bytes.len(),"state":"uploaded","digest":null}])).into_response()
+    }
+
+    async fn download(State(state): State<Arc<Mutex<Fixture>>>) -> Vec<u8> {
+        state.lock().unwrap().bytes.clone()
+    }
+
+    #[tokio::test]
+    async fn lost_upload_reuses_verified_bytes_and_conflicts_are_never_overwritten() {
+        let state = Arc::new(Mutex::new(Fixture::default()));
+        let app = Router::new()
+            .route("/repos/owner/repo/releases/7/assets", any(assets))
+            .route("/repos/owner/repo/releases/assets/12", any(download))
+            .with_state(state.clone());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let destination = GithubDestination {
+            repository: "owner/repo".into(),
+            release_id: 7,
+            token_env: "FIXTURE_TOKEN".into(),
+        };
+        let publisher = destination
+            .connect_at(&endpoint, &endpoint, "fixture-only-token")
+            .unwrap();
+        let directory = tempfile::tempdir().unwrap();
+        let spool = ArtifactStore::open(directory.path(), 1024).unwrap();
+        let artifact = Artifact {
+            name: "dist/example.bin".into(),
+            size: 3,
+            sha256: hex::encode(Sha256::digest(b"abc")),
+        };
+        spool
+            .retain("tenant", "project", &artifact, &b"abc"[..])
+            .unwrap();
+        assert!(
+            publisher
+                .publish("tenant", "project", &artifact, &spool)
+                .await
+                .is_err()
+        );
+        let result = publisher
+            .publish("tenant", "project", &artifact, &spool)
+            .await
+            .unwrap();
+        assert_eq!(result.sha256, artifact.sha256);
+        assert_eq!(result.version.as_deref(), Some("12"));
+        assert_eq!(state.lock().unwrap().posts, 1);
+        state.lock().unwrap().bytes = b"bad".to_vec();
+        assert!(
+            publisher
+                .publish("tenant", "project", &artifact, &spool)
+                .await
+                .is_err()
+        );
+        assert_eq!(state.lock().unwrap().posts, 1);
+        assert_eq!(state.lock().unwrap().bytes, b"bad");
+        server.abort();
+    }
+
+    #[test]
+    fn invalid_destination_cannot_form_an_upload_url() {
+        for repository in [
+            "owner/repo/extra",
+            "../repo",
+            "owner/..",
+            "owner/repo?token=x",
+            "owner/",
+        ] {
+            let destination = GithubDestination {
+                repository: repository.into(),
+                release_id: 7,
+                token_env: "FIXTURE_TOKEN".into(),
+            };
+            assert!(
+                destination
+                    .connect_at(
+                        "https://api.github.com/",
+                        "https://uploads.github.com/",
+                        "fixture"
+                    )
+                    .is_err()
+            );
+        }
+    }
 }
