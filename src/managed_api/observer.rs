@@ -126,6 +126,8 @@ mod tests {
             environment: String::new(),
             variables: Default::default(),
             secrets: Default::default(),
+            publication: None,
+            deployment: None,
         };
         store.configure_project(&project).unwrap();
         let (stop, receive) = tokio::sync::watch::channel(false);

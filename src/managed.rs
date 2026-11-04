@@ -12,7 +12,7 @@ use std::{
 
 mod secret_input;
 mod secrets;
-pub use secrets::SecretBinding;
+pub use secrets::{Bindings, SecretBinding};
 mod leases;
 pub use leases::Claim;
 mod results;
@@ -63,6 +63,10 @@ pub struct Configuration {
     pub variables: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, SecretBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<Bindings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<Bindings>,
 }
 
 fn validate_variables(
@@ -95,6 +99,9 @@ impl Configuration {
         source.validate()?;
         validate_variables(&self.environment, &self.variables)?;
         secrets::validate(&self.variables, &self.secrets)?;
+        for bindings in self.publication.iter().chain(self.deployment.iter()) {
+            bindings.validate()?;
+        }
         let path = Path::new(&self.recipe);
         if self.mode == Mode::Disabled {
             return Err("managed releases are disabled".into());

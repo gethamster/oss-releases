@@ -455,6 +455,8 @@ mod tests {
                     environment: String::new(),
                     variables: Default::default(),
                     secrets: Default::default(),
+                    publication: None,
+                    deployment: None,
                 },
             )
             .unwrap();

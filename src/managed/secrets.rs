@@ -10,6 +10,22 @@ pub struct SecretBinding {
     pub revision: u64,
 }
 
+/// Values and references available to one explicitly authorized release phase.
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Bindings {
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub variables: BTreeMap<String, String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub secrets: BTreeMap<String, SecretBinding>,
+}
+impl Bindings {
+    pub(super) fn validate(&self) -> Result<(), Box<dyn Error>> {
+        super::validate_variables("", &self.variables)?;
+        validate(&self.variables, &self.secrets)
+    }
+}
+
 pub(super) fn validate(
     variables: &BTreeMap<String, String>,
     secrets: &BTreeMap<String, SecretBinding>,

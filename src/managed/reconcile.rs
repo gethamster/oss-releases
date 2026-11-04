@@ -21,6 +21,10 @@ pub struct Project {
     pub variables: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, super::SecretBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<super::Bindings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<super::Bindings>,
 }
 
 impl Project {
@@ -41,6 +45,8 @@ impl Project {
             && self.environment == config.environment
             && self.variables == config.variables
             && self.secrets == config.secrets
+            && self.publication == config.publication
+            && self.deployment == config.deployment
     }
 
     /// Reconcile authoritative source readback. Webhooks are only wake-up hints;
@@ -67,6 +73,8 @@ impl Project {
             environment: self.environment.clone(),
             variables: self.variables.clone(),
             secrets: self.secrets.clone(),
+            publication: self.publication.clone(),
+            deployment: self.deployment.clone(),
         };
         configuration.validate(&snapshot.revision)?;
         let id = store.record_source(&snapshot.revision)?;
