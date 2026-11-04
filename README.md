@@ -173,8 +173,23 @@ releases managed-complete --database /private/releases.db --claim /private/claim
 Completion verifies artifact and log digests and records the result only while
 the claim is current. Repeated completion returns the durable receipt. Worker
 output cannot extend its lease. Execution and publication use separate commands,
-so a publication retry does not rebuild successful artifacts. These primitives
-do not yet provide automatic polling, dispatch, or project configuration APIs.
+so a publication retry does not rebuild successful artifacts. The private
+service provides configuration and source polling; sandbox dispatch remains
+the controller's responsibility.
+
+Remote controllers can use the same scoped service bearer to call
+`POST /v1/managed/{tenant}/{project}/builds/{id}/claim` with `operation_id` (a
+fresh UUID for each dispatch operation) and optional `lease_seconds` (1–3600,
+default 3600). A repeat of that operation returns its active claim without
+extending the expiry. Another active owner, completed work, or disabled or
+superseded configuration returns `null`. Claim responses have `Cache-Control:
+no-store`; retain the token only in the trusted controller, never in the worker.
+
+`POST .../builds/{id}/renew` accepts the current `token` and optional
+`lease_seconds`, returning 204 on renewal or 409 for an expired or replaced
+claim. The service clock determines lease validity. Before acting on a recovered
+claim, reconcile its existing runtime operation so a lost response does not
+launch duplicate work.
 
 ### Managed artifact publication
 

@@ -408,7 +408,7 @@ mod tests {
         );
         let claim_url = format!("{builds_url}/{}/claim", queued.id);
         let operation = uuid::Uuid::new_v4();
-        let request = json!({"operation_id":operation,"lease_seconds":60});
+        let request = json!({"operation_id":operation.to_string(),"lease_seconds":60});
         let claim_request = |body: serde_json::Value| {
             client
                 .post(&claim_url)
@@ -427,7 +427,7 @@ mod tests {
         assert_eq!(claim.token, replay.token);
         assert_eq!(claim.expires_at, replay.expires_at);
         assert_eq!(
-            claim_request(json!({"operation_id":uuid::Uuid::new_v4()}))
+            claim_request(json!({"operation_id":uuid::Uuid::new_v4().to_string()}))
                 .await
                 .unwrap()
                 .text()

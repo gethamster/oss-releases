@@ -17,7 +17,7 @@ fn duration() -> u32 {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct ClaimInput {
-    operation_id: Uuid,
+    operation_id: String,
     #[serde(default = "duration")]
     lease_seconds: u32,
 }
@@ -25,7 +25,7 @@ pub(super) struct ClaimInput {
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct RenewInput {
-    token: Uuid,
+    token: String,
     #[serde(default = "duration")]
     lease_seconds: u32,
 }
@@ -40,6 +40,7 @@ pub(super) async fn claim(
     if !(1..=3600).contains(&input.lease_seconds) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let operation = Uuid::parse_str(&input.operation_id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let result = tokio::task::spawn_blocking(move || {
         let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         store
@@ -47,7 +48,7 @@ pub(super) async fn claim(
                 &tenant,
                 &project,
                 &id,
-                &format!("dispatch:{}", input.operation_id),
+                &format!("dispatch:{operation}"),
                 chrono::Utc::now().timestamp(),
                 i64::from(input.lease_seconds),
             )
@@ -72,6 +73,9 @@ pub(super) async fn renew(
     if !(1..=3600).contains(&input.lease_seconds) {
         return Err(StatusCode::BAD_REQUEST);
     }
+    let token = Uuid::parse_str(&input.token)
+        .map_err(|_| StatusCode::BAD_REQUEST)?
+        .to_string();
     let renewed = tokio::task::spawn_blocking(move || {
         let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         store
@@ -79,7 +83,7 @@ pub(super) async fn renew(
                 &tenant,
                 &project,
                 &id,
-                &input.token.to_string(),
+                &token,
                 chrono::Utc::now().timestamp(),
                 i64::from(input.lease_seconds),
             )
