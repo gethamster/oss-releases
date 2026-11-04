@@ -67,6 +67,23 @@ optional durable `result`, including check evidence and artifact/log metadata.
 These responses do not include artifact bytes, repository credentials, or
 publication credentials.
 
+To publish successful builds automatically, supply
+`--publications /private/publication-targets.json` to `managed-serve`. The file
+is an array of `{ "tenant_id": "...", "project_id": "...", "destination": ... }`,
+where `destination` is the S3 configuration described below. Each target must
+have a unique enrolled scope. An artifact spool is required, and the project's
+current mode must be `publish` or `deploy`. Without this file automatic
+publication remains disabled.
+
+The service checks for pending publication every five seconds, handling one
+build per project and at most four projects concurrently. Publication has a
+five-minute attempt deadline. Failed and uncertain uploads retry against the
+same immutable object identities and retained build artifacts. A successful
+publication is skipped on subsequent ticks; disabling or superseding project
+configuration stops new publication attempts. The service drains its current
+bounded publication batch on shutdown. Destination credentials remain in the
+service environment and never enter build requests or sandbox workers.
+
 To let build-only projects retrieve output, also set
 `--artifact-spool /private/artifacts`. Authenticated callers can then download
 `GET /v1/managed/{tenant}/{project}/builds/{id}/artifacts/{sha256}`. Only artifacts
