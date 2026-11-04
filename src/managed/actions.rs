@@ -40,6 +40,7 @@ pub struct Action {
     pub id: String,
     pub build_id: String,
     pub phase: Phase,
+    pub artifacts: Vec<Artifact>,
     pub attempt: u32,
     pub state: ActionState,
     pub logs: Vec<Artifact>,
@@ -149,10 +150,19 @@ impl Store {
         for value in builds {
             let build: Build = serde_json::from_str(&value)?;
             for phase in [Phase::Publication, Phase::Deployment] {
+                let artifacts = match self
+                    .build_result(tenant, project, &build.id)?
+                    .ok_or("build result missing")?
+                    .outcome
+                {
+                    super::Outcome::Succeeded { artifacts, .. } => artifacts,
+                    _ => return Err("build did not pass".into()),
+                };
                 let action = Action {
                     id: Action::identity(&build.id, phase),
                     build_id: build.id.clone(),
                     phase,
+                    artifacts,
                     attempt: 0,
                     state: ActionState::Queued,
                     logs: vec![],
@@ -295,6 +305,7 @@ impl Store {
             || result.id != id
             || result.build_id != current.build_id
             || result.phase != current.phase
+            || result.artifacts != current.artifacts
             || result.attempt != current.attempt
             || !matches!(result.state, ActionState::Succeeded | ActionState::Failed)
             || result.logs.len() != 1
