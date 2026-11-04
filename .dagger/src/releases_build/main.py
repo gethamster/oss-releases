@@ -66,3 +66,19 @@ class ReleasesBuild:
             "sh", "-ec", "cargo build --locked && mkdir -p /output && cp /target/debug/releases /output/releases"
         ])
         return compiled.directory("/output")
+
+    @function
+    async def publish_fixture(self, platform: str, artifacts: dagger.Directory, execution: str,
+                              variables: str, access_key_id: dagger.Secret, secret_access_key: dagger.Secret,
+                              phase_token: dagger.Secret, secret_versions: str) -> str:
+        from .release_fixture import run
+        return await run("publication", platform, artifacts, execution, variables,
+                         access_key_id, secret_access_key, phase_token, secret_versions)
+
+    @function
+    async def deploy_fixture(self, platform: str, artifacts: dagger.Directory, execution: str,
+                             variables: str, access_key_id: dagger.Secret, secret_access_key: dagger.Secret,
+                             phase_token: dagger.Secret, secret_versions: str) -> str:
+        from .release_fixture import run
+        return await run("deployment", platform, artifacts, execution, variables,
+                         access_key_id, secret_access_key, phase_token, secret_versions)
