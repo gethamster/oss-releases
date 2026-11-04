@@ -110,7 +110,7 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     let request = root.path().join("request.json");
     let result = root.path().join("result.json");
     std::fs::write(&request, serde_json::to_vec(&claim.build).unwrap()).unwrap();
-    let execute = |path: &str| {
+    let execute = |dagger: &str| {
         Command::new(env!("CARGO_BIN_EXE_releases"))
             .arg("managed-execute")
             .arg("--build")
@@ -120,19 +120,19 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
             .arg("--artifact-spool")
             .arg(root.path().join("artifacts"))
             .arg("--dagger")
-            .arg(std::env::var("TEST_DAGGER_BIN").unwrap())
+            .arg(dagger)
             .arg("--engine")
             .arg(std::env::var("TEST_DAGGER_ENGINE").unwrap())
             .arg("--result")
             .arg(&result)
             .args(["--timeout-seconds", "180"])
             .env_clear()
-            .env("PATH", path)
+            .env("PATH", std::env::var("PATH").unwrap())
             .output()
             .unwrap()
     };
     let started = Instant::now();
-    let response = execute(&std::env::var("PATH").unwrap());
+    let response = execute(&std::env::var("TEST_DAGGER_BIN").unwrap());
     assert!(
         response.status.success(),
         "{}",
@@ -140,7 +140,7 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     );
     let execution: Execution = serde_json::from_slice(&response.stdout).unwrap();
     execution.verify(&claim.build, &spool).unwrap();
-    let replay = execute("/no-tools");
+    let replay = execute("/no-tools/dagger");
     assert!(
         replay.status.success(),
         "{}",
