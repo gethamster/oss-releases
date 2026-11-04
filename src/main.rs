@@ -111,7 +111,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Command::ManagedReconcile { config, database } = &cli.command {
         let project: releases::managed::Project = serde_json::from_slice(&std::fs::read(config)?)?;
-        let build = project.reconcile(&Store::open(database)?)?;
+        let database = database.clone();
+        let build = tokio::task::spawn_blocking(move || {
+            Store::open(database)
+                .and_then(|store| project.reconcile(&store))
+                .map_err(|error| error.to_string())
+        })
+        .await??;
         println!("{}", serde_json::to_string(&build)?);
         return Ok(());
     }
