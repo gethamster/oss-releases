@@ -169,7 +169,9 @@ async fn capabilities(
         tenant_id: scope.0,
         project_id: scope.1,
     });
-    Ok(Json(serde_json::json!({"publication":publication})))
+    Ok(Json(
+        serde_json::json!({"publication":publication,"post_build":true}),
+    ))
 }
 
 async fn projects(
@@ -284,10 +286,12 @@ async fn configure(
     if matches!(
         project.mode,
         releases::managed::Mode::Publish | releases::managed::Mode::Deploy
-    ) && !api.publication_scopes.contains(&Scope {
-        tenant_id: scope.0.clone(),
-        project_id: scope.1.clone(),
-    }) {
+    ) && project.publication.is_none()
+        && !api.publication_scopes.contains(&Scope {
+            tenant_id: scope.0.clone(),
+            project_id: scope.1.clone(),
+        })
+    {
         return Err(StatusCode::CONFLICT);
     }
     if project.source.tenant_id != scope.0 || project.source.project_id != scope.1 {
