@@ -9,6 +9,7 @@ use clap::Args;
 use releases::{managed::Project, store::Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
+mod actions;
 mod artifacts;
 mod claims;
 mod completion;
@@ -88,6 +89,34 @@ impl Api {
 fn router(api: Api) -> Router {
     Router::new()
         .route(
+            "/v1/managed/{tenant}/{project}/actions",
+            get(actions::pending),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}",
+            get(actions::detail),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/claim",
+            axum::routing::post(actions::claim),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/renew",
+            axum::routing::post(actions::renew),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/secrets",
+            axum::routing::post(actions::secrets),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/complete",
+            axum::routing::post(actions::complete),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/logs/{digest}",
+            axum::routing::put(actions::upload).layer(DefaultBodyLimit::max(4 * 1024 * 1024)),
+        )
+        .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/secrets",
             axum::routing::post(secrets::resolve),
         )
@@ -140,7 +169,9 @@ async fn capabilities(
         tenant_id: scope.0,
         project_id: scope.1,
     });
-    Ok(Json(serde_json::json!({"publication":publication})))
+    Ok(Json(
+        serde_json::json!({"publication":publication,"post_build":true}),
+    ))
 }
 
 async fn projects(
@@ -223,8 +254,11 @@ async fn build(
     let publications = store
         .build_publications(&tenant, &project, &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let actions = store
+        .build_actions(&tenant, &project, &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(
-        serde_json::json!({"build":build,"result":result,"publications":publications}),
+        serde_json::json!({"build":build,"result":result,"publications":publications,"actions":actions}),
     ))
 }
 
@@ -252,10 +286,12 @@ async fn configure(
     if matches!(
         project.mode,
         releases::managed::Mode::Publish | releases::managed::Mode::Deploy
-    ) && !api.publication_scopes.contains(&Scope {
-        tenant_id: scope.0.clone(),
-        project_id: scope.1.clone(),
-    }) {
+    ) && project.publication.is_none()
+        && !api.publication_scopes.contains(&Scope {
+            tenant_id: scope.0.clone(),
+            project_id: scope.1.clone(),
+        })
+    {
         return Err(StatusCode::CONFLICT);
     }
     if project.source.tenant_id != scope.0 || project.source.project_id != scope.1 {
@@ -480,6 +516,8 @@ mod tests {
                     environment: String::new(),
                     variables: Default::default(),
                     secrets: Default::default(),
+                    publication: None,
+                    deployment: None,
                 },
             )
             .unwrap();

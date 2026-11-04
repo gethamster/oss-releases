@@ -15,6 +15,7 @@ use releases::{
 };
 use tokio::sync::Mutex;
 
+mod managed_action_worker;
 mod managed_api;
 mod managed_control;
 mod managed_worker;
@@ -35,6 +36,7 @@ enum Command {
     ManagedArchive(managed_worker::Archive),
     /// Execute an already-approved source archive inside an isolated worker.
     ManagedExecute(managed_worker::Execute),
+    ManagedAction(managed_action_worker::Execute),
     /// Claim queued work and retain the private controller lease.
     ManagedClaim(managed_control::ClaimArgs),
     /// Verify transferred artifacts and commit the current worker's result.
@@ -99,6 +101,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::task::spawn_blocking(move || args.run().map_err(|error| error.to_string()))
             .await??;
         return Ok(());
+    }
+    if let Command::ManagedAction(args) = &cli.command {
+        return args.run();
     }
     if let Command::ManagedExecute(args) = &cli.command {
         return args.run();
@@ -189,6 +194,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             unreachable!("managed publication exits before legacy configuration")
         }
         Command::ManagedArchive(_)
+        | Command::ManagedAction(_)
         | Command::ManagedExecute(_)
         | Command::ManagedClaim(_)
         | Command::ManagedComplete(_) => {

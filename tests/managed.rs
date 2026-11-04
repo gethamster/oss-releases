@@ -31,6 +31,8 @@ fn configuration() -> Configuration {
         environment: String::new(),
         variables: Default::default(),
         secrets: Default::default(),
+        publication: None,
+        deployment: None,
     }
 }
 
@@ -835,5 +837,130 @@ fn build_variable_snapshots_are_immutable_and_part_of_execution_identity() {
         store
             .enqueue_build("tenant", "project", &source_id, changed)
             .is_err()
+    );
+}
+
+#[test]
+fn post_build_steps_keep_identity_fence_retries_and_gate_deployment() {
+    use releases::managed::{ActionState, Bindings, Phase, Project};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("actions.db");
+    let store = Store::open(&path).unwrap();
+    let mut config = configuration();
+    config.mode = Mode::Deploy;
+    config.publication = Some(Bindings::default());
+    config.deployment = Some(Bindings::default());
+    let project:Project=serde_json::from_value(serde_json::json!({"source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":"/unused","branch":"main"},"mode":"deploy","revision":1,"recipe":config.recipe,"platform":config.platform,"required_checks":config.required_checks,"publication":{},"deployment":{}})).unwrap();
+    store.configure_project(&project).unwrap();
+    let source_id = store.record_source(&source()).unwrap();
+    let build = store
+        .enqueue_build("tenant", "project", &source_id, config)
+        .unwrap();
+    assert!(
+        store
+            .pending_actions("tenant", "project", 10)
+            .unwrap()
+            .is_empty()
+    );
+    let claim = store
+        .claim_build("tenant", "project", &build.id, "builder", 1, 60)
+        .unwrap()
+        .unwrap();
+    store
+        .finish_build(
+            "tenant",
+            "project",
+            &build.id,
+            &claim.token,
+            2,
+            Outcome::Succeeded {
+                checks: vec![Check {
+                    name: "test".into(),
+                    passed: true,
+                    evidence_sha256: "d".repeat(64),
+                }],
+                artifacts: vec![],
+            },
+        )
+        .unwrap();
+    let actions = store.pending_actions("tenant", "project", 10).unwrap();
+    assert_eq!(actions.len(), 1);
+    assert_eq!(actions[0].phase, Phase::Publication);
+    let first = store
+        .claim_action("tenant", "project", &actions[0].id, "publisher", 3, 60)
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .claim_action("other", "project", &first.action.id, "other", 4, 60)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .claim_action("tenant", "project", &first.action.id, "publisher", 4, 60)
+            .unwrap()
+            .unwrap()
+            .token,
+        first.token
+    );
+    let resumed = Store::open(&path).unwrap();
+    let recovered = resumed
+        .claim_action("tenant", "project", &first.action.id, "publisher", 63, 60)
+        .unwrap()
+        .unwrap();
+    assert_ne!(first.token, recovered.token);
+    assert_eq!(first.action.attempt, recovered.action.attempt);
+    assert!(
+        !resumed
+            .has_live_action_claim("tenant", "project", &first.action.id, &first.token, 64)
+            .unwrap()
+    );
+    let mut failed = recovered.action.clone();
+    failed.state = ActionState::Failed;
+    failed.failure_code = Some("execution_failed".into());
+    failed.logs = vec![Artifact {
+        name: "publication.log".into(),
+        sha256: "f".repeat(64),
+        size: 0,
+    }];
+    resumed
+        .complete_action(
+            "tenant",
+            "project",
+            &failed.id,
+            &recovered.token,
+            64,
+            &failed,
+        )
+        .unwrap();
+    let retry = resumed
+        .claim_action("tenant", "project", &failed.id, "publisher", 65, 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(retry.action.attempt, 2);
+    assert_eq!(retry.action.id, first.action.id);
+    let mut succeeded = retry.action.clone();
+    succeeded.state = ActionState::Succeeded;
+    succeeded.logs = failed.logs;
+    resumed
+        .complete_action(
+            "tenant",
+            "project",
+            &succeeded.id,
+            &retry.token,
+            66,
+            &succeeded,
+        )
+        .unwrap();
+    let next = resumed.pending_actions("tenant", "project", 10).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].phase, Phase::Deployment);
+    assert_eq!(
+        resumed
+            .recent_builds("tenant", "project", 10)
+            .unwrap()
+            .len(),
+        1
     );
 }

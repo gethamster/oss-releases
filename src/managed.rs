@@ -12,7 +12,9 @@ use std::{
 
 mod secret_input;
 mod secrets;
-pub use secrets::SecretBinding;
+pub use secrets::{Bindings, SecretBinding};
+mod actions;
+pub use actions::{Action, ActionClaim, ActionState, Phase};
 mod leases;
 pub use leases::Claim;
 mod results;
@@ -63,6 +65,10 @@ pub struct Configuration {
     pub variables: BTreeMap<String, String>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, SecretBinding>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub publication: Option<Bindings>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub deployment: Option<Bindings>,
 }
 
 fn validate_variables(
@@ -95,6 +101,9 @@ impl Configuration {
         source.validate()?;
         validate_variables(&self.environment, &self.variables)?;
         secrets::validate(&self.variables, &self.secrets)?;
+        for bindings in self.publication.iter().chain(self.deployment.iter()) {
+            bindings.validate()?;
+        }
         let path = Path::new(&self.recipe);
         if self.mode == Mode::Disabled {
             return Err("managed releases are disabled".into());
@@ -149,7 +158,10 @@ pub struct Build {
 
 pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS managed_projects (
+        "CREATE TABLE IF NOT EXISTS managed_actions(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,project_id TEXT NOT NULL,record_json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS managed_action_leases(action_id TEXT PRIMARY KEY REFERENCES managed_actions(id),worker TEXT NOT NULL,token TEXT NOT NULL,expires_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS managed_action_attempts(action_id TEXT NOT NULL REFERENCES managed_actions(id),attempt INTEGER NOT NULL,record_json TEXT NOT NULL,PRIMARY KEY(action_id,attempt));
+    CREATE TABLE IF NOT EXISTS managed_projects (
         tenant_id TEXT NOT NULL,
         project_id TEXT NOT NULL,
         revision INTEGER NOT NULL,

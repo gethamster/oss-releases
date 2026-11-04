@@ -23,6 +23,50 @@ pub struct DaggerRecipe {
     secret_arguments: BTreeMap<String, String>,
     #[serde(default)]
     secret_versions_argument: Option<String>,
+    #[serde(default)]
+    publication: Option<StepRecipe>,
+    #[serde(default)]
+    deployment: Option<StepRecipe>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct StepRecipe {
+    pub function: String,
+    #[serde(default)]
+    pub variables_argument: Option<String>,
+    #[serde(default)]
+    pub secret_arguments: BTreeMap<String, String>,
+    #[serde(default)]
+    pub secret_versions_argument: Option<String>,
+}
+impl StepRecipe {
+    fn validate(&self) -> Result<(), Box<dyn Error>> {
+        let name = |s: &str| {
+            !s.is_empty()
+                && s.len() <= 128
+                && s.as_bytes()[0].is_ascii_lowercase()
+                && s.bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+        };
+        let arguments = self
+            .variables_argument
+            .iter()
+            .chain(self.secret_arguments.values())
+            .chain(self.secret_versions_argument.iter())
+            .collect::<Vec<_>>();
+        if !name(&self.function)
+            || arguments.iter().any(|arg| {
+                !name(arg)
+                    || ["platform", "source", "artifacts", "execution"].contains(&arg.as_str())
+            })
+            || arguments.iter().copied().collect::<BTreeSet<_>>().len() != arguments.len()
+            || (!self.secret_arguments.is_empty() && self.secret_versions_argument.is_none())
+        {
+            return Err("invalid post-build function or arguments".into());
+        }
+        Ok(())
+    }
 }
 
 impl DaggerRecipe {
@@ -48,6 +92,20 @@ impl DaggerRecipe {
         {
             return Err("recipe secret arguments differ from configured build bindings".into());
         }
+        for phase in [super::Phase::Publication, super::Phase::Deployment] {
+            if let Some(bindings) = phase.bindings(build) {
+                let step = recipe
+                    .step(phase)
+                    .ok_or("recipe does not declare the configured post-build step")?;
+                if step.secret_arguments.keys().ne(bindings.secrets.keys())
+                    || (!bindings.variables.is_empty() && step.variables_argument.is_none())
+                {
+                    return Err(
+                        "post-build recipe arguments differ from configured bindings".into(),
+                    );
+                }
+            }
+        }
         let root = snapshot.path().canonicalize()?;
         let module = snapshot.path().join(&recipe.module).canonicalize()?;
         if !module.starts_with(&root)
@@ -71,6 +129,9 @@ impl DaggerRecipe {
                     .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
                 && name.as_bytes()[0].is_ascii_lowercase()
         };
+        for step in self.publication.iter().chain(self.deployment.iter()) {
+            step.validate()?;
+        }
         let expected: BTreeSet<_> = required.iter().collect();
         if self.schema_version != 1
             || self.variables_argument.as_ref().is_some_and(|argument| {
@@ -118,6 +179,13 @@ impl DaggerRecipe {
     }
     pub fn secret_versions_argument(&self) -> Option<&str> {
         self.secret_versions_argument.as_deref()
+    }
+
+    pub fn step(&self, phase: super::Phase) -> Option<&StepRecipe> {
+        match phase {
+            super::Phase::Publication => self.publication.as_ref(),
+            super::Phase::Deployment => self.deployment.as_ref(),
+        }
     }
 
     pub fn module(&self) -> &str {

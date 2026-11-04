@@ -43,16 +43,17 @@ pub(super) async fn resolve(
             return Ok(BTreeMap::new());
         }
         drop(store);
-        request(&build, &api.token)
+        request(&build, &api.token, None)
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
     Ok(([("cache-control", "no-store")], Json(values)))
 }
 
-fn request(
+pub(super) fn request(
     build: &releases::managed::Build,
     token: &str,
+    action: Option<&releases::managed::Action>,
 ) -> Result<BTreeMap<String, String>, StatusCode> {
     let base =
         std::env::var("RELEASES_SOURCE_BROKER_URL").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
@@ -67,14 +68,19 @@ fn request(
     {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
+    let bindings = action.and_then(|a| a.phase.bindings(build));
+    let references = bindings
+        .map(|b| &b.secrets)
+        .unwrap_or(&build.configuration.secrets);
+    let endpoint = if action.is_some() {
+        "action-secrets"
+    } else {
+        "build-secrets"
+    };
     url.path_segments_mut()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .pop_if_empty()
-        .extend([
-            &build.source.tenant_id,
-            &build.source.project_id,
-            "build-secrets",
-        ]);
+        .extend([&build.source.tenant_id, &build.source.project_id, endpoint]);
     let mut authorization = reqwest::header::HeaderValue::from_str(&format!("Bearer {token}"))
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     authorization.set_sensitive(true);
@@ -88,7 +94,12 @@ fn request(
         .post(url)
         .header(reqwest::header::AUTHORIZATION, authorization)
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .body(serde_json::json!({"build_id":build.id}).to_string())
+        .body(
+            action
+                .map(|a| serde_json::json!({"action_id":a.id}))
+                .unwrap_or_else(|| serde_json::json!({"build_id":build.id}))
+                .to_string(),
+        )
         .send()
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
     if !response.status().is_success() {
@@ -104,7 +115,7 @@ fn request(
     }
     let values: BTreeMap<String, String> =
         serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if values.keys().ne(build.configuration.secrets.keys())
+    if values.keys().ne(references.keys())
         || values
             .values()
             .any(|value| value.is_empty() || value.contains('\0'))

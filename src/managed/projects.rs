@@ -9,8 +9,14 @@ impl Store {
     /// replaying the same revision must preserve every configured field.
     pub fn configure_project(&self, project: &Project) -> Result<(), Box<dyn Error>> {
         project.source.validate()?;
+        if project.mode == super::Mode::Deploy && project.deployment.is_none() {
+            return Err("deployment requires a configured source-controlled step".into());
+        }
         super::validate_variables(&project.environment, &project.variables)?;
         super::secrets::validate(&project.variables, &project.secrets)?;
+        for bindings in project.publication.iter().chain(project.deployment.iter()) {
+            bindings.validate()?;
+        }
         let revision = i64::try_from(project.revision)?;
         if revision < 1 {
             return Err("project configuration revision must be positive".into());

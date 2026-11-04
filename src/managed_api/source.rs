@@ -158,6 +158,8 @@ mod tests {
             environment: String::new(),
             variables: Default::default(),
             secrets: Default::default(),
+            publication: None,
+            deployment: None,
         };
         let build = project.reconcile(&store).unwrap().unwrap();
         git(&["checkout", "--quiet", "-b", "thread/work"]);

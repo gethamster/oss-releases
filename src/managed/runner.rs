@@ -155,6 +155,7 @@ impl DaggerRunner {
                 deadline,
                 spool,
                 secrets,
+                None,
             )?;
             checks.push(Check {
                 name: name.clone(),
@@ -183,6 +184,7 @@ impl DaggerRunner {
             deadline,
             spool,
             secrets,
+            None,
         )?;
         logs.push(log);
         if !passed {
@@ -240,6 +242,66 @@ impl DaggerRunner {
         })
     }
 
+    /// Execute one publication or deployment attempt over already verified artifacts.
+    pub fn execute_action(
+        &self,
+        snapshot: &Snapshot,
+        build: &Build,
+        action: &super::Action,
+        artifacts: &Path,
+        spool: &ArtifactStore,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<super::Action, Box<dyn Error>> {
+        if build.state != State::Succeeded
+            || action.build_id != build.id
+            || action.id != super::Action::identity(&build.id, action.phase)
+            || action.state != super::ActionState::Running
+            || action.attempt == 0
+        {
+            return Err("invalid post-build execution identity".into());
+        }
+        let bindings = action
+            .phase
+            .bindings(build)
+            .ok_or("post-build step not configured")?;
+        if secrets.keys().ne(bindings.secrets.keys())
+            || secrets.values().any(|v| v.is_empty() || v.contains('\0'))
+            || secrets.values().map(String::len).sum::<usize>() > 65_536
+        {
+            return Err("resolved secrets differ from the post-build binding".into());
+        }
+        let recipe = DaggerRecipe::load(snapshot, build)?;
+        let step = recipe
+            .step(action.phase)
+            .ok_or("post-build function missing")?;
+        let home = tempfile::tempdir()?;
+        let (passed, log) = self.call(
+            snapshot,
+            build,
+            &recipe,
+            &step.function,
+            None,
+            home.path(),
+            Instant::now() + self.timeout,
+            spool,
+            secrets,
+            Some((action, artifacts)),
+        )?;
+        let mut result = action.clone();
+        result.state = if passed {
+            super::ActionState::Succeeded
+        } else {
+            super::ActionState::Failed
+        };
+        result.failure_code = if passed {
+            None
+        } else {
+            Some("execution_failed".into())
+        };
+        result.logs = vec![log];
+        Ok(result)
+    }
+
     #[allow(clippy::too_many_arguments)] // One execution has one fixed identity and sandbox context.
     fn call(
         &self,
@@ -252,6 +314,7 @@ impl DaggerRunner {
         deadline: Instant,
         spool: &ArtifactStore,
         secrets: &BTreeMap<String, String>,
+        action: Option<(&super::Action, &Path)>,
     ) -> Result<(bool, Artifact), Box<dyn Error>> {
         let mut log = super::secret_input::log_file(!secrets.is_empty())?;
         let mut command = Command::new(&self.executable);
@@ -275,13 +338,33 @@ impl DaggerRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log.try_clone()?));
-        if let Some(argument) = recipe.variables_argument() {
+        let step = action.and_then(|(action, _)| recipe.step(action.phase));
+        let bindings = action.and_then(|(action, _)| action.phase.bindings(build));
+        let variables = bindings
+            .map(|b| &b.variables)
+            .unwrap_or(&build.configuration.variables);
+        let references = bindings
+            .map(|b| &b.secrets)
+            .unwrap_or(&build.configuration.secrets);
+        let variables_argument = step
+            .and_then(|s| s.variables_argument.as_deref())
+            .or_else(|| {
+                if action.is_none() {
+                    recipe.variables_argument()
+                } else {
+                    None
+                }
+            });
+        if let Some(argument) = variables_argument {
             command
                 .arg(format!("--{argument}"))
-                .arg(serde_json::to_string(&build.configuration.variables)?);
+                .arg(serde_json::to_string(variables)?);
         }
         let mut secret_files = Vec::new();
-        for (name, argument) in recipe.secret_arguments() {
+        let arguments = step
+            .map(|s| &s.secret_arguments)
+            .unwrap_or_else(|| recipe.secret_arguments());
+        for (name, argument) in arguments {
             let file = super::secret_input::input(&secrets[name])?;
             #[cfg(unix)]
             {
@@ -292,10 +375,22 @@ impl DaggerRunner {
             }
             secret_files.push(file);
         }
-        if let Some(argument) = recipe.secret_versions_argument() {
+        let versions_argument = step
+            .and_then(|s| s.secret_versions_argument.as_deref())
+            .or_else(|| {
+                if action.is_none() {
+                    recipe.secret_versions_argument()
+                } else {
+                    None
+                }
+            });
+        if let Some(argument) = versions_argument {
             command
                 .arg(format!("--{argument}"))
-                .arg(serde_json::to_string(&build.configuration.secrets)?);
+                .arg(serde_json::to_string(references)?);
+        }
+        if let Some((action, artifacts)) = action {
+            command.arg("--artifacts").arg(artifacts).arg("--execution").arg(serde_json::to_string(&serde_json::json!({"operation_id":action.id,"attempt":action.attempt,"build_id":build.id,"source":build.source,"artifacts":action.artifacts}))?);
         }
         if let Some(output) = output {
             command.args(["export", "--path"]).arg(output);
