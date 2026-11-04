@@ -132,7 +132,11 @@ fn controller_claims_obey_configuration_and_recover_saved_handoffs() {
     assert_eq!(replay.stdout, first.stdout);
     let other = run(&directory.path().join("other.json"));
     assert!(other.status.success());
-    assert_eq!(other.stdout, b"null\n");
+    assert_eq!(other.stdout, first.stdout);
+    let recovered: releases::managed::Claim =
+        serde_json::from_slice(&std::fs::read(directory.path().join("other.json")).unwrap())
+            .unwrap();
+    assert_eq!(recovered.token, saved.token);
 
     let mut disabled: releases::managed::Project = serde_json::from_value(project).unwrap();
     disabled.mode = Mode::Disabled;
@@ -272,6 +276,12 @@ fn restarted_workers_recover_expired_leases_and_fence_old_tokens() {
         .unwrap();
     assert_eq!(claim.build.state, State::Running);
     let second = Store::open(&path).unwrap();
+    let replay = second
+        .claim_build("tenant", "project", &build.id, "worker-a", 101, 3600)
+        .unwrap()
+        .unwrap();
+    assert_eq!(replay.token, claim.token);
+    assert_eq!(replay.expires_at, claim.expires_at);
     assert!(
         second
             .claim_build("tenant", "project", &build.id, "worker-b", 101, 30)

@@ -24,6 +24,8 @@ fn expiry(now: i64, seconds: i64) -> Result<i64, Box<dyn Error>> {
 impl Store {
     /// Claim queued work or recover expired work atomically across dispatchers.
     /// Time is supplied by the trusted service clock, never by a worker request.
+    /// Repeating the same dispatch-operation worker ID recovers its current
+    /// token without extending the lease. Reconcile that operation before dispatch.
     pub fn claim_build(
         &self,
         tenant: &str,
@@ -58,6 +60,22 @@ impl Store {
             let project: Project = serde_json::from_str(&json)?;
             if !project.accepts_build(&build) {
                 return Ok(None);
+            }
+        }
+        let prior: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT worker,token,expires_at FROM managed_build_leases WHERE build_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((owner, token, expires_at)) = prior {
+            if expires_at > now {
+                return Ok((owner == worker).then_some(Claim {
+                    build,
+                    token,
+                    expires_at,
+                }));
             }
         }
         let token = uuid::Uuid::new_v4().to_string();
