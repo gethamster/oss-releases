@@ -138,6 +138,34 @@ fn snapshots_only_the_selected_merged_branch_without_changing_it() {
         std::fs::read_to_string(restored.path().join("app.txt")).unwrap(),
         "merged"
     );
+    let mut archive = Vec::new();
+    restored.archive(&mut archive).unwrap();
+    let imported =
+        releases::source::Snapshot::from_archive(revision.clone(), archive.as_slice()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(imported.path().join("app.txt")).unwrap(),
+        "merged"
+    );
+    assert!(
+        !std::fs::read_to_string(imported.path().join(".git/config"))
+            .unwrap()
+            .contains("remote")
+    );
+    let mut bad_archive = tar::Builder::new(Vec::new());
+    let mut header = tar::Header::new_gnu();
+    header.set_size(7);
+    header.set_mode(0o644);
+    header.set_cksum();
+    bad_archive
+        .append_data(&mut header, "app.txt", &b"altered"[..])
+        .unwrap();
+    assert!(
+        releases::source::Snapshot::from_archive(
+            revision.clone(),
+            bad_archive.into_inner().unwrap().as_slice()
+        )
+        .is_err()
+    );
     let mut wrong_tree = revision.clone();
     wrong_tree.tree_sha = "f".repeat(40);
     assert!(source.checkout(&wrong_tree).is_err());

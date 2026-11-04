@@ -12,6 +12,7 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+mod archive;
 mod store;
 pub(crate) use store::schema;
 
