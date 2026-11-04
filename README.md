@@ -492,8 +492,7 @@ broker origin; neither control records nor ordinary settings responses carry byt
 A Dagger recipe declares `secret_arguments` (bound name to Dagger argument) and
 `secret_versions_argument` (public binding metadata). The function arguments
 receiving bytes must be Dagger `Secret` values. Use the public versions input in
-secret-dependent work so rotation invalidates cached results; the opt-in
-`release-secrets.json` component recipe demonstrates this. The Linux worker accepts
+secret-dependent work so rotation invalidates cached results. The Linux worker accepts
 values via `--secrets-stdin` and anonymous memory-backed descriptors, keeps logs in
 memory until redaction, and never writes secret input files to its persistent cache.
 Unbound or missing names fail before execution. macOS secret injection is not enabled.
@@ -511,9 +510,7 @@ The recipe declares a `publication` and/or `deployment` object with `function`,
 function also receives `artifacts: Directory` and `execution: String`. The JSON
 execution context binds the stable `operation_id`, attempt, build, exact source,
 and artifact digests and sizes. Use the operation ID to reconcile an uncertain
-external effect before retrying. `release-actions.json` is an opt-in qualification
-example; it deliberately fails after writing a deployment manifest and recovers
-without rewriting it on the next attempt.
+external effect before retrying.
 
 The controller polls `/v1/managed/{tenant}/{project}/actions`, claims the action,
 and resolves only that phase's secret bindings under its lease. Separate attempt
