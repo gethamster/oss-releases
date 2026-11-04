@@ -626,3 +626,82 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
             .is_none()
     );
 }
+
+#[test]
+fn pending_builds_survive_long_history_and_configuration_changes() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("release.db")).unwrap();
+    let mut project: releases::managed::Project = serde_json::from_value(serde_json::json!({
+        "source": {"provider":"our_git", "tenant_id":"tenant", "project_id":"project", "repository_id":"repo", "remote":"/unused", "branch":"main", "credential_env":null},
+        "mode":"build_only", "revision":1, "recipe":"ci/dagger.json", "platform":"linux/amd64", "required_checks":["test"]
+    })).unwrap();
+    store.configure_project(&project).unwrap();
+    let first_source = store.record_source(&source()).unwrap();
+    let first = store
+        .enqueue_build("tenant", "project", &first_source, configuration())
+        .unwrap();
+    for i in 0..105 {
+        let mut revision = source();
+        revision.commit_sha = format!("{i:040x}");
+        let id = store.record_source(&revision).unwrap();
+        let build = store
+            .enqueue_build("tenant", "project", &id, configuration())
+            .unwrap();
+        let claim = store
+            .claim_build("tenant", "project", &build.id, "worker", 1, 60)
+            .unwrap()
+            .unwrap();
+        store
+            .finish_build(
+                "tenant",
+                "project",
+                &build.id,
+                &claim.token,
+                2,
+                Outcome::Failed {
+                    code: "fixture".into(),
+                },
+            )
+            .unwrap();
+    }
+    assert_eq!(
+        store.pending_builds("tenant", "project", 1).unwrap(),
+        vec![first]
+    );
+    assert!(
+        store
+            .pending_builds("other", "project", 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(store.pending_builds("tenant", "project", 0).is_err());
+    project.revision = 2;
+    store.configure_project(&project).unwrap();
+    assert!(
+        store
+            .pending_builds("tenant", "project", 100)
+            .unwrap()
+            .is_empty()
+    );
+    let mut next_config = configuration();
+    next_config.revision = 2;
+    store
+        .enqueue_build("tenant", "project", &first_source, next_config)
+        .unwrap();
+    assert_eq!(
+        store
+            .pending_builds("tenant", "project", 100)
+            .unwrap()
+            .len(),
+        1
+    );
+    project.mode = Mode::Disabled;
+    project.revision = 3;
+    store.configure_project(&project).unwrap();
+    assert!(
+        store
+            .pending_builds("tenant", "project", 100)
+            .unwrap()
+            .is_empty()
+    );
+}

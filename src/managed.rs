@@ -143,6 +143,43 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
 }
 
 impl Store {
+    /// Oldest unfinished builds still authorized by the current project settings.
+    /// Completed and superseded work cannot hide an older queued build.
+    pub fn pending_builds(
+        &self,
+        tenant: &str,
+        project: &str,
+        limit: u32,
+    ) -> Result<Vec<Build>, Box<dyn Error>> {
+        if !(1..=100).contains(&limit) {
+            return Err("build list limit must be between 1 and 100".into());
+        }
+        let Some(configuration) = self.managed_project(tenant, project)? else {
+            return Ok(Vec::new());
+        };
+        if configuration.mode == Mode::Disabled {
+            return Ok(Vec::new());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT b.record_json FROM managed_builds b
+             WHERE b.tenant_id=?1 AND b.project_id=?2
+               AND json_extract(b.record_json,'$.configuration.revision')=?3
+               AND NOT EXISTS (SELECT 1 FROM managed_build_results r WHERE r.build_id=b.id)
+             ORDER BY b.rowid ASC LIMIT ?4",
+        )?;
+        let rows = statement.query_map(
+            params![tenant, project, configuration.revision, limit],
+            |row| row.get::<_, String>(0),
+        )?;
+        let builds: Vec<Build> = rows
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect::<Result<_, Box<dyn Error>>>()?;
+        Ok(builds
+            .into_iter()
+            .filter(|build| configuration.accepts_build(build))
+            .collect())
+    }
+
     /// Read a bounded page of builds in reverse submission order for one project.
     pub fn recent_builds(
         &self,
