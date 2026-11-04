@@ -1,0 +1,184 @@
+use super::{Build, State};
+use crate::store::Store;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    path::{Component, Path},
+};
+
+/// Bytes produced by a build. Publication destinations are configured separately.
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Artifact {
+    pub name: String,
+    pub sha256: String,
+    pub size: u64,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Check {
+    pub name: String,
+    pub passed: bool,
+    pub evidence_sha256: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(tag = "status", rename_all = "snake_case", deny_unknown_fields)]
+pub enum Outcome {
+    Succeeded {
+        checks: Vec<Check>,
+        artifacts: Vec<Artifact>,
+    },
+    Failed {
+        code: String,
+    },
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Receipt {
+    pub worker: String,
+    pub completed_at: i64,
+    pub outcome: Outcome,
+}
+
+fn digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl Outcome {
+    fn validate(&self, build: &Build) -> Result<(), Box<dyn Error>> {
+        match self {
+            Self::Failed { code } => {
+                if code.is_empty()
+                    || code.len() > 128
+                    || !code
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+                {
+                    return Err("invalid build failure code".into());
+                }
+            }
+            Self::Succeeded { checks, artifacts } => {
+                let required: BTreeSet<_> = build
+                    .configuration
+                    .required_checks
+                    .iter()
+                    .map(String::as_str)
+                    .collect();
+                let names: BTreeSet<_> = checks.iter().map(|check| check.name.as_str()).collect();
+                if names != required
+                    || names.len() != checks.len()
+                    || checks
+                        .iter()
+                        .any(|check| !check.passed || !digest(&check.evidence_sha256))
+                {
+                    return Err("required build checks did not pass with evidence".into());
+                }
+                let mut names = BTreeSet::new();
+                if artifacts.len() > 1024
+                    || artifacts.iter().any(|artifact| {
+                        artifact.name.is_empty()
+                            || artifact.name.len() > 1024
+                            || artifact.name.chars().any(char::is_control)
+                            || !Path::new(&artifact.name)
+                                .components()
+                                .all(|p| matches!(p, Component::Normal(_)))
+                            || !digest(&artifact.sha256)
+                            || !names.insert(&artifact.name)
+                    })
+                {
+                    return Err("invalid or duplicate build artifact".into());
+                }
+            }
+        }
+        Ok(())
+    }
+}
+
+impl Store {
+    /// Retain a result only from the active worker. Replays return the first receipt.
+    pub fn finish_build(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        now: i64,
+        outcome: Outcome,
+    ) -> Result<Receipt, Box<dyn Error>> {
+        if now < 0 {
+            return Err("invalid build completion time".into());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let json: String = tx.query_row(
+            "SELECT record_json FROM managed_builds WHERE id=?1 AND tenant_id=?2 AND project_id=?3",
+            params![id, tenant, project],
+            |row| row.get(0),
+        )?;
+        let mut build: Build = serde_json::from_str(&json)?;
+        outcome.validate(&build)?;
+        let prior: Option<(String, String)> = tx
+            .query_row(
+                "SELECT token,record_json FROM managed_build_results WHERE build_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        if let Some((recorded_token, json)) = prior {
+            let receipt: Receipt = serde_json::from_str(&json)?;
+            if recorded_token == token && receipt.outcome == outcome {
+                return Ok(receipt);
+            }
+            return Err("build already completed with another result".into());
+        }
+        let worker: Option<String> = tx.query_row(
+            "SELECT worker FROM managed_build_leases WHERE build_id=?1 AND token=?2 AND expires_at>?3",
+            params![id,token,now], |row| row.get(0),
+        ).optional()?;
+        let worker = worker.ok_or("managed build lease expired or was replaced")?;
+        if build.state != State::Running {
+            return Err("build is not running".into());
+        }
+        build.state = match outcome {
+            Outcome::Succeeded { .. } => State::Succeeded,
+            Outcome::Failed { .. } => State::Failed,
+        };
+        let receipt = Receipt {
+            worker,
+            completed_at: now,
+            outcome,
+        };
+        tx.execute(
+            "INSERT INTO managed_build_results(build_id,token,record_json) VALUES(?1,?2,?3)",
+            params![id, token, serde_json::to_string(&receipt)?],
+        )?;
+        tx.execute(
+            "UPDATE managed_builds SET record_json=?2 WHERE id=?1",
+            params![id, serde_json::to_string(&build)?],
+        )?;
+        tx.execute("DELETE FROM managed_build_leases WHERE build_id=?1", [id])?;
+        tx.commit()?;
+        Ok(receipt)
+    }
+
+    pub fn build_result(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+    ) -> Result<Option<Receipt>, Box<dyn Error>> {
+        let json: Option<String> = self.conn.query_row(
+            "SELECT r.record_json FROM managed_build_results r JOIN managed_builds b ON b.id=r.build_id WHERE b.id=?1 AND b.tenant_id=?2 AND b.project_id=?3",
+            params![id,tenant,project], |row| row.get(0),
+        ).optional()?;
+        json.map(|json| serde_json::from_str(&json).map_err(Into::into))
+            .transpose()
+    }
+}

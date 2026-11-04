@@ -1,5 +1,5 @@
 use releases::{
-    managed::{Configuration, Mode, State},
+    managed::{Artifact, Check, Configuration, Mode, Outcome, State},
     source::MergedRevision,
     store::Store,
 };
@@ -170,5 +170,153 @@ fn restarted_workers_recover_expired_leases_and_fence_old_tokens() {
         !second
             .renew_build("tenant", "project", &build.id, &recovered.token, 180, 30)
             .unwrap()
+    );
+}
+
+#[test]
+fn completion_requires_live_ownership_and_evidence_and_replays_without_changing_it() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("release.db");
+    let store = Store::open(&path).unwrap();
+    let source_id = store.record_source(&source()).unwrap();
+    let build = store
+        .enqueue_build("tenant", "project", &source_id, configuration())
+        .unwrap();
+    let stale = store
+        .claim_build("tenant", "project", &build.id, "stale", 100, 10)
+        .unwrap()
+        .unwrap();
+    let claim = store
+        .claim_build("tenant", "project", &build.id, "current", 110, 30)
+        .unwrap()
+        .unwrap();
+    let outcome = Outcome::Succeeded {
+        checks: vec![Check {
+            name: "test".into(),
+            passed: true,
+            evidence_sha256: "d".repeat(64),
+        }],
+        artifacts: vec![Artifact {
+            name: "app.tar.gz".into(),
+            sha256: "e".repeat(64),
+            size: 42,
+        }],
+    };
+    assert!(
+        store
+            .finish_build(
+                "tenant",
+                "project",
+                &build.id,
+                &stale.token,
+                111,
+                outcome.clone()
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .finish_build(
+                "other",
+                "project",
+                &build.id,
+                &claim.token,
+                111,
+                outcome.clone()
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .finish_build(
+                "tenant",
+                "project",
+                &build.id,
+                &claim.token,
+                111,
+                Outcome::Succeeded {
+                    checks: vec![],
+                    artifacts: vec![]
+                }
+            )
+            .is_err()
+    );
+    let mut unsafe_path = outcome.clone();
+    if let Outcome::Succeeded { artifacts, .. } = &mut unsafe_path {
+        artifacts[0].name = "../outside".into();
+    }
+    assert!(
+        store
+            .finish_build(
+                "tenant",
+                "project",
+                &build.id,
+                &claim.token,
+                111,
+                unsafe_path
+            )
+            .is_err()
+    );
+    let receipt = store
+        .finish_build(
+            "tenant",
+            "project",
+            &build.id,
+            &claim.token,
+            111,
+            outcome.clone(),
+        )
+        .unwrap();
+    assert_eq!(receipt.worker, "current");
+    assert!(
+        !store
+            .renew_build("tenant", "project", &build.id, &claim.token, 112, 30)
+            .unwrap()
+    );
+    drop(store);
+    let store = Store::open(path).unwrap();
+    assert_eq!(
+        store
+            .finish_build("tenant", "project", &build.id, &claim.token, 200, outcome)
+            .unwrap(),
+        receipt
+    );
+    assert_eq!(
+        store.build_result("tenant", "project", &build.id).unwrap(),
+        Some(receipt)
+    );
+    assert!(
+        store
+            .build_result("tenant", "other", &build.id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .finish_build(
+                "tenant",
+                "project",
+                &build.id,
+                &claim.token,
+                200,
+                Outcome::Failed {
+                    code: "execution_failed".into()
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .claim_build("tenant", "project", &build.id, "again", 200, 30)
+            .unwrap()
+            .is_none()
+    );
+    assert_eq!(
+        store
+            .find_build("tenant", "project", &build.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        State::Succeeded
     );
 }
