@@ -63,6 +63,13 @@ optional durable `result`, including check evidence and artifact/log metadata.
 These responses do not include artifact bytes, repository credentials, or
 publication credentials.
 
+To let build-only projects retrieve output, also set
+`--artifact-spool /private/artifacts`. Authenticated callers can then download
+`GET /v1/managed/{tenant}/{project}/builds/{id}/artifacts/{sha256}`. Only artifacts
+in the successful build result are available. The server verifies retained bytes
+before streaming and supplies their size, an ETag, and `x-content-sha256`.
+Publication credentials and a configured destination are not required.
+
 The service reconciles configured projects every 30 seconds, with at most four
 source reads in flight. `POST /v1/managed/{tenant}/{project}/reconcile` uses the
 same authorization to request immediate readback. It accepts no source revision:

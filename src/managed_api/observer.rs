@@ -93,6 +93,7 @@ mod tests {
         };
         let api = Api {
             database: root.path().join("releases.db"),
+            artifact_spool: None,
             scopes: Arc::new(BTreeSet::from([scope.clone()])),
             token: Arc::new("unused".into()),
         };

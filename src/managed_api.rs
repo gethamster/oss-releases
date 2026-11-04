@@ -9,6 +9,7 @@ use clap::Args;
 use releases::{managed::Project, store::Store};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
+mod artifacts;
 mod observer;
 
 #[derive(Args)]
@@ -17,6 +18,8 @@ pub struct Serve {
     database: PathBuf,
     #[arg(long)]
     scopes: PathBuf,
+    #[arg(long)]
+    artifact_spool: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8083")]
     bind: SocketAddr,
 }
@@ -31,6 +34,7 @@ struct Scope {
 #[derive(Clone)]
 struct Api {
     database: PathBuf,
+    artifact_spool: Option<PathBuf>,
     scopes: Arc<BTreeSet<Scope>>,
     token: Arc<String>,
 }
@@ -58,6 +62,10 @@ fn router(api: Api) -> Router {
         )
         .route("/v1/managed/{tenant}/{project}/builds", get(builds))
         .route("/v1/managed/{tenant}/{project}/builds/{id}", get(build))
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/artifacts/{digest}",
+            get(artifacts::download),
+        )
         .route(
             "/v1/managed/{tenant}/{project}/reconcile",
             axum::routing::post(reconcile),
@@ -180,6 +188,7 @@ impl Serve {
         let listener = tokio::net::TcpListener::bind(self.bind).await?;
         let api = Api {
             database: self.database.clone(),
+            artifact_spool: self.artifact_spool.clone(),
             scopes: Arc::new(scopes),
             token: Arc::new(token),
         };
@@ -217,6 +226,7 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let api = Api {
             database: root.path().join("releases.db"),
+            artifact_spool: Some(root.path().join("artifacts")),
             scopes: Arc::new(BTreeSet::from([Scope {
                 tenant_id: "tenant".into(),
                 project_id: "project".into(),
@@ -363,6 +373,100 @@ mod tests {
         let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
         assert_eq!(detail["build"]["id"], queued.id);
         assert!(detail["result"].is_null());
+        use sha2::Digest;
+        let bytes = b"verified build-only artifact";
+        let artifact = releases::managed::Artifact {
+            name: "build.txt".into(),
+            sha256: hex::encode(sha2::Sha256::digest(bytes)),
+            size: bytes.len() as u64,
+        };
+        let spool =
+            releases::managed::ArtifactStore::open(api.artifact_spool.as_ref().unwrap(), 1024)
+                .unwrap();
+        let file = spool
+            .retain("tenant", "project", &artifact, bytes.as_slice())
+            .unwrap();
+        let download = format!("{builds_url}/{}/artifacts/{}", queued.id, artifact.sha256);
+        assert_eq!(
+            client
+                .get(&download)
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let now = chrono::Utc::now().timestamp();
+        let claim = store
+            .claim_build("tenant", "project", &queued.id, "fixture", now, 60)
+            .unwrap()
+            .unwrap();
+        store
+            .finish_build(
+                "tenant",
+                "project",
+                &queued.id,
+                &claim.token,
+                now,
+                releases::managed::Outcome::Succeeded {
+                    checks: vec![releases::managed::Check {
+                        name: "test".into(),
+                        passed: true,
+                        evidence_sha256: "d".repeat(64),
+                    }],
+                    artifacts: vec![artifact.clone()],
+                },
+            )
+            .unwrap();
+        assert_eq!(
+            client.get(&download).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let response = client
+            .get(&download)
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.headers()["x-content-sha256"], artifact.sha256);
+        assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
+        assert_eq!(
+            client
+                .get(download.replace("/tenant/", "/other/"))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        assert_eq!(
+            client
+                .get(format!(
+                    "{builds_url}/{}/artifacts/{}",
+                    queued.id,
+                    "f".repeat(64)
+                ))
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        std::fs::write(file, b"tampered").unwrap();
+        assert_eq!(
+            client
+                .get(&download)
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::INTERNAL_SERVER_ERROR
+        );
         assert_eq!(
             client
                 .get(format!("{url}/v1/managed/other/project/configuration"))
