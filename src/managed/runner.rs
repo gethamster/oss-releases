@@ -1,0 +1,275 @@
+use super::{Artifact, ArtifactStore, Build, Check, DaggerRecipe, Outcome, State};
+use crate::source::Snapshot;
+use sha2::{Digest, Sha256};
+use std::{
+    error::Error,
+    fs,
+    io::{Read, Seek, SeekFrom},
+    path::{Path, PathBuf},
+    process::{Command, Stdio},
+    time::{Duration, Instant},
+};
+
+/// Runs inside an already isolated execution sandbox. The sandbox must expose
+/// only this project's source, spool, and dedicated Dagger engine. This wrapper
+/// is not an isolation boundary and is not an untrusted-workload host launcher.
+pub struct DaggerRunner {
+    executable: PathBuf,
+    engine: String,
+    timeout: Duration,
+    max_artifact_bytes: u64,
+}
+
+pub struct Execution {
+    pub outcome: Outcome,
+    pub logs: Vec<Artifact>,
+}
+
+impl DaggerRunner {
+    /// Settings are supplied by the sandbox operator, not by the source recipe.
+    pub fn new(
+        executable: PathBuf,
+        engine: String,
+        timeout: Duration,
+        max_artifact_bytes: u64,
+    ) -> Result<Self, Box<dyn Error>> {
+        if !executable.is_absolute()
+            || !executable.is_file()
+            || !["unix://", "docker-container://"].iter().any(|prefix| {
+                engine
+                    .strip_prefix(prefix)
+                    .is_some_and(|rest| !rest.is_empty())
+            })
+            || engine.chars().any(char::is_control)
+            || timeout.is_zero()
+            || timeout > Duration::from_secs(3600)
+            || max_artifact_bytes == 0
+        {
+            return Err("invalid sandbox Dagger runner configuration".into());
+        }
+        Ok(Self {
+            executable,
+            engine,
+            timeout,
+            max_artifact_bytes,
+        })
+    }
+
+    pub fn execute(
+        &self,
+        snapshot: &Snapshot,
+        build: &Build,
+        spool: &ArtifactStore,
+    ) -> Result<Execution, Box<dyn Error>> {
+        if build.state != State::Running {
+            return Err("managed build has no active execution".into());
+        }
+        let recipe = DaggerRecipe::load(snapshot, build)?;
+        let work = tempfile::tempdir()?;
+        let deadline = Instant::now() + self.timeout;
+        let mut checks = Vec::new();
+        let mut logs = Vec::new();
+        for (name, function) in recipe.checks() {
+            let (passed, log) = self.call(
+                snapshot,
+                build,
+                &recipe,
+                function,
+                None,
+                work.path(),
+                deadline,
+                spool,
+            )?;
+            checks.push(Check {
+                name: name.clone(),
+                passed,
+                evidence_sha256: log.sha256.clone(),
+            });
+            logs.push(log);
+            if !passed {
+                return Ok(Execution {
+                    outcome: Outcome::Failed {
+                        code: "check_failed".into(),
+                    },
+                    logs,
+                });
+            }
+        }
+        let output = work.path().join("output");
+        let (passed, log) = self.call(
+            snapshot,
+            build,
+            &recipe,
+            recipe.build_function(),
+            Some(&output),
+            work.path(),
+            deadline,
+            spool,
+        )?;
+        logs.push(log);
+        if !passed {
+            return Ok(Execution {
+                outcome: Outcome::Failed {
+                    code: "build_failed".into(),
+                },
+                logs,
+            });
+        }
+        let mut files = Vec::new();
+        collect(&output, &output, &mut files, 0, &mut 0)?;
+        files.sort();
+        let mut size = 0u64;
+        let mut artifacts = Vec::new();
+        for path in files {
+            let bytes = fs::metadata(&path)?.len();
+            size = size.checked_add(bytes).ok_or("artifact size overflow")?;
+            if size > self.max_artifact_bytes {
+                return Err("build artifacts exceed sandbox allowance".into());
+            }
+            let mut input = fs::File::open(&path)?;
+            let mut hash = Sha256::new();
+            let mut buffer = [0; 65536];
+            loop {
+                let count = input.read(&mut buffer)?;
+                if count == 0 {
+                    break;
+                }
+                hash.update(&buffer[..count]);
+            }
+            input.seek(SeekFrom::Start(0))?;
+            let artifact = Artifact {
+                name: path
+                    .strip_prefix(&output)?
+                    .to_str()
+                    .ok_or("artifact path is not UTF-8")?
+                    .into(),
+                size: bytes,
+                sha256: hex::encode(hash.finalize()),
+            };
+            spool.retain(
+                &build.source.tenant_id,
+                &build.source.project_id,
+                &artifact,
+                input,
+            )?;
+            artifacts.push(artifact);
+        }
+        Ok(Execution {
+            outcome: Outcome::Succeeded { checks, artifacts },
+            logs,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)] // One execution has one fixed identity and sandbox context.
+    fn call(
+        &self,
+        snapshot: &Snapshot,
+        build: &Build,
+        recipe: &DaggerRecipe,
+        function: &str,
+        output: Option<&Path>,
+        home: &Path,
+        deadline: Instant,
+        spool: &ArtifactStore,
+    ) -> Result<(bool, Artifact), Box<dyn Error>> {
+        let mut log = tempfile::tempfile()?;
+        let mut command = Command::new(&self.executable);
+        command
+            .env_clear()
+            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("HOME", home)
+            .env("DAGGER_NO_NAG", "1")
+            .env("_EXPERIMENTAL_DAGGER_RUNNER_HOST", &self.engine)
+            .args([
+                "--progress",
+                "plain",
+                "-m",
+                recipe.module(),
+                "call",
+                function,
+                "--platform",
+                &build.configuration.platform,
+            ])
+            .current_dir(snapshot.path())
+            .stdin(Stdio::null())
+            .stdout(Stdio::from(log.try_clone()?))
+            .stderr(Stdio::from(log.try_clone()?));
+        if let Some(output) = output {
+            command.args(["export", "--path"]).arg(output);
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            command.process_group(0);
+        }
+        let mut child = command.spawn()?;
+        let status = loop {
+            if let Some(status) = child.try_wait()? {
+                break status;
+            }
+            if Instant::now() >= deadline || log.metadata()?.len() > 4 * 1024 * 1024 {
+                #[cfg(unix)]
+                // SAFETY: this child was placed in its own process group above.
+                unsafe {
+                    libc::kill(-(child.id() as i32), libc::SIGKILL);
+                }
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err("Dagger execution exceeded its time or log allowance".into());
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        };
+        if log.metadata()?.len() > 4 * 1024 * 1024 {
+            return Err("Dagger log exceeds its allowance".into());
+        }
+        log.seek(SeekFrom::Start(0))?;
+        let mut bytes = Vec::new();
+        log.read_to_end(&mut bytes)?;
+        let artifact = Artifact {
+            name: format!("logs/{function}.log"),
+            size: bytes.len() as u64,
+            sha256: hex::encode(Sha256::digest(&bytes)),
+        };
+        spool.retain(
+            &build.source.tenant_id,
+            &build.source.project_id,
+            &artifact,
+            bytes.as_slice(),
+        )?;
+        Ok((status.success(), artifact))
+    }
+}
+
+fn collect(
+    root: &Path,
+    directory: &Path,
+    files: &mut Vec<PathBuf>,
+    depth: usize,
+    entries: &mut usize,
+) -> Result<(), Box<dyn Error>> {
+    if depth > 32 {
+        return Err("artifact directories exceed nesting limit".into());
+    }
+    if !fs::symlink_metadata(directory)?.is_dir() {
+        return Err("artifact output is not a directory".into());
+    }
+    for entry in fs::read_dir(directory)? {
+        *entries += 1;
+        if *entries > 4096 {
+            return Err("artifact directory entry count exceeds allowance".into());
+        }
+        let path = entry?.path();
+        let metadata = fs::symlink_metadata(&path)?;
+        if metadata.is_dir() {
+            collect(root, &path, files, depth + 1, entries)?;
+        } else if metadata.is_file() && path.starts_with(root) {
+            files.push(path);
+        } else {
+            return Err("artifact output contains a nonregular file".into());
+        }
+        if files.len() > 1024 {
+            return Err("artifact count exceeds allowance".into());
+        }
+    }
+    Ok(())
+}

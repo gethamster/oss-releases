@@ -19,6 +19,8 @@ mod reconcile;
 pub use reconcile::Project;
 mod recipe;
 pub use recipe::DaggerRecipe;
+mod runner;
+pub use runner::{DaggerRunner, Execution};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
