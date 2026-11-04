@@ -1,4 +1,5 @@
-use super::{Artifact, ArtifactStore};
+use super::{Artifact, ArtifactStore, Outcome, Publication, PublicationState};
+use crate::store::Store;
 use futures_util::StreamExt;
 use object_store::{
     ObjectMeta, ObjectStore, PutMode, PutOptions,
@@ -118,6 +119,44 @@ impl S3Destination {
 }
 
 impl S3Publisher {
+    /// Resume publication of a successful build. Destination retries never
+    /// invoke the build runner and cannot replace a successful build outcome.
+    pub async fn publish_build(
+        &self,
+        store: &Store,
+        spool: &ArtifactStore,
+        tenant: &str,
+        project: &str,
+        build_id: &str,
+    ) -> Result<Publication, Box<dyn Error>> {
+        let operation = store.begin_publication(tenant, project, build_id, &self.id)?;
+        if operation.state == PublicationState::Succeeded {
+            return Ok(operation);
+        }
+        let receipt = store
+            .build_result(tenant, project, build_id)?
+            .ok_or("build evidence missing")?;
+        let Outcome::Succeeded { artifacts, .. } = receipt.outcome else {
+            return Err("build did not succeed".into());
+        };
+        let mut published = Vec::new();
+        for artifact in artifacts {
+            match self.publish(tenant, project, &artifact, spool).await {
+                Ok(result) => published.push(result),
+                Err(error) => {
+                    store.fail_publication(
+                        tenant,
+                        project,
+                        &operation.id,
+                        "artifact_upload_failed",
+                    )?;
+                    return Err(error);
+                }
+            }
+        }
+        store.complete_publication(tenant, project, &operation.id, published)
+    }
+
     /// Publish a bounded file with an atomic create precondition. Reconciliation
     /// reads and hashes committed bytes before accepting any existing object.
     pub async fn publish(

@@ -1,5 +1,8 @@
 use releases::{
-    managed::{Artifact, ArtifactStore, Check, Configuration, Mode, Outcome, State},
+    managed::{
+        Artifact, ArtifactStore, Check, Configuration, Mode, Outcome, PublicationState,
+        PublishedArtifact, State,
+    },
     source::MergedRevision,
     store::Store,
 };
@@ -362,5 +365,111 @@ fn retained_artifacts_survive_restart_and_refuse_conflicting_bytes() {
         store
             .retain("tenant", "project", &too_large, std::io::empty())
             .is_err()
+    );
+}
+
+#[test]
+fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("release.db");
+    let store = Store::open(&path).unwrap();
+    let source_id = store.record_source(&source()).unwrap();
+    let mut config = configuration();
+    config.mode = Mode::Publish;
+    let build = store
+        .enqueue_build("tenant", "project", &source_id, config)
+        .unwrap();
+    let destination = "d".repeat(64);
+    assert!(
+        store
+            .begin_publication("tenant", "project", &build.id, &destination)
+            .is_err()
+    );
+    let claim = store
+        .claim_build("tenant", "project", &build.id, "worker", 100, 30)
+        .unwrap()
+        .unwrap();
+    let artifact = Artifact {
+        name: "app".into(),
+        sha256: "e".repeat(64),
+        size: 42,
+    };
+    store
+        .finish_build(
+            "tenant",
+            "project",
+            &build.id,
+            &claim.token,
+            101,
+            Outcome::Succeeded {
+                checks: vec![Check {
+                    name: "test".into(),
+                    passed: true,
+                    evidence_sha256: "c".repeat(64),
+                }],
+                artifacts: vec![artifact.clone()],
+            },
+        )
+        .unwrap();
+    let pending = store
+        .begin_publication("tenant", "project", &build.id, &destination)
+        .unwrap();
+    assert_eq!(pending.state, PublicationState::Pending);
+    assert!(
+        store
+            .begin_publication("other", "project", &build.id, &destination)
+            .is_err()
+    );
+    store
+        .fail_publication("tenant", "project", &pending.id, "upload_failed")
+        .unwrap();
+    assert_eq!(
+        store
+            .find_build("tenant", "project", &build.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        State::Succeeded
+    );
+    drop(store);
+    let store = Store::open(path).unwrap();
+    let retry = store
+        .begin_publication("tenant", "project", &build.id, &destination)
+        .unwrap();
+    assert_eq!(retry.id, pending.id);
+    assert!(
+        store
+            .complete_publication("tenant", "project", &retry.id, vec![])
+            .is_err()
+    );
+    let uploaded = PublishedArtifact {
+        destination_id: destination,
+        key: "immutable/app".into(),
+        sha256: artifact.sha256,
+        size: 42,
+        etag: "etag".into(),
+        version: None,
+    };
+    let done = store
+        .complete_publication("tenant", "project", &retry.id, vec![uploaded.clone()])
+        .unwrap();
+    assert_eq!(done.state, PublicationState::Succeeded);
+    assert_eq!(
+        store
+            .complete_publication("tenant", "project", &retry.id, vec![uploaded])
+            .unwrap(),
+        done
+    );
+    assert_eq!(
+        store
+            .fail_publication("tenant", "project", &retry.id, "stale_failure")
+            .unwrap(),
+        done
+    );
+    assert!(
+        store
+            .find_publication("tenant", "other", &retry.id)
+            .unwrap()
+            .is_none()
     );
 }
