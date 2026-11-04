@@ -10,7 +10,7 @@ use sha2::{Digest, Sha256};
 use std::{
     error::Error,
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::Read,
     path::{Path, PathBuf},
     time::Duration,
 };
@@ -75,6 +75,13 @@ impl Archive {
         let build = store
             .find_build(&self.tenant, &self.project, &self.build)?
             .ok_or("build not found in project")?;
+        if project.source.tenant_id != build.source.tenant_id
+            || project.source.project_id != build.source.project_id
+            || project.source.repository_id != build.source.repository_id
+            || format!("refs/heads/{}", project.source.branch) != build.source.branch_ref
+        {
+            return Err("source configuration differs from the queued build".into());
+        }
         if self.output.try_exists()? {
             Snapshot::from_archive(build.source.clone(), fs::File::open(&self.output)?)?;
         } else {

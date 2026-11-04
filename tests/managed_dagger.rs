@@ -1,13 +1,9 @@
 use releases::{
-    managed::{ArtifactStore, DaggerRunner, Mode, Outcome, Project, S3Destination, State},
+    managed::{ArtifactStore, Execution, Mode, Outcome, Project, S3Destination, State},
     source::{Provider, Source},
     store::Store,
 };
-use std::{
-    path::Path,
-    process::Command,
-    time::{Duration, Instant},
-};
+use std::{path::Path, process::Command, time::Instant};
 
 fn git(path: &Path, args: &[&str]) {
     let output = Command::new("git")
@@ -84,18 +80,76 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
         .claim_build("tenant", "project", &build.id, "fixture-worker", 100, 300)
         .unwrap()
         .unwrap();
-    let snapshot = project.source.checkout(&claim.build.source).unwrap();
+    let project_file = root.path().join("project.json");
+    let archive = root.path().join("source.tar");
+    std::fs::write(&project_file, serde_json::to_vec(&project).unwrap()).unwrap();
+    let archived = Command::new(env!("CARGO_BIN_EXE_releases"))
+        .arg("managed-archive")
+        .arg("--config")
+        .arg(&project_file)
+        .arg("--database")
+        .arg(root.path().join("releases.db"))
+        .args([
+            "--tenant",
+            "tenant",
+            "--project",
+            "project",
+            "--build",
+            &build.id,
+            "--output",
+        ])
+        .arg(&archive)
+        .output()
+        .unwrap();
+    assert!(
+        archived.status.success(),
+        "{}",
+        String::from_utf8_lossy(&archived.stderr)
+    );
     let spool = ArtifactStore::open(root.path().join("artifacts"), 8 * 1024 * 1024).unwrap();
-    let runner = DaggerRunner::new(
-        std::env::var("TEST_DAGGER_BIN").unwrap().into(),
-        std::env::var("TEST_DAGGER_ENGINE").unwrap(),
-        Duration::from_secs(180),
-        1024 * 1024,
-    )
-    .unwrap();
+    let request = root.path().join("request.json");
+    let result = root.path().join("result.json");
+    std::fs::write(&request, serde_json::to_vec(&claim.build).unwrap()).unwrap();
+    let execute = |path: &str| {
+        Command::new(env!("CARGO_BIN_EXE_releases"))
+            .arg("managed-execute")
+            .arg("--build")
+            .arg(&request)
+            .arg("--source-archive")
+            .arg(&archive)
+            .arg("--artifact-spool")
+            .arg(root.path().join("artifacts"))
+            .arg("--dagger")
+            .arg(std::env::var("TEST_DAGGER_BIN").unwrap())
+            .arg("--engine")
+            .arg(std::env::var("TEST_DAGGER_ENGINE").unwrap())
+            .arg("--result")
+            .arg(&result)
+            .args(["--timeout-seconds", "180"])
+            .env_clear()
+            .env("PATH", path)
+            .output()
+            .unwrap()
+    };
     let started = Instant::now();
-    let execution = runner.execute(&snapshot, &claim.build, &spool).unwrap();
+    let response = execute(&std::env::var("PATH").unwrap());
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    let execution: Execution = serde_json::from_slice(&response.stdout).unwrap();
     execution.verify(&claim.build, &spool).unwrap();
+    let replay = execute("/no-tools");
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    assert_eq!(
+        serde_json::from_slice::<Execution>(&replay.stdout).unwrap(),
+        execution
+    );
     let mut wrong = execution.clone();
     wrong.build_id = "another-build".into();
     assert!(wrong.verify(&claim.build, &spool).is_err());
