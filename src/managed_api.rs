@@ -574,6 +574,25 @@ mod tests {
                 .unwrap(),
             "null"
         );
+        let secret_url = format!("{builds_url}/{}/secrets", queued.id);
+        let rejected = client
+            .post(&secret_url)
+            .header("authorization", &auth)
+            .header("x-release-claim", uuid::Uuid::nil().to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        let allowed = client
+            .post(&secret_url)
+            .header("authorization", &auth)
+            .header("x-release-claim", &claim.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.headers()["cache-control"], "no-store");
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(allowed.text().await.unwrap(), "{}");
         let renew_url = format!("{builds_url}/{}/renew", queued.id);
         let renew = |token: &str| {
             client
