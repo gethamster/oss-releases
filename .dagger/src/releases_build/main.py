@@ -31,5 +31,7 @@ class ReleasesBuild:
 
     @function
     def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")]) -> dagger.Directory:
-        compiled = self.container(platform, source).with_exec(["cargo", "build", "--locked"])
-        return dag.directory().with_file("releases", compiled.file("/target/debug/releases"))
+        compiled = self.container(platform, source).with_exec([
+            "sh", "-ec", "cargo build --locked && mkdir -p /output && cp /target/debug/releases /output/releases"
+        ])
+        return compiled.directory("/output")
