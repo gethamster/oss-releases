@@ -124,7 +124,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         build,
     } = &cli.command
     {
-        let destination: releases::managed::S3Destination =
+        let destination: releases::managed::Destination =
             serde_json::from_slice(&std::fs::read(config)?)?;
         let publisher = destination.connect()?;
         let store = Store::open(database)?;

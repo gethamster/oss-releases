@@ -1,5 +1,6 @@
 //! GitHub Release assets consume the same verified files as other destinations.
-use super::{Artifact, ArtifactStore, PublishedArtifact};
+use super::{Artifact, ArtifactStore, Outcome, Publication, PublicationState, PublishedArtifact};
+use crate::store::Store;
 use reqwest::{Client, StatusCode, header};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -107,6 +108,43 @@ impl GithubDestination {
 impl GithubPublisher {
     pub fn destination_id(&self) -> &str {
         &self.id
+    }
+
+    /// Resume a durable destination operation without invoking the build worker.
+    pub async fn publish_build(
+        &self,
+        store: &Store,
+        spool: &ArtifactStore,
+        tenant: &str,
+        project: &str,
+        build_id: &str,
+    ) -> Result<Publication> {
+        let operation = store.begin_publication(tenant, project, build_id, &self.id)?;
+        if operation.state == PublicationState::Succeeded {
+            return Ok(operation);
+        }
+        let receipt = store
+            .build_result(tenant, project, build_id)?
+            .ok_or("build evidence missing")?;
+        let Outcome::Succeeded { artifacts, .. } = receipt.outcome else {
+            return Err("build did not succeed".into());
+        };
+        let mut published = Vec::new();
+        for artifact in artifacts {
+            match self.publish(tenant, project, &artifact, spool).await {
+                Ok(result) => published.push(result),
+                Err(error) => {
+                    store.fail_publication(
+                        tenant,
+                        project,
+                        &operation.id,
+                        "artifact_upload_failed",
+                    )?;
+                    return Err(error);
+                }
+            }
+        }
+        store.complete_publication(tenant, project, &operation.id, published)
     }
 
     fn path(&self) -> String {
