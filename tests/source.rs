@@ -22,7 +22,11 @@ fn managed_cli_reconciles_merged_source_without_legacy_service_configuration() {
     git(path, &["init", "--quiet", "-b", "main"]);
     git(path, &["config", "user.name", "Source test"]);
     git(path, &["config", "user.email", "source@example.test"]);
-    std::fs::write(path.join("recipe.json"), "{}").unwrap();
+    std::fs::write(
+        path.join("recipe.json"),
+        r#"{"schema_version":1,"module":".","build":"build","checks":{"test":"test"}}"#,
+    )
+    .unwrap();
     git(path, &["add", "."]);
     git(path, &["commit", "--quiet", "-m", "recipe"]);
     let merged = git(path, &["rev-parse", "HEAD"]);
@@ -54,6 +58,13 @@ fn managed_cli_reconciles_merged_source_without_legacy_service_configuration() {
     let first = run();
     assert_eq!(first.source.commit_sha, merged);
     assert_eq!(run(), first);
+    let configured: releases::managed::Project = serde_json::from_value(project.clone()).unwrap();
+    let snapshot = configured.source.checkout(&first.source).unwrap();
+    let recipe = releases::managed::DaggerRecipe::load(&snapshot, &first).unwrap();
+    assert_eq!(recipe.build_function(), "build");
+    let mut stale_recipe = first.clone();
+    stale_recipe.configuration.recipe_sha256 = "0".repeat(64);
+    assert!(releases::managed::DaggerRecipe::load(&snapshot, &stale_recipe).is_err());
     git(path, &["checkout", "--quiet", "-b", "thread/work"]);
     std::fs::write(path.join("recipe.json"), "{\"changed\":true}").unwrap();
     git(path, &["commit", "--quiet", "-am", "unmerged work"]);

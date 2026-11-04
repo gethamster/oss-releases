@@ -1,0 +1,103 @@
+use super::Build;
+use crate::source::Snapshot;
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+    path::{Component, Path},
+};
+
+/// A source-controlled Dagger module with named checks and a directory result.
+/// Each function takes a `platform` argument; the build returns a Directory.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct DaggerRecipe {
+    schema_version: u32,
+    module: String,
+    build: String,
+    checks: BTreeMap<String, String>,
+}
+
+impl DaggerRecipe {
+    pub fn load(snapshot: &Snapshot, build: &Build) -> Result<Self, Box<dyn Error>> {
+        if snapshot.revision != build.source {
+            return Err("worker source differs from queued build".into());
+        }
+        build.configuration.validate(&snapshot.revision)?;
+        let bytes = snapshot.source_file(&build.configuration.recipe)?;
+        if hex::encode(Sha256::digest(&bytes)) != build.configuration.recipe_sha256 {
+            return Err("worker recipe differs from queued build".into());
+        }
+        let recipe: Self = serde_json::from_slice(&bytes)?;
+        recipe.validate(&build.configuration.required_checks)?;
+        let root = snapshot.path().canonicalize()?;
+        let module = snapshot.path().join(&recipe.module).canonicalize()?;
+        if !module.starts_with(&root)
+            || !module.is_dir()
+            || module
+                .strip_prefix(&root)?
+                .components()
+                .any(|part| part.as_os_str() == ".git")
+        {
+            return Err("Dagger module escapes the checked-out source".into());
+        }
+        Ok(recipe)
+    }
+
+    fn validate(&self, required: &[String]) -> Result<(), Box<dyn Error>> {
+        let function = |name: &str| {
+            !name.is_empty()
+                && name.len() <= 128
+                && name
+                    .bytes()
+                    .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+                && name.as_bytes()[0].is_ascii_lowercase()
+        };
+        let expected: BTreeSet<_> = required.iter().collect();
+        if self.schema_version != 1
+            || !function(&self.build)
+            || self.module.is_empty()
+            || self.module.len() > 1024
+            || !Path::new(&self.module)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+            || self.checks.keys().collect::<BTreeSet<_>>() != expected
+            || expected.len() != required.len()
+            || self.checks.values().any(|name| !function(name))
+        {
+            return Err("invalid Dagger recipe or required-check mapping".into());
+        }
+        Ok(())
+    }
+
+    pub fn module(&self) -> &str {
+        &self.module
+    }
+    pub fn build_function(&self) -> &str {
+        &self.build
+    }
+    pub fn checks(&self) -> &BTreeMap<String, String> {
+        &self.checks
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn recipes_map_exact_required_checks_without_shell_commands_or_escaping_paths() {
+        let mut recipe: DaggerRecipe = serde_json::from_str(
+            r#"{"schema_version":1,"module":".","build":"build","checks":{"unit":"test"}}"#,
+        )
+        .unwrap();
+        assert!(recipe.validate(&["unit".into()]).is_ok());
+        assert!(recipe.validate(&["integration".into()]).is_err());
+        assert!(recipe.validate(&["unit".into(), "unit".into()]).is_err());
+        recipe.module = "../outside".into();
+        assert!(recipe.validate(&["unit".into()]).is_err());
+        recipe.module = ".".into();
+        recipe.build = "build; upload-secret".into();
+        assert!(recipe.validate(&["unit".into()]).is_err());
+    }
+}

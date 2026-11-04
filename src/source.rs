@@ -72,6 +72,39 @@ impl Snapshot {
     pub fn path(&self) -> &Path {
         self.directory.path()
     }
+
+    /// Read a bounded file from the checked-out tree, excluding Git metadata.
+    pub(crate) fn source_file(&self, relative: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+        use std::path::Component;
+        if relative.is_empty()
+            || relative.len() > 1024
+            || relative.chars().any(char::is_control)
+            || !Path::new(relative)
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+        {
+            return Err("recipe must be a relative source-controlled file".into());
+        }
+        let root = self.path().canonicalize()?;
+        let path = self.path().join(relative).canonicalize()?;
+        if !path.starts_with(&root)
+            || !path.is_file()
+            || path
+                .strip_prefix(&root)?
+                .components()
+                .any(|part| part.as_os_str() == ".git")
+        {
+            return Err("recipe escapes the observed source".into());
+        }
+        let mut bytes = Vec::new();
+        std::fs::File::open(path)?
+            .take(65_537)
+            .read_to_end(&mut bytes)?;
+        if bytes.len() > 65_536 {
+            return Err("recipe exceeds size limit".into());
+        }
+        Ok(bytes)
+    }
 }
 
 fn git(
