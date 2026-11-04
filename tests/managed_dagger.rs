@@ -72,7 +72,7 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
             branch: "main".into(),
             credential_env: None,
         },
-        mode: Mode::BuildOnly,
+        mode: Mode::Publish,
         revision: 1,
         recipe: "release.json".into(),
         platform: "linux/amd64".into(),
@@ -119,17 +119,6 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     }
     .connect()
     .unwrap();
-    let published = publisher
-        .publish("tenant", "project", artifact, &spool)
-        .await
-        .unwrap();
-    assert_eq!(
-        publisher
-            .publish("tenant", "project", artifact, &spool)
-            .await
-            .unwrap(),
-        published
-    );
     store
         .finish_build(
             "tenant",
@@ -140,6 +129,20 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
             execution.outcome,
         )
         .unwrap();
+    let published = publisher
+        .publish_build(&store, &spool, "tenant", "project", &build.id)
+        .await
+        .unwrap();
+    assert_eq!(published.artifacts.len(), 1);
+    drop(store);
+    let store = Store::open(root.path().join("releases.db")).unwrap();
+    assert_eq!(
+        publisher
+            .publish_build(&store, &spool, "tenant", "project", &build.id)
+            .await
+            .unwrap(),
+        published
+    );
     assert_eq!(
         project.reconcile(&store).unwrap().unwrap().state,
         State::Succeeded
