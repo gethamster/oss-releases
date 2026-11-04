@@ -15,6 +15,7 @@ mod completion;
 mod observer;
 mod publication;
 mod receiving;
+mod secrets;
 mod source;
 
 #[derive(Args)]
@@ -86,6 +87,10 @@ impl Api {
 
 fn router(api: Api) -> Router {
     Router::new()
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/secrets",
+            axum::routing::post(secrets::resolve),
+        )
         .route("/v1/managed/projects", get(projects))
         .route(
             "/v1/managed/{tenant}/{project}/capabilities",
@@ -569,6 +574,25 @@ mod tests {
                 .unwrap(),
             "null"
         );
+        let secret_url = format!("{builds_url}/{}/secrets", queued.id);
+        let rejected = client
+            .post(&secret_url)
+            .header("authorization", &auth)
+            .header("x-release-claim", uuid::Uuid::nil().to_string())
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(rejected.status(), StatusCode::FORBIDDEN);
+        let allowed = client
+            .post(&secret_url)
+            .header("authorization", &auth)
+            .header("x-release-claim", &claim.token)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(allowed.headers()["cache-control"], "no-store");
+        assert_eq!(allowed.status(), StatusCode::OK);
+        assert_eq!(allowed.text().await.unwrap(), "{}");
         let renew_url = format!("{builds_url}/{}/renew", queued.id);
         let renew = |token: &str| {
             client

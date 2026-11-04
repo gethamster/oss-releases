@@ -476,3 +476,21 @@ the installation's tenant/project/environment. The HTTP server exports request
 method, matched route, response status, and duration through a bounded asynchronous
 queue. It does not export request bodies, credentials, or acceptance keys.
 Export failures are reported on stderr and do not interrupt release operations.
+
+### Managed build secrets
+
+Managed project and build configuration can include `secrets`, a map from names
+to opaque `{ "id": "<UUID>", "revision": 1 }` bindings. Those identities participate
+in the build ID. Values are resolved only for a currently authorized running
+build with a live lease, through `POST .../builds/{id}/secrets` and its
+`x-release-claim` header. The credential broker uses the configured Studio source
+broker origin; neither control records nor ordinary settings responses carry bytes.
+
+A Dagger recipe declares `secret_arguments` (bound name to Dagger argument) and
+`secret_versions_argument` (public binding metadata). The function arguments
+receiving bytes must be Dagger `Secret` values. Use the public versions input in
+secret-dependent work so rotation invalidates cached results; the opt-in
+`release-secrets.json` component recipe demonstrates this. The Linux worker accepts
+values via `--secrets-stdin` and anonymous memory-backed descriptors, keeps logs in
+memory until redaction, and never writes secret input files to its persistent cache.
+Unbound or missing names fail before execution. macOS secret injection is not enabled.

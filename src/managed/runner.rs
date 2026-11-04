@@ -3,6 +3,7 @@ use crate::source::Snapshot;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
+    collections::BTreeMap,
     error::Error,
     fs,
     io::{Read, Seek, SeekFrom},
@@ -116,8 +117,27 @@ impl DaggerRunner {
         if build.state != State::Running {
             return Err("managed build has no active execution".into());
         }
-        if !build.configuration.secrets.is_empty() {
-            return Err("build secrets require an authorized credential binding".into());
+        self.execute_with_secrets(snapshot, build, spool, &BTreeMap::new())
+    }
+
+    /// The trusted controller supplies values in memory, separately from durable inputs.
+    pub fn execute_with_secrets(
+        &self,
+        snapshot: &Snapshot,
+        build: &Build,
+        spool: &ArtifactStore,
+        secrets: &BTreeMap<String, String>,
+    ) -> Result<Execution, Box<dyn Error>> {
+        if build.state != State::Running {
+            return Err("managed build has no active execution".into());
+        }
+        if secrets.keys().ne(build.configuration.secrets.keys())
+            || secrets
+                .values()
+                .any(|value| value.is_empty() || value.contains('\0'))
+            || secrets.values().map(String::len).sum::<usize>() > 65_536
+        {
+            return Err("resolved build secrets differ from their authorized bindings".into());
         }
         let recipe = DaggerRecipe::load(snapshot, build)?;
         let work = tempfile::tempdir()?;
@@ -134,6 +154,7 @@ impl DaggerRunner {
                 work.path(),
                 deadline,
                 spool,
+                secrets,
             )?;
             checks.push(Check {
                 name: name.clone(),
@@ -161,6 +182,7 @@ impl DaggerRunner {
             work.path(),
             deadline,
             spool,
+            secrets,
         )?;
         logs.push(log);
         if !passed {
@@ -229,8 +251,9 @@ impl DaggerRunner {
         home: &Path,
         deadline: Instant,
         spool: &ArtifactStore,
+        secrets: &BTreeMap<String, String>,
     ) -> Result<(bool, Artifact), Box<dyn Error>> {
-        let mut log = tempfile::tempfile()?;
+        let mut log = super::secret_input::log_file(!secrets.is_empty())?;
         let mut command = Command::new(&self.executable);
         command
             .env_clear()
@@ -256,6 +279,23 @@ impl DaggerRunner {
             command
                 .arg(format!("--{argument}"))
                 .arg(serde_json::to_string(&build.configuration.variables)?);
+        }
+        let mut secret_files = Vec::new();
+        for (name, argument) in recipe.secret_arguments() {
+            let file = super::secret_input::input(&secrets[name])?;
+            #[cfg(unix)]
+            {
+                use std::os::fd::AsRawFd;
+                command
+                    .arg(format!("--{argument}"))
+                    .arg(format!("file:///proc/self/fd/{}", file.as_raw_fd()));
+            }
+            secret_files.push(file);
+        }
+        if let Some(argument) = recipe.secret_versions_argument() {
+            command
+                .arg(format!("--{argument}"))
+                .arg(serde_json::to_string(&build.configuration.secrets)?);
         }
         if let Some(output) = output {
             command.args(["export", "--path"]).arg(output);
@@ -288,6 +328,9 @@ impl DaggerRunner {
         log.seek(SeekFrom::Start(0))?;
         let mut bytes = Vec::new();
         log.read_to_end(&mut bytes)?;
+        for secret in secrets.values() {
+            bytes = super::secret_input::redact(&bytes, secret.as_bytes());
+        }
         let artifact = Artifact {
             name: format!("logs/{function}.log"),
             size: bytes.len() as u64,
