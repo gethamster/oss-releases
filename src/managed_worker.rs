@@ -117,6 +117,9 @@ impl Archive {
 impl Execute {
     pub fn run(&self) -> Result<(), Box<dyn Error>> {
         let build: Build = read_json(&self.build)?;
+        // Keep the lock inode for the lifetime of this result directory. Removing it
+        // would allow a retry to lock a new inode while another process still owns it.
+        let _lock = lock_result(&self.result)?;
         let spool = ArtifactStore::open(&self.artifact_spool, 256 * 1024 * 1024)?;
         if self.result.try_exists()? {
             let execution: Execution = read_json(&self.result)?;
@@ -148,5 +151,33 @@ impl Execute {
         };
         println!("{}", serde_json::to_string(&execution)?);
         Ok(())
+    }
+}
+
+fn lock_result(result: &Path) -> Result<fs::File, Box<dyn Error>> {
+    let mut name = result.as_os_str().to_os_string();
+    name.push(".lock");
+    let lock = fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(PathBuf::from(name))?;
+    lock.try_lock()?;
+    Ok(lock)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn execution_retry_cannot_overlap_and_recovers_after_exit() {
+        let root = tempfile::tempdir().unwrap();
+        let result = root.path().join("result.json");
+        let active = lock_result(&result).unwrap();
+        assert!(lock_result(&result).is_err());
+        drop(active);
+        assert!(lock_result(&result).is_ok());
     }
 }
