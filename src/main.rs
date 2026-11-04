@@ -15,6 +15,7 @@ use releases::{
 };
 use tokio::sync::Mutex;
 
+mod managed_worker;
 mod setup_only;
 
 #[derive(Parser)]
@@ -26,6 +27,10 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve,
+    /// Export a retained source revision without repository control files.
+    ManagedArchive(managed_worker::Archive),
+    /// Execute an already-approved source archive inside an isolated worker.
+    ManagedExecute(managed_worker::Execute),
     /// Reconcile one trusted project without enabling legacy delivery or promotion.
     ManagedReconcile {
         #[arg(long)]
@@ -80,6 +85,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Command::NativeExec { request, gate_fd } = &cli.command {
         return releases::native::execute(request, *gate_fd).map_err(Into::into);
+    }
+    if let Command::ManagedArchive(args) = &cli.command {
+        return args.run();
+    }
+    if let Command::ManagedExecute(args) = &cli.command {
+        return args.run();
     }
     if let Command::ManagedReconcile { config, database } = &cli.command {
         let project: releases::managed::Project = serde_json::from_slice(&std::fs::read(config)?)?;
@@ -150,6 +161,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
         Command::ManagedPublish { .. } => {
             unreachable!("managed publication exits before legacy configuration")
+        }
+        Command::ManagedArchive(_) | Command::ManagedExecute(_) => {
+            unreachable!("worker commands exit before legacy configuration")
         }
         Command::Promote { request } => {
             let req = serde_json::from_slice(&std::fs::read(request)?)?;

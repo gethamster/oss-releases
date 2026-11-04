@@ -32,6 +32,7 @@ pub struct Execution {
 impl Execution {
     /// Check a worker response against its requested inputs and retained bytes.
     pub fn verify(&self, build: &Build, spool: &ArtifactStore) -> Result<(), Box<dyn Error>> {
+        build.configuration.validate(&build.source)?;
         if self.build_id != build.id {
             return Err("worker result belongs to another build".into());
         }

@@ -1,0 +1,152 @@
+//! Private command-line boundary between the controller and a build sandbox.
+use clap::Args;
+use releases::{
+    managed::{ArtifactStore, Build, DaggerRunner, Execution, Project},
+    source::Snapshot,
+    store::Store,
+};
+use serde::de::DeserializeOwned;
+use sha2::{Digest, Sha256};
+use std::{
+    error::Error,
+    fs,
+    io::Read,
+    path::{Path, PathBuf},
+    time::Duration,
+};
+
+#[derive(Args)]
+pub struct Archive {
+    #[arg(long)]
+    config: PathBuf,
+    #[arg(long)]
+    database: PathBuf,
+    #[arg(long)]
+    tenant: String,
+    #[arg(long)]
+    project: String,
+    #[arg(long)]
+    build: String,
+    #[arg(long)]
+    output: PathBuf,
+}
+
+#[derive(Args)]
+pub struct Execute {
+    #[arg(long)]
+    build: PathBuf,
+    #[arg(long)]
+    source_archive: PathBuf,
+    #[arg(long)]
+    artifact_spool: PathBuf,
+    #[arg(long)]
+    dagger: PathBuf,
+    #[arg(long)]
+    engine: String,
+    #[arg(long)]
+    result: PathBuf,
+    #[arg(long,default_value_t=900,value_parser=clap::value_parser!(u64).range(1..=3540))]
+    timeout_seconds: u64,
+}
+
+fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
+    let mut data = Vec::new();
+    fs::File::open(path)?
+        .take(8 * 1024 * 1024 + 1)
+        .read_to_end(&mut data)?;
+    if data.len() > 8 * 1024 * 1024 {
+        return Err("worker control file exceeds its limit".into());
+    }
+    Ok(serde_json::from_slice(&data)?)
+}
+
+fn stage(path: &Path) -> Result<tempfile::NamedTempFile, Box<dyn Error>> {
+    let parent = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(tempfile::NamedTempFile::new_in(parent)?)
+}
+
+impl Archive {
+    pub fn run(&self) -> Result<(), Box<dyn Error>> {
+        let project: Project = read_json(&self.config)?;
+        let store = Store::open(&self.database)?;
+        let build = store
+            .find_build(&self.tenant, &self.project, &self.build)?
+            .ok_or("build not found in project")?;
+        if project.source.tenant_id != build.source.tenant_id
+            || project.source.project_id != build.source.project_id
+            || project.source.repository_id != build.source.repository_id
+            || format!("refs/heads/{}", project.source.branch) != build.source.branch_ref
+        {
+            return Err("source configuration differs from the queued build".into());
+        }
+        if self.output.try_exists()? {
+            Snapshot::from_archive(build.source.clone(), fs::File::open(&self.output)?)?;
+        } else {
+            let snapshot = project.source.checkout(&build.source)?;
+            let mut output = stage(&self.output)?;
+            snapshot.archive(output.as_file_mut())?;
+            output.as_file().sync_all()?;
+            if let Err(error) = output.persist_noclobber(&self.output) {
+                if error.error.kind() != std::io::ErrorKind::AlreadyExists {
+                    return Err(error.error.into());
+                }
+                Snapshot::from_archive(build.source.clone(), fs::File::open(&self.output)?)?;
+            }
+        }
+        let mut input = fs::File::open(&self.output)?;
+        let mut hash = Sha256::new();
+        let mut buffer = [0; 65536];
+        loop {
+            let n = input.read(&mut buffer)?;
+            if n == 0 {
+                break;
+            }
+            hash.update(&buffer[..n]);
+        }
+        println!(
+            "{}",
+            serde_json::json!({"buildId":build.id,"sha256":hex::encode(hash.finalize()),"bytes":input.metadata()?.len()})
+        );
+        Ok(())
+    }
+}
+
+impl Execute {
+    pub fn run(&self) -> Result<(), Box<dyn Error>> {
+        let build: Build = read_json(&self.build)?;
+        let spool = ArtifactStore::open(&self.artifact_spool, 256 * 1024 * 1024)?;
+        if self.result.try_exists()? {
+            let execution: Execution = read_json(&self.result)?;
+            execution.verify(&build, &spool)?;
+            println!("{}", serde_json::to_string(&execution)?);
+            return Ok(());
+        }
+        let snapshot =
+            Snapshot::from_archive(build.source.clone(), fs::File::open(&self.source_archive)?)?;
+        let runner = DaggerRunner::new(
+            self.dagger.clone(),
+            self.engine.clone(),
+            Duration::from_secs(self.timeout_seconds),
+            256 * 1024 * 1024,
+        )?;
+        let execution = runner.execute(&snapshot, &build, &spool)?;
+        execution.verify(&build, &spool)?;
+        let mut output = stage(&self.result)?;
+        serde_json::to_writer(output.as_file_mut(), &execution)?;
+        output.as_file().sync_all()?;
+        let execution = match output.persist_noclobber(&self.result) {
+            Ok(_) => execution,
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                let prior: Execution = read_json(&self.result)?;
+                prior.verify(&build, &spool)?;
+                prior
+            }
+            Err(error) => return Err(error.error.into()),
+        };
+        println!("{}", serde_json::to_string(&execution)?);
+        Ok(())
+    }
+}
