@@ -65,6 +65,11 @@ required checks:
 ```
 
 Omitting `mode`, or selecting `disabled`, performs no source read or dispatch.
+Reconciliation retains the project configuration in the release database.
+Increase `revision` whenever settings change, including when disabling releases.
+Reusing a revision requires identical settings; stale processes cannot restore
+an older enabled configuration. Dispatch checks the durable settings inside its
+claim transaction, so disabling a project also blocks already-queued work.
 For an Our Git source, use `provider: "our_git"` and its configured remote.
 Keep credentials in the authorized process environment, never in the URL or
 configuration file. The source reader consumes `credential_env`; it does not

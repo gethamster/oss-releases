@@ -79,6 +79,7 @@ fn managed_cli_reconciles_merged_source_without_legacy_service_configuration() {
     );
     let mut disabled = project;
     disabled["mode"] = serde_json::json!("disabled");
+    disabled["revision"] = serde_json::json!(2);
     disabled["source"]["remote"] = serde_json::json!("/does-not-exist");
     let disabled: releases::managed::Project = serde_json::from_value(disabled).unwrap();
     assert!(
