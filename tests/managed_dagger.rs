@@ -76,20 +76,48 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     };
     let store = Store::open(root.path().join("releases.db")).unwrap();
     let build = project.reconcile(&store).unwrap().unwrap();
-    let claim = store
-        .claim_build(
-            "tenant",
-            "project",
-            &build.id,
-            "fixture-worker",
-            chrono::Utc::now().timestamp(),
-            300,
-        )
-        .unwrap()
-        .unwrap();
     let project_file = root.path().join("project.json");
     let archive = root.path().join("source.tar");
     std::fs::write(&project_file, serde_json::to_vec(&project).unwrap()).unwrap();
+    let claim_file = root.path().join("claim.json");
+    let claim_command = || {
+        Command::new(env!("CARGO_BIN_EXE_releases"))
+            .args([
+                "managed-claim",
+                "--build",
+                &build.id,
+                "--worker",
+                "fixture-worker",
+                "--config",
+            ])
+            .arg(&project_file)
+            .arg("--database")
+            .arg(root.path().join("releases.db"))
+            .arg("--output")
+            .arg(&claim_file)
+            .output()
+            .unwrap()
+    };
+    let response = claim_command();
+    assert!(
+        response.status.success(),
+        "{}",
+        String::from_utf8_lossy(&response.stderr)
+    );
+    let claim: releases::managed::Claim =
+        serde_json::from_slice(&std::fs::read(&claim_file).unwrap()).unwrap();
+    assert_eq!(
+        serde_json::from_slice::<releases::managed::Build>(&response.stdout).unwrap(),
+        claim.build
+    );
+    assert!(!String::from_utf8_lossy(&response.stdout).contains(&claim.token));
+    let replay = claim_command();
+    assert!(
+        replay.status.success(),
+        "{}",
+        String::from_utf8_lossy(&replay.stderr)
+    );
+    assert_eq!(replay.stdout, response.stdout);
     let archived = Command::new(env!("CARGO_BIN_EXE_releases"))
         .arg("managed-archive")
         .arg("--config")
@@ -184,7 +212,24 @@ async fn merged_source_runs_checks_exports_bytes_and_records_completion() {
     };
     let config = root.path().join("destination.json");
     std::fs::write(&config, serde_json::to_vec(&destination).unwrap()).unwrap();
-    let receipt = store.finish_execution(&claim, execution, &spool).unwrap();
+    let completed = Command::new(env!("CARGO_BIN_EXE_releases"))
+        .arg("managed-complete")
+        .arg("--database")
+        .arg(root.path().join("releases.db"))
+        .arg("--claim")
+        .arg(&claim_file)
+        .arg("--result")
+        .arg(&result)
+        .arg("--artifact-spool")
+        .arg(root.path().join("artifacts"))
+        .output()
+        .unwrap();
+    assert!(
+        completed.status.success(),
+        "{}",
+        String::from_utf8_lossy(&completed.stderr)
+    );
+    let receipt: releases::managed::Receipt = serde_json::from_slice(&completed.stdout).unwrap();
     assert_eq!(receipt.logs.len(), 2);
     let response = Command::new(env!("CARGO_BIN_EXE_releases"))
         .args([

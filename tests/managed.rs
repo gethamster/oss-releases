@@ -32,6 +32,73 @@ fn configuration() -> Configuration {
 }
 
 #[test]
+fn controller_claims_obey_configuration_and_recover_saved_handoffs() {
+    use std::{os::unix::fs::PermissionsExt, process::Command};
+    let directory = tempfile::tempdir().unwrap();
+    let database = directory.path().join("release.db");
+    let store = Store::open(&database).unwrap();
+    let source_id = store.record_source(&source()).unwrap();
+    let build = store
+        .enqueue_build("tenant", "project", &source_id, configuration())
+        .unwrap();
+    let config = directory.path().join("project.json");
+    let claim = directory.path().join("claim.json");
+    let mut project = serde_json::json!({
+        "source": {"provider":"our_git", "tenant_id":"tenant", "project_id":"project", "repository_id":"repo", "remote":"/unused", "branch":"main", "credential_env":null},
+        "mode":"disabled", "revision":1, "recipe":"ci/dagger.json", "platform":"linux/amd64", "required_checks":["test"]
+    });
+    let run = |output: &std::path::Path| {
+        Command::new(env!("CARGO_BIN_EXE_releases"))
+            .args([
+                "managed-claim",
+                "--build",
+                &build.id,
+                "--worker",
+                "worker",
+                "--config",
+            ])
+            .arg(&config)
+            .arg("--database")
+            .arg(&database)
+            .arg("--output")
+            .arg(output)
+            .output()
+            .unwrap()
+    };
+    std::fs::write(&config, serde_json::to_vec(&project).unwrap()).unwrap();
+    let disabled = run(&claim);
+    assert!(disabled.status.success());
+    assert_eq!(disabled.stdout, b"null\n");
+    assert!(!claim.exists());
+    project["mode"] = "build_only".into();
+    project["revision"] = 2.into();
+    std::fs::write(&config, serde_json::to_vec(&project).unwrap()).unwrap();
+    assert!(!run(&claim).status.success());
+    assert!(!claim.exists());
+    project["revision"] = 1.into();
+    std::fs::write(&config, serde_json::to_vec(&project).unwrap()).unwrap();
+    let first = run(&claim);
+    assert!(
+        first.status.success(),
+        "{}",
+        String::from_utf8_lossy(&first.stderr)
+    );
+    assert_eq!(
+        std::fs::metadata(&claim).unwrap().permissions().mode() & 0o777,
+        0o600
+    );
+    let saved: releases::managed::Claim =
+        serde_json::from_slice(&std::fs::read(&claim).unwrap()).unwrap();
+    assert!(!String::from_utf8_lossy(&first.stdout).contains(&saved.token));
+    let replay = run(&claim);
+    assert!(replay.status.success());
+    assert_eq!(replay.stdout, first.stdout);
+    let other = run(&directory.path().join("other.json"));
+    assert!(other.status.success());
+    assert_eq!(other.stdout, b"null\n");
+}
+
+#[test]
 fn builds_are_opt_in_scoped_deduplicated_and_durable() {
     let directory = tempfile::tempdir().unwrap();
     let path = directory.path().join("release.db");
