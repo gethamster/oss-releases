@@ -13,6 +13,8 @@ use std::{
 mod secret_input;
 mod secrets;
 pub use secrets::{Bindings, SecretBinding};
+mod actions;
+pub use actions::{Action, ActionClaim, ActionState, Phase};
 mod leases;
 pub use leases::Claim;
 mod results;
@@ -156,7 +158,10 @@ pub struct Build {
 
 pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS managed_projects (
+        "CREATE TABLE IF NOT EXISTS managed_actions(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,project_id TEXT NOT NULL,record_json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS managed_action_leases(action_id TEXT PRIMARY KEY REFERENCES managed_actions(id),worker TEXT NOT NULL,token TEXT NOT NULL,expires_at INTEGER NOT NULL);
+    CREATE TABLE IF NOT EXISTS managed_action_attempts(action_id TEXT NOT NULL REFERENCES managed_actions(id),attempt INTEGER NOT NULL,record_json TEXT NOT NULL,PRIMARY KEY(action_id,attempt));
+    CREATE TABLE IF NOT EXISTS managed_projects (
         tenant_id TEXT NOT NULL,
         project_id TEXT NOT NULL,
         revision INTEGER NOT NULL,

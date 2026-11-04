@@ -63,7 +63,9 @@ impl Store {
         let Some(configuration) = self.managed_project(tenant, project)? else {
             return Ok(Vec::new());
         };
-        if !matches!(configuration.mode, Mode::Publish | Mode::Deploy) {
+        if !matches!(configuration.mode, Mode::Publish | Mode::Deploy)
+            || configuration.publication.is_some()
+        {
             return Ok(Vec::new());
         }
         let mut statement = self.conn.prepare(

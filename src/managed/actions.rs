@@ -1,0 +1,323 @@
+//! Durable, fenced post-build steps consume retained artifacts, never rebuild them.
+use super::{Artifact, Build, Mode, State};
+use crate::store::Store;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::error::Error;
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Phase {
+    Publication,
+    Deployment,
+}
+impl Phase {
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Publication => "publication",
+            Self::Deployment => "deployment",
+        }
+    }
+    pub fn bindings(self, build: &Build) -> Option<&super::Bindings> {
+        match self {
+            Self::Publication => build.configuration.publication.as_ref(),
+            Self::Deployment => build.configuration.deployment.as_ref(),
+        }
+    }
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ActionState {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+}
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Action {
+    pub id: String,
+    pub build_id: String,
+    pub phase: Phase,
+    pub attempt: u32,
+    pub state: ActionState,
+    pub logs: Vec<Artifact>,
+    pub failure_code: Option<String>,
+}
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct ActionClaim {
+    pub action: Action,
+    pub build: Build,
+    pub token: String,
+    pub expires_at: i64,
+}
+impl Action {
+    pub fn identity(build: &str, phase: Phase) -> String {
+        hex::encode(Sha256::digest(format!(
+            "managed-action-v1\0{build}\0{}",
+            phase.name()
+        )))
+    }
+}
+impl Store {
+    pub fn find_action(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+    ) -> Result<Option<Action>, Box<dyn Error>> {
+        let json: Option<String> = self.conn.query_row("SELECT record_json FROM managed_actions WHERE id=?1 AND tenant_id=?2 AND project_id=?3",params![id,tenant,project],|row|row.get(0)).optional()?;
+        json.map(|value| serde_json::from_str(&value).map_err(Into::into))
+            .transpose()
+    }
+    pub fn build_actions(
+        &self,
+        tenant: &str,
+        project: &str,
+        build: &str,
+    ) -> Result<Vec<Action>, Box<dyn Error>> {
+        let mut query=self.conn.prepare("SELECT record_json FROM managed_actions WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.build_id')=?3 ORDER BY rowid")?;
+        query
+            .query_map(params![tenant, project, build], |row| {
+                row.get::<_, String>(0)
+            })?
+            .map(|row| Ok(serde_json::from_str(&row?)?))
+            .collect()
+    }
+    fn action_eligible(
+        &self,
+        tenant: &str,
+        project: &str,
+        action: &Action,
+    ) -> Result<Option<Build>, Box<dyn Error>> {
+        let Some(build) = self.find_build(tenant, project, &action.build_id)? else {
+            return Ok(None);
+        };
+        let Some(config) = self.managed_project(tenant, project)? else {
+            return Ok(None);
+        };
+        if build.state != State::Succeeded
+            || !config.accepts_build(&build)
+            || action.phase.bindings(&build).is_none()
+        {
+            return Ok(None);
+        }
+        let ready = match action.phase {
+            Phase::Publication => matches!(config.mode, Mode::Publish | Mode::Deploy),
+            Phase::Deployment => {
+                config.mode == Mode::Deploy
+                    && if config.publication.is_some() {
+                        self.find_action(
+                            tenant,
+                            project,
+                            &Action::identity(&build.id, Phase::Publication),
+                        )?
+                        .is_some_and(|a| a.state == ActionState::Succeeded)
+                    } else {
+                        self.build_publications(tenant, project, &build.id)?
+                            .iter()
+                            .any(|p| p.state == super::PublicationState::Succeeded)
+                    }
+            }
+        };
+        Ok(ready.then_some(build))
+    }
+    pub fn pending_actions(
+        &self,
+        tenant: &str,
+        project: &str,
+        limit: u32,
+    ) -> Result<Vec<Action>, Box<dyn Error>> {
+        if !(1..=100).contains(&limit) {
+            return Err("invalid action page limit".into());
+        }
+        let Some(config) = self.managed_project(tenant, project)? else {
+            return Ok(vec![]);
+        };
+        if !matches!(config.mode, Mode::Publish | Mode::Deploy) {
+            return Ok(vec![]);
+        }
+        let mut query=self.conn.prepare("SELECT record_json FROM managed_builds WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.state')='succeeded' AND json_extract(record_json,'$.configuration.revision')=?3 ORDER BY rowid")?;
+        let builds = query
+            .query_map(params![tenant, project, config.revision], |row| {
+                row.get::<_, String>(0)
+            })?
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut result = vec![];
+        for value in builds {
+            let build: Build = serde_json::from_str(&value)?;
+            for phase in [Phase::Publication, Phase::Deployment] {
+                let action = Action {
+                    id: Action::identity(&build.id, phase),
+                    build_id: build.id.clone(),
+                    phase,
+                    attempt: 0,
+                    state: ActionState::Queued,
+                    logs: vec![],
+                    failure_code: None,
+                };
+                if self.action_eligible(tenant, project, &action)?.is_none() {
+                    continue;
+                }
+                self.conn.execute("INSERT INTO managed_actions(id,tenant_id,project_id,record_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",params![action.id,tenant,project,serde_json::to_string(&action)?])?;
+                let current = self
+                    .find_action(tenant, project, &action.id)?
+                    .ok_or("action disappeared")?;
+                if current.state != ActionState::Succeeded {
+                    result.push(current);
+                }
+                if result.len() >= limit as usize {
+                    return Ok(result);
+                }
+            }
+        }
+        Ok(result)
+    }
+    pub fn claim_action(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        worker: &str,
+        now: i64,
+        seconds: i64,
+    ) -> Result<Option<ActionClaim>, Box<dyn Error>> {
+        if worker.is_empty() || worker.len() > 256 || now < 0 || !(1..=3600).contains(&seconds) {
+            return Err("invalid action claim".into());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let Some(mut action) = self.find_action(tenant, project, id)? else {
+            return Ok(None);
+        };
+        let Some(build) = self.action_eligible(tenant, project, &action)? else {
+            return Ok(None);
+        };
+        if action.state == ActionState::Succeeded {
+            return Ok(None);
+        }
+        let prior: Option<(String, String, i64)> = tx
+            .query_row(
+                "SELECT worker,token,expires_at FROM managed_action_leases WHERE action_id=?1",
+                [id],
+                |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
+            )
+            .optional()?;
+        if let Some((owner, token, expires_at)) = prior
+            && expires_at > now
+        {
+            return Ok((owner == worker).then_some(ActionClaim {
+                action,
+                build,
+                token,
+                expires_at,
+            }));
+        }
+        if action.state != ActionState::Running {
+            action.attempt = action
+                .attempt
+                .checked_add(1)
+                .ok_or("action attempt overflow")?;
+        }
+        action.state = ActionState::Running;
+        action.logs.clear();
+        action.failure_code = None;
+        let token = uuid::Uuid::new_v4().to_string();
+        let expires_at = now.checked_add(seconds).ok_or("action lease overflow")?;
+        tx.execute("INSERT INTO managed_action_leases(action_id,worker,token,expires_at) VALUES(?1,?2,?3,?4) ON CONFLICT(action_id) DO UPDATE SET worker=excluded.worker,token=excluded.token,expires_at=excluded.expires_at",params![id,worker,token,expires_at])?;
+        tx.execute(
+            "UPDATE managed_actions SET record_json=?2 WHERE id=?1",
+            params![id, serde_json::to_string(&action)?],
+        )?;
+        tx.commit()?;
+        Ok(Some(ActionClaim {
+            action,
+            build,
+            token,
+            expires_at,
+        }))
+    }
+    pub fn has_live_action_claim(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        now: i64,
+    ) -> Result<bool, Box<dyn Error>> {
+        let Some(action) = self.find_action(tenant, project, id)? else {
+            return Ok(false);
+        };
+        if action.state != ActionState::Running
+            || self.action_eligible(tenant, project, &action)?.is_none()
+        {
+            return Ok(false);
+        }
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM managed_action_leases WHERE action_id=?1 AND token=?2 AND expires_at>?3)",params![id,token,now],|row|row.get(0))?)
+    }
+    pub fn renew_action(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        now: i64,
+        seconds: i64,
+    ) -> Result<(), Box<dyn Error>> {
+        if !(1..=3600).contains(&seconds)
+            || !self.has_live_action_claim(tenant, project, id, token, now)?
+        {
+            return Err("action lease is not active".into());
+        }
+        self.conn.execute("UPDATE managed_action_leases SET expires_at=MAX(expires_at,?3) WHERE action_id=?1 AND token=?2",params![id,token,now.checked_add(seconds).ok_or("action lease overflow")?])?;
+        Ok(())
+    }
+    pub fn complete_action(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        now: i64,
+        result: &Action,
+    ) -> Result<Action, Box<dyn Error>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let current = self
+            .find_action(tenant, project, id)?
+            .ok_or("action missing")?;
+        if current == *result
+            && matches!(current.state, ActionState::Succeeded | ActionState::Failed)
+        {
+            return Ok(current);
+        }
+        if !self.has_live_action_claim(tenant, project, id, token, now)?
+            || result.id != id
+            || result.build_id != current.build_id
+            || result.phase != current.phase
+            || result.attempt != current.attempt
+            || !matches!(result.state, ActionState::Succeeded | ActionState::Failed)
+            || result.logs.len() != 1
+            || result.logs[0].size > 4 * 1024 * 1024
+            || (result.state == ActionState::Succeeded) != result.failure_code.is_none()
+            || result
+                .failure_code
+                .as_ref()
+                .is_some_and(|code| code != "execution_failed")
+        {
+            return Err("invalid action result or stale lease".into());
+        }
+        let json = serde_json::to_string(result)?;
+        tx.execute(
+            "INSERT INTO managed_action_attempts(action_id,attempt,record_json) VALUES(?1,?2,?3)",
+            params![id, result.attempt, json],
+        )?;
+        tx.execute(
+            "UPDATE managed_actions SET record_json=?2 WHERE id=?1",
+            params![id, json],
+        )?;
+        tx.execute("DELETE FROM managed_action_leases WHERE action_id=?1", [id])?;
+        tx.commit()?;
+        Ok(result.clone())
+    }
+}
