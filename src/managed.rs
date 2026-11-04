@@ -1,0 +1,155 @@
+//! Optional managed builds consume retained merged-source observations.
+//! Existing delivery and promotion paths never opt into this configuration.
+use crate::{source::MergedRevision, store::Store};
+use rusqlite::{Connection, OptionalExtension, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    error::Error,
+    path::{Component, Path},
+};
+
+#[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    #[default]
+    Disabled,
+    BuildOnly,
+    Publish,
+    Deploy,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Configuration {
+    #[serde(default)]
+    pub mode: Mode,
+    pub revision: u64,
+    pub repository_id: String,
+    pub branch: String,
+    pub recipe: String,
+    pub recipe_sha256: String,
+    pub platform: String,
+    pub required_checks: Vec<String>,
+}
+
+impl Configuration {
+    fn validate(&self, source: &MergedRevision) -> Result<(), Box<dyn Error>> {
+        source.validate()?;
+        let path = Path::new(&self.recipe);
+        if self.mode == Mode::Disabled {
+            return Err("managed releases are disabled".into());
+        }
+        if self.revision == 0
+            || self.repository_id != source.repository_id
+            || format!("refs/heads/{}", self.branch) != source.branch_ref
+            || self.recipe.is_empty()
+            || path.is_absolute()
+            || path
+                .components()
+                .any(|p| !matches!(p, Component::Normal(_)))
+            || self.recipe_sha256.len() != 64
+            || !self.recipe_sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            || self.platform.is_empty()
+            || self.platform.len() > 64
+            || !self
+                .platform
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b))
+            || self.required_checks.is_empty()
+            || self.required_checks.len() > 64
+            || self.required_checks.iter().any(|name| {
+                name.is_empty() || name.len() > 256 || name.chars().any(char::is_control)
+            })
+        {
+            return Err("invalid managed build configuration or source binding".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum State {
+    Queued,
+    Running,
+    Succeeded,
+    Failed,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Build {
+    pub schema_version: u32,
+    pub id: String,
+    pub source_id: String,
+    pub source: MergedRevision,
+    pub configuration: Configuration,
+    pub state: State,
+}
+
+pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
+    connection.execute_batch(
+        "CREATE TABLE IF NOT EXISTS managed_builds (
+        id TEXT PRIMARY KEY,
+        tenant_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        record_json TEXT NOT NULL
+    );",
+    )?;
+    Ok(())
+}
+
+impl Store {
+    /// The caller supplies trusted project configuration; a request cannot
+    /// substitute an unobserved revision or a source in another project.
+    pub fn enqueue_build(
+        &self,
+        tenant: &str,
+        project: &str,
+        source_id: &str,
+        configuration: Configuration,
+    ) -> Result<Build, Box<dyn Error>> {
+        let source = self
+            .find_source(tenant, project, source_id)?
+            .ok_or("merged source was not observed in this project")?;
+        configuration.validate(&source)?;
+        let id = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            source_id,
+            &configuration,
+        ))?));
+        let build = Build {
+            schema_version: 1,
+            id: id.clone(),
+            source_id: source_id.into(),
+            source,
+            configuration,
+            state: State::Queued,
+        };
+        self.conn.execute(
+            "INSERT INTO managed_builds(id,tenant_id,project_id,record_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",
+            params![id,tenant,project,serde_json::to_string(&build)?],
+        )?;
+        let recorded = self
+            .find_build(tenant, project, &id)?
+            .ok_or("managed build was not retained")?;
+        if recorded.source != build.source || recorded.configuration != build.configuration {
+            return Err("managed build identity conflicts with its recorded inputs".into());
+        }
+        Ok(recorded)
+    }
+
+    pub fn find_build(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+    ) -> Result<Option<Build>, Box<dyn Error>> {
+        let json: Option<String> = self.conn.query_row(
+            "SELECT record_json FROM managed_builds WHERE id=?1 AND tenant_id=?2 AND project_id=?3",
+            params![id,tenant,project], |row| row.get(0),
+        ).optional()?;
+        json.map(|json| serde_json::from_str(&json).map_err(Into::into))
+            .transpose()
+    }
+}
