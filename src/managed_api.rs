@@ -115,6 +115,8 @@ async fn reconcile(
 struct Page {
     #[serde(default = "default_limit")]
     limit: u32,
+    #[serde(default)]
+    pending: bool,
 }
 
 fn default_limit() -> u32 {
@@ -132,6 +134,12 @@ async fn builds(
         return Err(StatusCode::BAD_REQUEST);
     }
     let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if page.pending {
+        return store
+            .pending_builds(&scope.0, &scope.1, page.limit)
+            .map(Json)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    }
     Ok(Json(
         store
             .recent_builds(&scope.0, &scope.1, page.limit)
