@@ -205,6 +205,14 @@ An expired or replaced claim returns 409; a byte mismatch returns 422. Repeating
 a valid transfer reuses the retained bytes. Uploading bytes does not complete a
 build or make unverified output downloadable.
 
+After transferring every referenced artifact and log, send the worker's
+`result.json` to `POST .../builds/{id}/complete` with the same service bearer and
+`x-release-claim`. The service verifies the build identity, required checks and
+retained bytes before recording the result. A replay returns the original
+receipt; an invalid result or stale fence returns 409. Execution reports are
+limited to 65 logs of at most 4 MiB each and 256 MiB of output artifacts.
+Publication remains a separate operation and reuses these retained bytes.
+
 ### Managed artifact publication
 
 Publish a completed managed build separately from execution:
