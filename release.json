@@ -1,1 +1,1 @@
-{"schema_version":1,"module":".","build":"build","checks":{"test":"test"}}
+{"schema_version":1,"module":".","build":"build","checks":{"test":"test"},"variables_argument":"variables"}

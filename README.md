@@ -160,6 +160,20 @@ GitHub App token. That token stays in control-service memory. Redirects are
 rejected, and workers receive only the approved source archive. Configure one
 credential mechanism per source.
 
+Plain build values can be frozen in project configuration with `environment`
+(a named environment, or an empty string for defaults) and `variables` (a JSON
+object of uppercase names and string values, at most 32 KiB). Both participate
+in build identity and claim admission. Empty defaults preserve existing build
+identities. These fields are for plain values; credentials use the broker.
+
+A recipe opts in by declaring `"variables_argument": "variables"`. Every build
+and check function then accepts that string argument, whose value is one JSON
+object. The runner passes it directly to Dagger without shell interpolation.
+Recipes decide which container settings use those values. A recipe without an
+argument declaration rejects a nonempty snapshot instead of silently ignoring it.
+The component's own recipe accepts build variables and protects its cache and
+execution paths from being overridden.
+
 GitHub sources also require read access to pull requests. GitHub must confirm
 that the exact branch commit is a completed PR merge into that same repository
 and branch. Open PRs, test merge commits, and direct branch pushes do not qualify.

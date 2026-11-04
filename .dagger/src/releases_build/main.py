@@ -1,4 +1,5 @@
 """Build and verify the release service with a project-local Rust cache."""
+import json
 from typing import Annotated
 
 import dagger
@@ -9,8 +10,9 @@ RUST = "rust@sha256:82150a52ec202c1b14d7817e14516c392bb7f5cfebd88f1ed531cb37ebd3
 
 @object_type
 class ReleasesBuild:
-    def container(self, platform: str, source: dagger.Directory) -> dagger.Container:
-        return (
+    def container(self, platform: str, source: dagger.Directory, variables: str) -> dagger.Container:
+        values = json.loads(variables)
+        container = (
             dag.container(platform=dagger.Platform(platform))
             .from_(RUST)
             .with_exec(["sh", "-ec", "apt-get update && apt-get install -y --no-install-recommends lsof && rm -rf /var/lib/apt/lists/*"])
@@ -24,14 +26,19 @@ class ReleasesBuild:
             .with_directory("/source", source, exclude=["target", ".git"])
             .with_workdir("/source")
         )
+        for name, value in values.items():
+            if name in {"CARGO_TARGET_DIR", "CARGO_HOME", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "PATH", "HOME"}:
+                raise ValueError("Build variable conflicts with the recipe's execution settings")
+            container = container.with_env_variable(name, value)
+        return container
 
     @function
-    async def test(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")]) -> str:
-        return await self.container(platform, source).with_exec(["cargo", "test", "--locked"]).stdout()
+    async def test(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> str:
+        return await self.container(platform, source, variables).with_exec(["cargo", "test", "--locked"]).stdout()
 
     @function
-    def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")]) -> dagger.Directory:
-        compiled = self.container(platform, source).with_exec([
+    def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> dagger.Directory:
+        compiled = self.container(platform, source, variables).with_exec([
             "sh", "-ec", "cargo build --locked && mkdir -p /output && cp /target/debug/releases /output/releases"
         ])
         return compiled.directory("/output")
