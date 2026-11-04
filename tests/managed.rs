@@ -529,10 +529,21 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
     let source_id = store.record_source(&source()).unwrap();
     let mut config = configuration();
     config.mode = Mode::Publish;
+    let mut project: releases::managed::Project = serde_json::from_value(serde_json::json!({
+        "source": {"provider":"our_git", "tenant_id":"tenant", "project_id":"project", "repository_id":"repo", "remote":"/unused", "branch":"main", "credential_env":null},
+        "mode":"publish", "revision":1, "recipe":"ci/dagger.json", "platform":"linux/amd64", "required_checks":["test"]
+    })).unwrap();
+    store.configure_project(&project).unwrap();
     let build = store
         .enqueue_build("tenant", "project", &source_id, config)
         .unwrap();
     let destination = "d".repeat(64);
+    assert!(
+        store
+            .pending_publications("tenant", "project", &destination, 1)
+            .unwrap()
+            .is_empty()
+    );
     assert!(
         store
             .begin_publication("tenant", "project", &build.id, &destination)
@@ -567,6 +578,19 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
     let pending = store
         .begin_publication("tenant", "project", &build.id, &destination)
         .unwrap();
+    assert_eq!(
+        store
+            .pending_publications("tenant", "project", &destination, 1)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(
+        store
+            .pending_publications("other", "project", &destination, 1)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(pending.state, PublicationState::Pending);
     assert!(
         store
@@ -586,6 +610,13 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
     );
     drop(store);
     let store = Store::open(path).unwrap();
+    assert_eq!(
+        store
+            .pending_publications("tenant", "project", &destination, 1)
+            .unwrap()
+            .len(),
+        1
+    );
     let retry = store
         .begin_publication("tenant", "project", &build.id, &destination)
         .unwrap();
@@ -596,7 +627,7 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
             .is_err()
     );
     let uploaded = PublishedArtifact {
-        destination_id: destination,
+        destination_id: destination.clone(),
         key: "immutable/app".into(),
         sha256: artifact.sha256,
         size: 42,
@@ -607,6 +638,28 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
         .complete_publication("tenant", "project", &retry.id, vec![uploaded.clone()])
         .unwrap();
     assert_eq!(done.state, PublicationState::Succeeded);
+    assert!(
+        store
+            .pending_publications("tenant", "project", &destination, 1)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .pending_publications("tenant", "project", &"f".repeat(64), 1)
+            .unwrap()
+            .len(),
+        1
+    );
+    project.mode = Mode::Disabled;
+    project.revision = 2;
+    store.configure_project(&project).unwrap();
+    assert!(
+        store
+            .pending_publications("tenant", "project", &"f".repeat(64), 1)
+            .unwrap()
+            .is_empty()
+    );
     assert_eq!(
         store
             .complete_publication("tenant", "project", &retry.id, vec![uploaded])
