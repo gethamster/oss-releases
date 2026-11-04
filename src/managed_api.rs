@@ -11,6 +11,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
 mod artifacts;
 mod claims;
+mod completion;
 mod observer;
 mod receiving;
 mod source;
@@ -76,6 +77,10 @@ fn router(api: Api) -> Router {
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/renew",
             axum::routing::post(claims::renew),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/complete",
+            axum::routing::post(completion::complete).layer(DefaultBodyLimit::max(8 * 1024 * 1024)),
         )
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/artifacts/{digest}",
@@ -500,24 +505,62 @@ mod tests {
             StatusCode::NO_CONTENT
         );
         let file = spool.verify("tenant", "project", &artifact).unwrap();
-        let now = chrono::Utc::now().timestamp();
-        store
-            .finish_build(
-                "tenant",
-                "project",
-                &queued.id,
-                &claim.token,
-                now,
-                releases::managed::Outcome::Succeeded {
-                    checks: vec![releases::managed::Check {
-                        name: "test".into(),
-                        passed: true,
-                        evidence_sha256: "d".repeat(64),
-                    }],
-                    artifacts: vec![artifact.clone()],
-                },
-            )
-            .unwrap();
+        let mut log = artifact.clone();
+        log.name = "logs/test.log".into();
+        let execution = releases::managed::Execution {
+            build_id: queued.id.clone(),
+            outcome: releases::managed::Outcome::Succeeded {
+                checks: vec![releases::managed::Check {
+                    name: "test".into(),
+                    passed: true,
+                    evidence_sha256: artifact.sha256.clone(),
+                }],
+                artifacts: vec![artifact.clone()],
+            },
+            logs: vec![log.clone()],
+        };
+        let complete_url = format!("{builds_url}/{}/complete", queued.id);
+        let complete = |execution: &releases::managed::Execution, token: &str| {
+            client
+                .post(&complete_url)
+                .header("authorization", &auth)
+                .header("x-release-claim", token)
+                .header("content-type", "application/json")
+                .body(serde_json::to_vec(execution).unwrap())
+                .send()
+        };
+        let mut invalid = execution.clone();
+        invalid.logs.clear();
+        assert_eq!(
+            complete(&invalid, &claim.token).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        invalid.logs = vec![log; 66];
+        assert_eq!(
+            complete(&invalid, &claim.token).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(
+            complete(&execution, &uuid::Uuid::nil().to_string())
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::CONFLICT
+        );
+        let response = complete(&execution, &claim.token).await.unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let receipt: releases::managed::Receipt =
+            serde_json::from_str(&response.text().await.unwrap()).unwrap();
+        let replay: releases::managed::Receipt = serde_json::from_str(
+            &complete(&execution, &claim.token)
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+        )
+        .unwrap();
+        assert_eq!(replay, receipt);
         assert_eq!(
             client.get(&download).send().await.unwrap().status(),
             StatusCode::UNAUTHORIZED

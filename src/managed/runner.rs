@@ -37,12 +37,29 @@ impl Execution {
             return Err("worker result belongs to another build".into());
         }
         self.outcome.validate(build)?;
+        if self.logs.len() > 65
+            || self.logs.iter().any(|log| {
+                log.name.is_empty()
+                    || log.name.len() > 1024
+                    || log.name.chars().any(char::is_control)
+                    || log.size > 4 * 1024 * 1024
+            })
+        {
+            return Err("worker logs exceed the execution allowance".into());
+        }
         let mut artifacts = self.logs.iter().collect::<Vec<_>>();
         if let Outcome::Succeeded {
             checks,
             artifacts: outputs,
         } = &self.outcome
         {
+            if outputs
+                .iter()
+                .try_fold(0u64, |size, artifact| size.checked_add(artifact.size))
+                .is_none_or(|size| size > 256 * 1024 * 1024)
+            {
+                return Err("worker artifacts exceed the execution allowance".into());
+            }
             if checks.iter().any(|check| {
                 !self
                     .logs
