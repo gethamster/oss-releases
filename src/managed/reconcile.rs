@@ -2,12 +2,7 @@ use super::{Build, Configuration, Mode};
 use crate::{source::Source, store::Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{
-    error::Error,
-    fs,
-    io::Read,
-    path::{Component, Path},
-};
+use std::error::Error;
 
 /// Authorized project settings; recipe identity is resolved from merged source.
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -29,32 +24,8 @@ impl Project {
         if self.mode == Mode::Disabled {
             return Ok(None);
         }
-        if self.recipe.is_empty()
-            || self.recipe.len() > 1024
-            || self.recipe.chars().any(char::is_control)
-            || !Path::new(&self.recipe)
-                .components()
-                .all(|part| matches!(part, Component::Normal(_)))
-        {
-            return Err("recipe must be a relative source-controlled file".into());
-        }
         let snapshot = self.source.observe()?;
-        let root = snapshot.path().canonicalize()?;
-        let path = snapshot.path().join(&self.recipe).canonicalize()?;
-        if !path.starts_with(&root)
-            || !path.is_file()
-            || path
-                .strip_prefix(&root)?
-                .components()
-                .any(|part| part.as_os_str() == ".git")
-        {
-            return Err("recipe escapes the observed source".into());
-        }
-        let mut bytes = Vec::new();
-        fs::File::open(path)?.take(65_537).read_to_end(&mut bytes)?;
-        if bytes.len() > 65_536 {
-            return Err("recipe exceeds size limit".into());
-        }
+        let bytes = snapshot.source_file(&self.recipe)?;
         let configuration = Configuration {
             mode: self.mode.clone(),
             revision: self.revision,

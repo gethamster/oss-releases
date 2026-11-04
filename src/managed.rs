@@ -17,6 +17,8 @@ mod artifacts;
 pub use artifacts::ArtifactStore;
 mod reconcile;
 pub use reconcile::Project;
+mod recipe;
+pub use recipe::DaggerRecipe;
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
