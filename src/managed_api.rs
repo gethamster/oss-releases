@@ -243,6 +243,23 @@ mod tests {
             .unwrap();
         assert_eq!(empty.status(), StatusCode::OK);
         assert_eq!(empty.text().await.unwrap(), "null");
+        let wake = format!("{url}/v1/managed/tenant/project/reconcile");
+        assert_eq!(
+            client.post(&wake).send().await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            client
+                .post(&wake)
+                .header("authorization", &auth)
+                .send()
+                .await
+                .unwrap()
+                .text()
+                .await
+                .unwrap(),
+            "null"
+        );
         let mut project = json!({"source":{
             "provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo",
             "remote":"/not-read-by-settings","branch":"main","credential_env":null

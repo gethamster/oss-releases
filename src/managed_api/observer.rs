@@ -43,3 +43,113 @@ pub(super) async fn run(api: Api, mut stop: tokio::sync::watch::Receiver<bool>) 
         }
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use releases::{
+        managed::{Mode, Project},
+        source::{Provider, Source},
+    };
+    use std::{collections::BTreeSet, path::Path, process::Command, sync::Arc};
+
+    fn git(path: &Path, args: &[&str]) {
+        let output = Command::new("git")
+            .args([
+                "-c",
+                "commit.gpgsign=false",
+                "-c",
+                "user.name=Fixture",
+                "-c",
+                "user.email=fixture@example.test",
+            ])
+            .args(args)
+            .current_dir(path)
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+
+    #[tokio::test]
+    async fn polling_restarts_deduplicate_and_disabled_projects_stop_observation() {
+        let root = tempfile::tempdir().unwrap();
+        let source = root.path().join("source");
+        std::fs::create_dir(&source).unwrap();
+        git(&source, &["init", "--quiet", "-b", "main"]);
+        std::fs::write(
+            source.join("release.json"),
+            r#"{"schema_version":1,"module":".","build":"build","checks":{"test":"test"}}"#,
+        )
+        .unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "--quiet", "-m", "merged fixture"]);
+        let scope = Scope {
+            tenant_id: "tenant".into(),
+            project_id: "project".into(),
+        };
+        let api = Api {
+            database: root.path().join("releases.db"),
+            scopes: Arc::new(BTreeSet::from([scope.clone()])),
+            token: Arc::new("unused".into()),
+        };
+        let store = Store::open(&api.database).unwrap();
+        let mut project = Project {
+            source: Source {
+                provider: Provider::OurGit,
+                tenant_id: scope.tenant_id.clone(),
+                project_id: scope.project_id.clone(),
+                repository_id: "repo".into(),
+                remote: source.to_str().unwrap().into(),
+                branch: "main".into(),
+                credential_env: None,
+            },
+            mode: Mode::BuildOnly,
+            revision: 1,
+            recipe: "release.json".into(),
+            platform: "linux/amd64".into(),
+            required_checks: vec!["test".into()],
+        };
+        store.configure_project(&project).unwrap();
+        let (stop, receive) = tokio::sync::watch::channel(false);
+        let task = tokio::spawn(run(api.clone(), receive));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while store
+                .recent_builds("tenant", "project", 20)
+                .unwrap()
+                .is_empty()
+            {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await
+        .unwrap();
+        stop.send(true).unwrap();
+        task.await.unwrap();
+        let first = once(&api, &scope).await.unwrap().unwrap();
+        assert_eq!(
+            store.recent_builds("tenant", "project", 20).unwrap().len(),
+            1
+        );
+        git(&source, &["checkout", "--quiet", "-b", "thread/work"]);
+        std::fs::write(source.join("unmerged.txt"), "unmerged").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "--quiet", "-m", "thread work"]);
+        assert_eq!(once(&api, &scope).await.unwrap().unwrap().id, first.id);
+        git(&source, &["checkout", "--quiet", "main"]);
+        git(&source, &["merge", "--quiet", "--ff-only", "thread/work"]);
+        let next = once(&api, &scope).await.unwrap().unwrap();
+        assert_ne!(next.id, first.id);
+        project.mode = Mode::Disabled;
+        project.revision = 2;
+        store.configure_project(&project).unwrap();
+        assert!(once(&api, &scope).await.unwrap().is_none());
+        assert_eq!(
+            store.recent_builds("tenant", "project", 20).unwrap().len(),
+            2
+        );
+    }
+}
