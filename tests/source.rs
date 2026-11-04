@@ -76,3 +76,46 @@ fn refuses_credential_urls_and_non_branch_refs_before_fetching() {
     source.branch = "main~1".into();
     assert!(source.observe().is_err());
 }
+
+#[test]
+fn recorded_source_is_idempotent_scoped_and_survives_restart() {
+    use releases::{source::MergedRevision, store::Store};
+    let directory = tempfile::tempdir().unwrap();
+    let path = directory.path().join("releases.db");
+    let source = MergedRevision {
+        schema_version: 1,
+        tenant_id: "tenant".into(),
+        project_id: "project".into(),
+        repository_id: "repo".into(),
+        branch_ref: "refs/heads/main".into(),
+        commit_sha: "a".repeat(40),
+        tree_sha: "b".repeat(40),
+    };
+    let id = {
+        let store = Store::open(&path).unwrap();
+        let id = store.record_source(&source).unwrap();
+        assert_eq!(store.record_source(&source).unwrap(), id);
+        id
+    };
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store.find_source("tenant", "project", &id).unwrap(),
+        Some(source.clone())
+    );
+    assert!(
+        store
+            .find_source("other", "project", &id)
+            .unwrap()
+            .is_none()
+    );
+    assert!(store.find_source("tenant", "other", &id).unwrap().is_none());
+    let mut conflicting = source.clone();
+    conflicting.tree_sha = "c".repeat(40);
+    assert!(store.record_source(&conflicting).is_err());
+    assert_eq!(
+        store.find_source("tenant", "project", &id).unwrap(),
+        Some(source)
+    );
+    conflicting.schema_version = 2;
+    assert!(store.record_source(&conflicting).is_err());
+}

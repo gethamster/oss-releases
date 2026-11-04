@@ -12,6 +12,8 @@ use std::{
     time::{Duration, Instant},
 };
 use tempfile::TempDir;
+mod store;
+pub(crate) use store::schema;
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -43,6 +45,22 @@ pub struct MergedRevision {
     pub branch_ref: String,
     pub commit_sha: String,
     pub tree_sha: String,
+}
+
+impl MergedRevision {
+    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.schema_version != 1
+            || [&self.tenant_id, &self.project_id, &self.repository_id]
+                .iter()
+                .any(|id| id.is_empty() || id.len() > 256 || id.chars().any(char::is_control))
+            || !crate::git::valid_ref(&self.branch_ref)
+            || !crate::git::valid_sha(&self.commit_sha)
+            || !crate::git::valid_sha(&self.tree_sha)
+        {
+            return Err("invalid merged source identity".into());
+        }
+        Ok(())
+    }
 }
 
 pub struct Snapshot {
