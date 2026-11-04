@@ -1,0 +1,213 @@
+use super::{Artifact, ArtifactStore};
+use futures_util::StreamExt;
+use object_store::{
+    ObjectMeta, ObjectStore, PutMode, PutOptions,
+    aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut},
+    path::Path,
+};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::error::Error;
+
+/// Authorized destination metadata. Credential values stay in the publisher's
+/// environment; recipes and build sandboxes never receive them.
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct S3Destination {
+    pub endpoint: String,
+    pub bucket: String,
+    pub region: String,
+    #[serde(default)]
+    pub prefix: String,
+    pub access_key_env: String,
+    pub secret_key_env: String,
+}
+
+pub struct S3Publisher {
+    store: AmazonS3,
+    id: String,
+    prefix: String,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct PublishedArtifact {
+    pub destination_id: String,
+    pub key: String,
+    pub sha256: String,
+    pub size: u64,
+    pub etag: String,
+    pub version: Option<String>,
+}
+
+impl S3Destination {
+    pub fn connect(&self) -> Result<S3Publisher, Box<dyn Error>> {
+        let endpoint = url::Url::parse(&self.endpoint)?;
+        let local = endpoint.scheme() == "http"
+            && matches!(
+                endpoint.host_str(),
+                Some("127.0.0.1" | "localhost" | "[::1]")
+            );
+        if (!local && endpoint.scheme() != "https")
+            || endpoint.host_str().is_none()
+            || !endpoint.username().is_empty()
+            || endpoint.password().is_some()
+            || endpoint.query().is_some()
+            || endpoint.fragment().is_some()
+            || endpoint.path() != "/"
+            || self.bucket.is_empty()
+            || self.bucket.len() > 63
+            || !self
+                .bucket
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b"-.".contains(&b))
+            || self.region.is_empty()
+            || self.region.len() > 64
+            || !self
+                .region
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b == b'-')
+            || (!self.prefix.is_empty()
+                && self.prefix.split('/').any(|part| {
+                    part.is_empty()
+                        || part == "."
+                        || part == ".."
+                        || !part
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b))
+                }))
+        {
+            return Err("invalid S3 destination".into());
+        }
+        let credential = |name: &str| -> Result<String, Box<dyn Error>> {
+            if name.is_empty()
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err("invalid destination credential reference".into());
+            }
+            std::env::var(name)
+                .ok()
+                .filter(|v| !v.is_empty())
+                .ok_or_else(|| "destination credential unavailable".into())
+        };
+        let store = AmazonS3Builder::new()
+            .with_endpoint(endpoint.as_str())
+            .with_bucket_name(&self.bucket)
+            .with_region(&self.region)
+            .with_allow_http(local)
+            .with_virtual_hosted_style_request(false)
+            .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .with_access_key_id(credential(&self.access_key_env)?)
+            .with_secret_access_key(credential(&self.secret_key_env)?)
+            .build()
+            .map_err(|_| "cannot configure S3 publisher")?;
+        let id = hex::encode(Sha256::digest(serde_json::to_vec(&(
+            endpoint.as_str(),
+            &self.bucket,
+            &self.region,
+            &self.prefix,
+        ))?));
+        Ok(S3Publisher {
+            store,
+            id,
+            prefix: self.prefix.clone(),
+        })
+    }
+}
+
+impl S3Publisher {
+    /// Publish a bounded file with an atomic create precondition. Reconciliation
+    /// reads and hashes committed bytes before accepting any existing object.
+    pub async fn publish(
+        &self,
+        tenant: &str,
+        project: &str,
+        artifact: &Artifact,
+        spool: &ArtifactStore,
+    ) -> Result<PublishedArtifact, Box<dyn Error>> {
+        let file = spool.verify(tenant, project, artifact)?;
+        // The first file uploader uses single-object PUT; larger archives need
+        // a separately qualified multipart protocol with completion fencing.
+        if artifact.size > 256 * 1024 * 1024 {
+            return Err("artifact exceeds single-upload limit".into());
+        }
+        let scope = hex::encode(Sha256::digest(serde_json::to_vec(&(tenant, project))?));
+        let key = format!("{scope}/{}", artifact.sha256);
+        let key = if self.prefix.is_empty() {
+            key
+        } else {
+            format!("{}/{key}", self.prefix)
+        };
+        let path = Path::from(key.as_str());
+        match self.store.get(&path).await {
+            Ok(result) => return self.verified(key, artifact, result).await,
+            Err(object_store::Error::NotFound { .. }) => (),
+            Err(_) => return Err("cannot inspect S3 artifact".into()),
+        }
+        let bytes = std::fs::read(file)?;
+        match self
+            .store
+            .put_opts(
+                &path,
+                bytes.into(),
+                PutOptions {
+                    mode: PutMode::Create,
+                    ..Default::default()
+                },
+            )
+            .await
+        {
+            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => (),
+            Err(_) => return Err("S3 publication incomplete; reconcile the same artifact".into()),
+        }
+        let result = self
+            .store
+            .get(&path)
+            .await
+            .map_err(|_| "cannot verify uploaded artifact")?;
+        self.verified(key, artifact, result).await
+    }
+
+    async fn verified(
+        &self,
+        key: String,
+        artifact: &Artifact,
+        result: object_store::GetResult,
+    ) -> Result<PublishedArtifact, Box<dyn Error>> {
+        let ObjectMeta {
+            size,
+            e_tag,
+            version,
+            ..
+        } = result.meta.clone();
+        if size as u64 != artifact.size {
+            return Err("S3 artifact size conflicts with expected bytes".into());
+        }
+        let mut stream = result.into_stream();
+        let mut hash = Sha256::new();
+        let mut received = 0u64;
+        while let Some(chunk) = stream.next().await {
+            let chunk = chunk.map_err(|_| "cannot read S3 artifact")?;
+            received = received
+                .checked_add(chunk.len() as u64)
+                .ok_or("artifact size overflow")?;
+            if received > artifact.size {
+                return Err("S3 artifact exceeds expected size".into());
+            }
+            hash.update(&chunk);
+        }
+        if received != artifact.size || hex::encode(hash.finalize()) != artifact.sha256 {
+            return Err("S3 artifact digest conflicts with expected bytes".into());
+        }
+        Ok(PublishedArtifact {
+            destination_id: self.id.clone(),
+            key,
+            sha256: artifact.sha256.clone(),
+            size: artifact.size,
+            etag: e_tag.ok_or("S3 object has no entity identity")?,
+            version,
+        })
+    }
+}

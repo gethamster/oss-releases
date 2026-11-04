@@ -21,6 +21,8 @@ mod recipe;
 pub use recipe::DaggerRecipe;
 mod runner;
 pub use runner::{DaggerRunner, Execution};
+mod publication;
+pub use publication::{PublishedArtifact, S3Destination, S3Publisher};
 
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
