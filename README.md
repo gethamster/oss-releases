@@ -35,6 +35,27 @@ The Cloud Run project, region, service, image repository prefix, build identity,
 
 ### Managed source reconciliation
 
+The private settings API can run independently of legacy delivery and promotion:
+
+```sh
+releases managed-serve --database /private/releases.db --scopes /private/scopes.json
+```
+
+The scopes file is an explicit list such as
+`[{"tenant_id":"example-tenant","project_id":"example-project"}]`. Set the
+existing `RELEASES_API_TOKEN` in the authorized service environment. The listener
+defaults to `127.0.0.1:8083`; expose it only through the installation's private,
+authenticated service boundary. Studio must authorize the project administrator
+before forwarding requests and must keep the service credential out of browsers.
+
+`GET` and `PUT /v1/managed/{tenant}/{project}/configuration` require that bearer
+and an enrolled scope. `GET` returns the retained project configuration, or
+`null` when none exists and managed releases are disabled. `PUT` accepts the
+project configuration below and returns 204. A mismatched project is forbidden;
+stale or conflicting configuration returns 409. Configuration contains source
+metadata and credential environment names, never secret values. This API does
+not dispatch builds or run source synchronization.
+
 Managed releases are opt-in and independent of the promotion API below. A
 trusted operator can reconcile one project's selected release branch with:
 
