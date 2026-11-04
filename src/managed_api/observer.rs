@@ -99,6 +99,7 @@ mod tests {
             project_id: "project".into(),
         };
         let api = Api {
+            publication_scopes: Arc::default(),
             database: root.path().join("releases.db"),
             artifact_spool: None,
             scopes: Arc::new(BTreeSet::from([scope.clone()])),

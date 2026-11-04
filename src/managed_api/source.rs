@@ -128,6 +128,7 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "--quiet", "-m", "Approved"]);
         let api = Api {
+            publication_scopes: Arc::default(),
             database: root.path().join("releases.db"),
             artifact_spool: None,
             scopes: Arc::new(BTreeSet::from([Scope {

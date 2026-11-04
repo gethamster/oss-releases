@@ -46,6 +46,7 @@ struct Api {
     database: PathBuf,
     artifact_spool: Option<PathBuf>,
     scopes: Arc<BTreeSet<Scope>>,
+    publication_scopes: Arc<BTreeSet<Scope>>,
     enrollment_tenants: Arc<BTreeSet<String>>,
     token: Arc<String>,
 }
@@ -87,6 +88,10 @@ fn router(api: Api) -> Router {
     Router::new()
         .route("/v1/managed/projects", get(projects))
         .route(
+            "/v1/managed/{tenant}/{project}/capabilities",
+            get(capabilities),
+        )
+        .route(
             "/v1/managed/{tenant}/{project}/configuration",
             get(configuration).put(configure),
         )
@@ -118,6 +123,19 @@ fn router(api: Api) -> Router {
         )
         .layer(DefaultBodyLimit::max(65_536))
         .with_state(api)
+}
+
+async fn capabilities(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(scope): Path<(String, String)>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    api.authorize(&headers, &scope)?;
+    let publication = api.publication_scopes.contains(&Scope {
+        tenant_id: scope.0,
+        project_id: scope.1,
+    });
+    Ok(Json(serde_json::json!({"publication":publication})))
 }
 
 async fn projects(
@@ -226,6 +244,15 @@ async fn configure(
     Json(project): Json<Project>,
 ) -> Result<StatusCode, StatusCode> {
     api.authorize(&headers, &scope)?;
+    if matches!(
+        project.mode,
+        releases::managed::Mode::Publish | releases::managed::Mode::Deploy
+    ) && !api.publication_scopes.contains(&Scope {
+        tenant_id: scope.0.clone(),
+        project_id: scope.1.clone(),
+    }) {
+        return Err(StatusCode::CONFLICT);
+    }
     if project.source.tenant_id != scope.0 || project.source.project_id != scope.1 {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -272,7 +299,12 @@ impl Serve {
             return Err("automatic publication requires an artifact spool".into());
         }
         let listener = tokio::net::TcpListener::bind(self.bind).await?;
+        let publication_scopes = publications
+            .iter()
+            .map(|target| target.scope.clone())
+            .collect();
         let api = Api {
+            publication_scopes: Arc::new(publication_scopes),
             database: self.database.clone(),
             artifact_spool: self.artifact_spool.clone(),
             scopes: Arc::new(scopes),
@@ -316,6 +348,7 @@ mod tests {
         let tenant = uuid::Uuid::new_v4().to_string();
         let project = uuid::Uuid::new_v4().to_string();
         let api = Api {
+            publication_scopes: Arc::default(),
             database: root.path().join("releases.db"),
             artifact_spool: None,
             scopes: Arc::default(),
@@ -332,6 +365,7 @@ mod tests {
     async fn private_settings_enforce_scope_versions_and_survive_service_restart() {
         let root = tempfile::tempdir().unwrap();
         let api = Api {
+            publication_scopes: Arc::default(),
             database: root.path().join("releases.db"),
             artifact_spool: Some(root.path().join("artifacts")),
             scopes: Arc::new(BTreeSet::from([Scope {
