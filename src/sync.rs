@@ -1,9 +1,11 @@
 //! Durable GitHub interoperability. Import refs never promote WALGIT main.
+mod managed;
 use crate::{
     config::{Config, ProjectConfig},
     model::{ReleaseRecord, ReleaseState},
     store::Store,
 };
+pub use managed::{ManagedMirror, configure_managed, tick_managed};
 use rusqlite::{Connection, params};
 use serde::{Deserialize, Serialize};
 use std::{error::Error, path::Path, process::Command};
