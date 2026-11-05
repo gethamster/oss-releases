@@ -19,6 +19,9 @@ pub struct Project {
     pub environment: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variables: BTreeMap<String, String>,
+    /// Exact revisions of other enrolled sources required by this build.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_inputs: BTreeMap<String, crate::source::MergedRevision>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, super::SecretBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -44,6 +47,7 @@ impl Project {
             && self.required_checks == config.required_checks
             && self.environment == config.environment
             && self.variables == config.variables
+            && self.source_inputs == config.source_inputs
             && self.secrets == config.secrets
             && self.publication == config.publication
             && self.deployment == config.deployment
@@ -60,6 +64,17 @@ impl Project {
         if !self.source.permits_revision(store, &snapshot.revision)? {
             return Ok(None);
         }
+        for revision in self.source_inputs.values() {
+            let dependency = store
+                .managed_project(&revision.tenant_id, &revision.project_id)?
+                .ok_or("source input project is not enrolled")?;
+            if dependency.mode == Mode::Disabled
+                || !dependency.source.permits_revision(store, revision)?
+            {
+                return Ok(None);
+            }
+            store.record_source(revision)?;
+        }
         let bytes = snapshot.source_file(&self.recipe)?;
         let configuration = Configuration {
             mode: self.mode.clone(),
@@ -72,6 +87,7 @@ impl Project {
             required_checks: self.required_checks.clone(),
             environment: self.environment.clone(),
             variables: self.variables.clone(),
+            source_inputs: self.source_inputs.clone(),
             secrets: self.secrets.clone(),
             publication: self.publication.clone(),
             deployment: self.deployment.clone(),

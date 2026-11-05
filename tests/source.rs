@@ -60,6 +60,36 @@ fn managed_cli_reconciles_merged_source_without_legacy_service_configuration() {
     assert_eq!(run(), first);
     let configured: releases::managed::Project = serde_json::from_value(project.clone()).unwrap();
     let snapshot = configured.source.checkout(&first.source).unwrap();
+    let inputs = path.join("source-inputs");
+    std::fs::create_dir(&inputs).unwrap();
+    std::io::copy(
+        &mut snapshot.bundle().unwrap(),
+        &mut std::fs::File::create(inputs.join("source.bundle")).unwrap(),
+    )
+    .unwrap();
+    std::fs::copy(inputs.join("source.bundle"), inputs.join("sdk.bundle")).unwrap();
+    let mut pinned = first.clone();
+    pinned
+        .configuration
+        .source_inputs
+        .insert("sdk".into(), first.source.clone());
+    let runner = || {
+        releases::managed::DaggerRunner::new(
+            "/usr/bin/true".into(),
+            "unix:///unused".into(),
+            std::time::Duration::from_secs(10),
+            1024,
+        )
+        .unwrap()
+    };
+    assert!(runner().with_source_inputs(&pinned, &inputs).is_ok());
+    pinned
+        .configuration
+        .source_inputs
+        .get_mut("sdk")
+        .unwrap()
+        .tree_sha = "0".repeat(40);
+    assert!(runner().with_source_inputs(&pinned, &inputs).is_err());
     let recipe = releases::managed::DaggerRecipe::load(&snapshot, &first).unwrap();
     assert_eq!(recipe.build_function(), "build");
     let mut stale_recipe = first.clone();
@@ -139,6 +169,34 @@ fn snapshots_only_the_selected_merged_branch_without_changing_it() {
     assert_eq!(
         std::fs::read_to_string(restored.path().join("app.txt")).unwrap(),
         "merged"
+    );
+    let bundle = path.join("source.bundle");
+    std::io::copy(
+        &mut restored.bundle().unwrap(),
+        &mut std::fs::File::create(&bundle).unwrap(),
+    )
+    .unwrap();
+    let cloned = path.join("bundle-clone");
+    git(
+        path,
+        &[
+            "clone",
+            "--quiet",
+            bundle.to_str().unwrap(),
+            cloned.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git(&cloned, &["rev-parse", "HEAD"]), revision.commit_sha);
+    assert_eq!(
+        git(&cloned, &["rev-parse", "HEAD^{tree}"]),
+        revision.tree_sha
+    );
+    assert!(
+        !cloned
+            .join(".git/config")
+            .to_str()
+            .unwrap()
+            .contains("Authorization")
     );
     let mut archive = Vec::new();
     restored.archive(&mut archive).unwrap();

@@ -89,6 +89,10 @@ impl Api {
 fn router(api: Api) -> Router {
     Router::new()
         .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/source-bundles/{name}",
+            get(source::bundle),
+        )
+        .route(
             "/v1/managed/{tenant}/{project}/actions",
             get(actions::pending),
         )
@@ -515,6 +519,7 @@ mod tests {
                     required_checks: vec!["test".into()],
                     environment: String::new(),
                     variables: Default::default(),
+                    source_inputs: Default::default(),
                     secrets: Default::default(),
                     publication: None,
                     deployment: None,

@@ -543,6 +543,29 @@ Only enroll reviewed source on a native worker: the adapter is not a sandbox.
 Its executable, toolchain, and cache location belong to operator configuration;
 source cannot choose the worker or access the controller's credentials.
 
+### Pinned source inputs
+
+A managed project's optional `source_inputs` maps input names to exact
+`MergedRevision` records from other enrolled projects in the same tenant. The
+complete map participates in the build identity and must still match the current
+project configuration when claimed. Reconciliation checks each input through
+its owning source's existing approval policy; a missing enrollment, disabled
+project, or unapproved revision cannot admit the build. Source credentials remain
+in the owning control service. Names are lowercase letters, digits, and hyphens;
+`source` is reserved for the build's own repository.
+
+`GET .../builds/{id}/source-bundles/{name}` streams the named input as a
+self-contained Git bundle, preserving its original commit and tree. `source`
+selects the build repository. Export checks both project scopes, the current
+configuration, and the source approval policy. Repository configuration and
+credentials are excluded. The response uses the same immutable identity headers
+and 2 GiB transfer bound as source archives. A recipe declares
+`inputs_argument` for its Dagger Directory argument. The worker receives
+`--source-inputs /private/inputs`, reopens every bundle, checks its commit and
+tree against the frozen build, and passes a private directory containing only
+`source.bundle` and the named input bundles. The combined bundle size is limited
+to 2 GiB. A missing or mismatched input fails before recipe execution.
+
 ### Managed source mirrors
 
 `releases managed-sync --config /private/source-mirrors.json --database

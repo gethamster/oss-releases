@@ -38,6 +38,8 @@ pub struct Execute {
     #[arg(long)]
     source_archive: PathBuf,
     #[arg(long)]
+    source_inputs: Option<PathBuf>,
+    #[arg(long)]
     artifact_spool: PathBuf,
     #[arg(long)]
     dagger: PathBuf,
@@ -139,6 +141,11 @@ impl Execute {
             Duration::from_secs(self.timeout_seconds),
             releases::managed::MAX_ARTIFACT_BYTES,
         )?;
+        let runner = if let Some(inputs) = &self.source_inputs {
+            runner.with_source_inputs(&build, inputs)?
+        } else {
+            runner
+        };
         let secrets = if self.secrets_stdin {
             let mut bytes = Vec::new();
             std::io::stdin()

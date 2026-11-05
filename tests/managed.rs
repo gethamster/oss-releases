@@ -30,6 +30,7 @@ fn configuration() -> Configuration {
         required_checks: vec!["test".into()],
         environment: String::new(),
         variables: Default::default(),
+        source_inputs: Default::default(),
         secrets: Default::default(),
         publication: None,
         deployment: None,
@@ -973,5 +974,29 @@ fn post_build_steps_keep_identity_fence_retries_and_gate_deployment() {
             .unwrap()
             .len(),
         1
+    );
+}
+
+#[test]
+fn source_inputs_participate_in_build_identity_and_cannot_cross_tenants() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("releases.db")).unwrap();
+    let revision = source();
+    let id = store.record_source(&revision).unwrap();
+    let first = store
+        .enqueue_build("tenant", "project", &id, configuration())
+        .unwrap();
+    let mut config = configuration();
+    config.source_inputs.insert("sdk".into(), revision.clone());
+    let pinned = store
+        .enqueue_build("tenant", "project", &id, config.clone())
+        .unwrap();
+    assert_ne!(pinned.id, first.id);
+    assert_eq!(pinned.configuration.source_inputs["sdk"], revision);
+    config.source_inputs.get_mut("sdk").unwrap().tenant_id = "other".into();
+    assert!(
+        store
+            .enqueue_build("tenant", "project", &id, config)
+            .is_err()
     );
 }

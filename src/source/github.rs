@@ -154,11 +154,8 @@ fn read_merge(source: &Source, revision: &MergedRevision, api: &Url) -> Result<O
 }
 
 impl Source {
-    pub(crate) fn permits_revision(
-        &self,
-        store: &Store,
-        revision: &MergedRevision,
-    ) -> Result<bool> {
+    /// Check the owning source approval contract for an exact revision.
+    pub fn permits_revision(&self, store: &Store, revision: &MergedRevision) -> Result<bool> {
         if revision.tenant_id != self.tenant_id
             || revision.project_id != self.project_id
             || revision.repository_id != self.repository_id
