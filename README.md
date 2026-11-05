@@ -266,7 +266,7 @@ are excluded from the transfer. The worker independently verifies the tree.
 Controllers return each artifact or log with
 `PUT .../builds/{id}/artifacts/{sha256}`, the service bearer, an
 `x-release-claim` header containing the current fencing token, and an exact
-`Content-Length`. Transfers are limited to 256 MiB and five minutes. The service
+`Content-Length`. Artifact transfers are limited to 2 GiB and five minutes. Source archives remain limited to 256 MiB. The service
 verifies the size and digest and returns 204 only after immutable retention.
 An expired or replaced claim returns 409; a byte mismatch returns 422. Repeating
 a valid transfer reuses the retained bytes. Uploading bytes does not complete a
@@ -277,7 +277,7 @@ After transferring every referenced artifact and log, send the worker's
 `x-release-claim`. The service verifies the build identity, required checks and
 retained bytes before recording the result. A replay returns the original
 receipt; an invalid result or stale fence returns 409. Execution reports are
-limited to 65 logs of at most 4 MiB each and 256 MiB of output artifacts.
+limited to 65 logs of at most 4 MiB each and 2 GiB of output artifacts.
 Publication remains a separate operation and reuses these retained bytes.
 
 ### Managed artifact publication
@@ -306,8 +306,9 @@ The build must have succeeded with its required evidence and have `publish` or
 
 Credentials belong to the publication process, outside the build sandbox. S3
 and R2 endpoints must support atomic `If-None-Match: *` object creation. This
-uploader handles files up to 256 MiB, verifies uploaded bytes, and does not
-request public access. Larger objects require the forthcoming multipart path.
+uploader streams files up to 2 GiB with bounded memory, verifies uploaded bytes,
+and does not request public access. Larger objects require a separately qualified
+multipart path that preserves create-only publication.
 Publication identity, success, and failure are durable and separate from the
 build result. Retrying the command reconciles immutable objects without running
 Dagger. The artifact spool must remain available until publication completes.

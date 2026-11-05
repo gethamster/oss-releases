@@ -10,6 +10,10 @@ use std::{
     path::{Component, Path},
 };
 
+/// Maximum combined managed build output, sized for native distribution archives.
+/// Source archives and diagnostic logs retain their smaller independent bounds.
+pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 mod secret_input;
 mod secrets;
 pub use secrets::{Bindings, SecretBinding};

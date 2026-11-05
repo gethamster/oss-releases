@@ -103,7 +103,8 @@ impl Complete {
     pub fn run(&self) -> Result<(), Box<dyn Error>> {
         let claim: Claim = read_json(&self.claim)?;
         let result: Execution = read_json(&self.result)?;
-        let spool = ArtifactStore::open(&self.artifact_spool, 256 * 1024 * 1024)?;
+        let spool =
+            ArtifactStore::open(&self.artifact_spool, releases::managed::MAX_ARTIFACT_BYTES)?;
         let receipt = Store::open(&self.database)?.finish_execution(&claim, result, &spool)?;
         println!("{}", serde_json::to_string(&receipt)?);
         Ok(())

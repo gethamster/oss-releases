@@ -2,8 +2,8 @@ use super::{Artifact, ArtifactStore, Outcome, Publication, PublicationState};
 use crate::store::Store;
 use futures_util::StreamExt;
 use object_store::{
-    ObjectMeta, ObjectStore, PutMode, PutOptions,
-    aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut},
+    ClientOptions, ObjectMeta, ObjectStore,
+    aws::{AmazonS3, AmazonS3Builder, AwsAuthorizer, S3ConditionalPut},
     path::Path,
 };
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,9 @@ pub struct S3Publisher {
     store: AmazonS3,
     id: String,
     prefix: String,
+    endpoint: url::Url,
+    region: String,
+    client: reqwest::Client,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -100,6 +103,9 @@ impl S3Destination {
             .with_allow_http(local)
             .with_virtual_hosted_style_request(false)
             .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .with_client_options(
+                ClientOptions::new().with_timeout(std::time::Duration::from_secs(300)),
+            )
             .with_access_key_id(credential(&self.access_key_env)?)
             .with_secret_access_key(credential(&self.secret_key_env)?)
             .build()
@@ -114,6 +120,14 @@ impl S3Destination {
             store,
             id,
             prefix: self.prefix.clone(),
+            endpoint: endpoint.join(&format!("{}/", self.bucket))?,
+            region: self.region.clone(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(300))
+                .build()?,
         })
     }
 }
@@ -171,10 +185,10 @@ impl S3Publisher {
         spool: &ArtifactStore,
     ) -> Result<PublishedArtifact, Box<dyn Error>> {
         let file = spool.verify(tenant, project, artifact)?;
-        // The first file uploader uses single-object PUT; larger archives need
-        // a separately qualified multipart protocol with completion fencing.
-        if artifact.size > 256 * 1024 * 1024 {
-            return Err("artifact exceeds single-upload limit".into());
+        // The bounded streaming PUT preserves atomic create-only publication.
+        // Do not use overwrite-only multipart completion for immutable objects.
+        if artifact.size > crate::managed::MAX_ARTIFACT_BYTES {
+            return Err("artifact exceeds managed output limit".into());
         }
         let scope = hex::encode(Sha256::digest(serde_json::to_vec(&(tenant, project))?));
         let key = format!("{scope}/{}", artifact.sha256);
@@ -189,21 +203,45 @@ impl S3Publisher {
             Err(object_store::Error::NotFound { .. }) => (),
             Err(_) => return Err("cannot inspect S3 artifact".into()),
         }
-        let bytes = std::fs::read(file)?;
-        match self
+        // Stream fixed-size buffers; the source is already verified and the
+        // conditional write remains atomic even after an uncertain response.
+        let input = tokio::fs::File::open(file).await?;
+        let stream = futures_util::stream::try_unfold(input, |mut input| async move {
+            use tokio::io::AsyncReadExt;
+            let mut buffer = vec![0; 64 * 1024];
+            let count = input.read(&mut buffer).await?;
+            if count == 0 {
+                Ok::<_, std::io::Error>(None)
+            } else {
+                buffer.truncate(count);
+                Ok(Some((buffer, input)))
+            }
+        });
+        let mut request = self
+            .client
+            .put(self.endpoint.join(&key)?)
+            .header(reqwest::header::CONTENT_LENGTH, artifact.size)
+            .header(reqwest::header::IF_NONE_MATCH, "*")
+            .body(reqwest::Body::wrap_stream(stream))
+            .build()?;
+        let credential = self
             .store
-            .put_opts(
-                &path,
-                bytes.into(),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
+            .credentials()
+            .get_credential()
             .await
+            .map_err(|_| "S3 publication credentials unavailable")?;
+        AwsAuthorizer::new(&credential, "s3", &self.region)
+            .with_sign_payload(false)
+            .authorize(&mut request, None);
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|_| "S3 publication incomplete; reconcile the same artifact")?;
+        if !response.status().is_success()
+            && response.status() != reqwest::StatusCode::PRECONDITION_FAILED
         {
-            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => (),
-            Err(_) => return Err("S3 publication incomplete; reconcile the same artifact".into()),
+            return Err("S3 publication incomplete; reconcile the same artifact".into());
         }
         let result = self
             .store
@@ -270,16 +308,31 @@ mod tests {
             access_key_env: "SYSTEM_KNOWLEDGE_S3_ACCESS_KEY".into(),
             secret_key_env: "SYSTEM_KNOWLEDGE_S3_SECRET_KEY".into(),
         };
+        println!("isolated publication prefix: {}", destination.prefix);
         let publisher = destination.connect().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let spool = ArtifactStore::open(directory.path(), 1024).unwrap();
+        // Cross the former 256 MiB ceiling without constructing a large Vec.
+        use std::io::Read;
+        let size = 257 * 1024 * 1024;
+        let chunk = [b'x'; 65536];
+        let mut hash = Sha256::new();
+        for _ in 0..size / chunk.len() as u64 {
+            hash.update(chunk);
+        }
         let artifact = Artifact {
-            name: "fixture.txt".into(),
-            sha256: hex::encode(Sha256::digest(b"release fixture\n")),
-            size: 16,
+            name: "fixture.bin".into(),
+            sha256: hex::encode(hash.finalize()),
+            size,
         };
+        let spool =
+            ArtifactStore::open(directory.path(), crate::managed::MAX_ARTIFACT_BYTES).unwrap();
         spool
-            .retain("tenant", "project", &artifact, &b"release fixture\n"[..])
+            .retain(
+                "tenant",
+                "project",
+                &artifact,
+                std::io::repeat(b'x').take(size),
+            )
             .unwrap();
         let first = publisher
             .publish("tenant", "project", &artifact, &spool)

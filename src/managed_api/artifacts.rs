@@ -40,7 +40,7 @@ pub(super) async fn download(
             .into_iter()
             .find(|a| a.sha256 == digest)
             .ok_or(StatusCode::NOT_FOUND)?;
-        let spool = ArtifactStore::open(root, 256 * 1024 * 1024)
+        let spool = ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let path = spool
             .verify(&tenant, &project, &artifact)

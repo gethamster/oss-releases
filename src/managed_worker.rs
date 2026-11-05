@@ -123,7 +123,8 @@ impl Execute {
         // Keep the lock inode for the lifetime of this result directory. Removing it
         // would allow a retry to lock a new inode while another process still owns it.
         let _lock = lock_result(&self.result)?;
-        let spool = ArtifactStore::open(&self.artifact_spool, 256 * 1024 * 1024)?;
+        let spool =
+            ArtifactStore::open(&self.artifact_spool, releases::managed::MAX_ARTIFACT_BYTES)?;
         if self.result.try_exists()? {
             let execution: Execution = read_json(&self.result)?;
             execution.verify(&build, &spool)?;
@@ -136,7 +137,7 @@ impl Execute {
             self.dagger.clone(),
             self.engine.clone(),
             Duration::from_secs(self.timeout_seconds),
-            256 * 1024 * 1024,
+            releases::managed::MAX_ARTIFACT_BYTES,
         )?;
         let secrets = if self.secrets_stdin {
             let mut bytes = Vec::new();
