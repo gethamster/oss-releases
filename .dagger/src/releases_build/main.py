@@ -6,20 +6,32 @@ import dagger
 from dagger import DefaultPath, dag, function, object_type
 
 RUST = "rust@sha256:620dbcd124499c59e2406d3741574b5c5838cf9eb9656f0c3a03948f79b02959"
+UBUNTU = "ubuntu@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11"
+ARM_TARGET = "aarch64-unknown-linux-gnu"
 
 
 @object_type
 class ReleasesBuild:
     def container(self, platform: str, source: dagger.Directory, variables: str) -> dagger.Container:
+        if platform not in {"linux/amd64", "linux/arm64"}:
+            raise ValueError("Use the native worker for macOS artifacts")
         values = json.loads(variables)
-        packages = "lsof clang" if platform == "linux/arm64" else "lsof"
+        host = dagger.Platform("linux/amd64")
+        toolchain = dag.container(platform=host).from_(RUST)
+        packages = "build-essential clang lsof ca-certificates git pkg-config libssl-dev"
+        if platform == "linux/arm64":
+            packages += " gcc-aarch64-linux-gnu g++-aarch64-linux-gnu libc6-dev-arm64-cross qemu-user"
         container = (
-            dag.container(platform=dagger.Platform(platform))
-            .from_(RUST)
+            dag.container(platform=host).from_(UBUNTU)
             .with_exec(["sh", "-ec", "apt-get update && apt-get install -y --no-install-recommends " + packages + " && rm -rf /var/lib/apt/lists/*"])
+            .with_directory("/usr/local/rustup", toolchain.directory("/usr/local/rustup"))
+            .with_directory("/usr/local/cargo", toolchain.directory("/usr/local/cargo"))
+            .with_env_variable("PATH", "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
+            .with_env_variable("RUSTUP_HOME", "/usr/local/rustup")
+            .with_env_variable("RUSTUP_TOOLCHAIN", "1.98.0")
             .with_mounted_cache("/usr/local/cargo/registry", dag.cache_volume("releases-cargo-registry"))
             .with_mounted_cache("/usr/local/cargo/git", dag.cache_volume("releases-cargo-git"))
-            .with_mounted_cache("/target", dag.cache_volume("releases-target-" + platform.replace("/", "-")))
+            .with_mounted_cache("/target", dag.cache_volume("releases-cross-arm64" if platform == "linux/arm64" else "releases-target-linux-amd64"))
             .with_env_variable("CARGO_TARGET_DIR", "/target")
             .with_env_variable("CARGO_BUILD_JOBS", "2")
             .with_env_variable("CARGO_PROFILE_DEV_DEBUG", "0")
@@ -28,21 +40,38 @@ class ReleasesBuild:
             .with_workdir("/source")
         )
         if platform == "linux/arm64":
-            # GCC crashes compiling ring under the managed Dagger emulator.
-            container = container.with_env_variable("CC", "clang")
+            container = (container.with_exec(["rustup", "target", "add", ARM_TARGET])
+                         .with_env_variable("CARGO_BUILD_TARGET", ARM_TARGET)
+                         .with_env_variable("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "aarch64-linux-gnu-gcc")
+                         .with_env_variable("CC_aarch64_unknown_linux_gnu", "aarch64-linux-gnu-gcc")
+                         .with_env_variable("CXX_aarch64_unknown_linux_gnu", "aarch64-linux-gnu-g++")
+                         .with_env_variable("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER", "qemu-aarch64 -L /usr/aarch64-linux-gnu"))
         for name, value in values.items():
-            if name in {"CC", "CARGO_TARGET_DIR", "CARGO_HOME", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "PATH", "HOME"}:
+            if name in {"CC", "CARGO_TARGET_DIR", "CARGO_HOME", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "PATH", "HOME", "RUSTUP_HOME", "RUSTUP_TOOLCHAIN", "CARGO_BUILD_TARGET", "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "CC_aarch64_unknown_linux_gnu", "CXX_aarch64_unknown_linux_gnu", "CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER"}:
                 raise ValueError("Build variable conflicts with the recipe's execution settings")
             container = container.with_env_variable(name, value)
         return container
 
     @function
     async def test(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> str:
-        return await self.container(platform, source, variables).with_exec(["cargo", "test", "--locked", "--release"]).stdout()
+        command = ["cargo", "test", "--locked", "--release"]
+        if platform == "linux/arm64":
+            # Native ownership compares /proc/PID/exe with the verified application.
+            # QEMU reports its own executable, so run that lifecycle test natively.
+            native = await self.container("linux/amd64", source, variables).with_exec(command).stdout()
+            target = await self.container(platform, source, variables).with_exec(
+                command + ["--lib", "--bins", "--test", "atomic_git", "--test", "managed"]
+            ).stdout()
+            return native + target
+        return await self.container(platform, source, variables).with_exec(command).stdout()
 
     @function
-    def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> dagger.Directory:
+    async def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> dagger.Directory:
+        binary = "/target/" + (ARM_TARGET + "/" if platform == "linux/arm64" else "") + "release/releases"
         compiled = self.container(platform, source, variables).with_exec([
-            "sh", "-ec", "cargo build --locked --release --bin releases && mkdir -p /output && cp /target/release/releases /output/releases && cp LICENSE /output/LICENSE"
+            "sh", "-ec", "cargo build --locked --release --bin releases && mkdir -p /output && cp " + binary + " /output/releases && cp LICENSE /output/LICENSE"
         ])
+        await (dag.container(platform=dagger.Platform(platform)).from_(UBUNTU)
+               .with_file("/usr/local/bin/releases", compiled.file("/output/releases"))
+               .with_exec(["releases", "--help"]).sync())
         return compiled.directory("/output")
