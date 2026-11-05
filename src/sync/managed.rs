@@ -29,13 +29,12 @@ fn projects(store: &Store, mirrors: &[ManagedMirror]) -> Result<Config> {
         project.source.validate()?;
         let mut writer = project.source.clone();
         writer.credential_env = Some(mirror.source_credential_env.clone());
+        writer.credential_broker = None;
         writer.validate()?;
         if mirror.github.enabled && std::env::var(&mirror.source_credential_env).is_err() {
             return Err("source mirror write credential is unavailable".into());
         }
-        if !matches!(project.source.provider, Provider::OurGit)
-            || project.source.credential_env.is_none()
-        {
+        if !matches!(project.source.provider, Provider::OurGit) {
             return Err("managed source mirror requires an Our Git source".into());
         }
         // The existing transport uses only these source fields. No deployment
@@ -107,6 +106,42 @@ pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn brokered_source_keeps_a_separate_mirror_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("releases.db")).unwrap();
+        let selected: crate::managed::Project = serde_json::from_value(json!({
+            "source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":"https://source.example.test/team/repo.git","branch":"main","credential_broker":"studio"},
+            "mode":"disabled","revision":1,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]
+        })).unwrap();
+        store.configure_project(&selected).unwrap();
+        let mirror = ManagedMirror {
+            tenant_id: "tenant".into(),
+            project_id: "project".into(),
+            source_credential_env: "SOURCE_WRITER".into(),
+            github: GitHubConfig {
+                repository: "team/repo".into(),
+                base_branch: "main".into(),
+                credential_env: "GITHUB_TOKEN".into(),
+                enabled: false,
+            },
+        };
+        let config = projects(&store, &[mirror]).unwrap();
+        assert_eq!(
+            config.projects[0].git_bearer_token_env.as_deref(),
+            Some("SOURCE_WRITER")
+        );
+        assert!(
+            store
+                .managed_project("tenant", "project")
+                .unwrap()
+                .unwrap()
+                .source
+                .credential_broker
+                .is_some()
+        );
+    }
 
     #[test]
     fn only_current_published_builds_enter_the_existing_outbox() {
