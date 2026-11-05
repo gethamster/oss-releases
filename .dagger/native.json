@@ -1,0 +1,29 @@
+{
+  "schema_version": 1,
+  "checks": {
+    "test": [
+      [
+        "cargo",
+        "test",
+        "--locked",
+        "--release"
+      ]
+    ]
+  },
+  "build": [
+    [
+      "cargo",
+      "build",
+      "--locked",
+      "--release",
+      "--bin",
+      "releases"
+    ],
+    [
+      "python3",
+      "-c",
+      "import os, pathlib, shutil; p=pathlib.Path(\"dist-native\"); p.mkdir(exist_ok=True); shutil.copy2(pathlib.Path(os.environ[\"CARGO_TARGET_DIR\"])/\"release/releases\", p/\"releases\"); shutil.copy2(\"LICENSE\",p/\"LICENSE\")"
+    ]
+  ],
+  "artifacts": "dist-native"
+}
