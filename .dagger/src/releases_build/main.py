@@ -34,7 +34,7 @@ class ReleasesBuild:
 
     @function
     async def test(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> str:
-        return await self.container(platform, source, variables).with_exec(["cargo", "test", "--locked"]).stdout()
+        return await self.container(platform, source, variables).with_exec(["cargo", "test", "--locked", "--release"]).stdout()
 
     @function
     def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> dagger.Directory:
