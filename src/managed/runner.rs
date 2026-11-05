@@ -88,11 +88,13 @@ impl DaggerRunner {
     ) -> Result<Self, Box<dyn Error>> {
         if !executable.is_absolute()
             || !executable.is_file()
-            || !["unix://", "docker-container://"].iter().any(|prefix| {
-                engine
-                    .strip_prefix(prefix)
-                    .is_some_and(|rest| !rest.is_empty())
-            })
+            || !["unix://", "docker-container://", "native://"]
+                .iter()
+                .any(|prefix| {
+                    engine
+                        .strip_prefix(prefix)
+                        .is_some_and(|rest| !rest.is_empty())
+                })
             || engine.chars().any(char::is_control)
             || timeout.is_zero()
             || timeout > Duration::from_secs(3600)

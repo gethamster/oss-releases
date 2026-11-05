@@ -520,3 +520,14 @@ and resolves only that phase's secret bindings under its lease. Separate attempt
 records preserve publication and deployment failures. Retried steps consume the
 existing build artifacts and never rerun its build or required checks. These
 steps do not modify the existing release-track promotion protocol.
+
+### Native worker adapters
+
+A trusted operator can select a native worker adapter through `--dagger` and
+a `native://` engine URI. The adapter implements the same named check/build
+invocations and directory export contract. This permits native macOS compilation
+under the managed controller while retaining exact source verification, bounded
+logs, result locking, required checks, artifact hashing, and publication retries.
+Only enroll reviewed source on a native worker: the adapter is not a sandbox.
+Its executable, toolchain, and cache location belong to operator configuration;
+source cannot choose the worker or access the controller's credentials.
