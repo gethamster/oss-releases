@@ -531,3 +531,22 @@ logs, result locking, required checks, artifact hashing, and publication retries
 Only enroll reviewed source on a native worker: the adapter is not a sandbox.
 Its executable, toolchain, and cache location belong to operator configuration;
 source cannot choose the worker or access the controller's credentials.
+
+### Managed source mirrors
+
+`releases managed-sync --config /private/source-mirrors.json --database
+/private/releases.db` runs the existing fenced GitHub importer and publication
+outbox for independently managed Our Git projects. Add `--once` for one pass.
+The file lists `{ "tenant_id", "project_id", "github" }` entries, where `github`
+is the existing repository/base-branch/credential-environment configuration.
+Each project must already have an operator-configured Our Git source and
+credential reference. Keep one complete mirror configuration per database.
+
+Imported branches and pull requests never advance source main. Only a successful
+artifact publication for a successful build matching current enabled project
+settings queues its exact source commit and immutable release tag for GitHub.
+Build-only, failed, unpublished, disabled, or superseded work cannot queue an
+export. Source ancestry and branch protection still govern writes. Retries use
+the durable outbox and never rebuild or deploy artifacts. Studio-brokered source
+credentials remain with the Studio integration; this command accepts explicit
+operator source credentials only.

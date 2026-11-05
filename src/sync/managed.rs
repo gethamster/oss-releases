@@ -55,8 +55,7 @@ pub fn configure_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()>
     configure(store, &projects(store, mirrors)?)
 }
 
-pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
-    let config = projects(store, mirrors)?;
+fn enqueue_published(store: &Store, config: &Config) -> Result<()> {
     for project in &config.projects {
         if !project.github.as_ref().is_some_and(|github| github.enabled) {
             continue;
@@ -88,5 +87,96 @@ pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
             }
         }
     }
+    Ok(())
+}
+
+pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
+    let config = projects(store, mirrors)?;
+    enqueue_published(store, &config)?;
     tick(store, &config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_current_published_builds_enter_the_existing_outbox() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("releases.db")).unwrap();
+        let selected: crate::managed::Project = serde_json::from_value(json!({
+            "source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":"https://source.example.test/team/repo.git","branch":"main","credential_env":"SOURCE_TOKEN"},
+            "mode":"publish","revision":1,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]
+        })).unwrap();
+        store.configure_project(&selected).unwrap();
+        let source = json!({"schema_version":1,"tenant_id":"tenant","project_id":"project","repository_id":"repo","branch_ref":"refs/heads/main","commit_sha":"a".repeat(40),"tree_sha":"b".repeat(40)});
+        let build: Build = serde_json::from_value(json!({"schema_version":1,"id":"c".repeat(64),"source_id":"d".repeat(64),"source":source,"configuration":{"mode":"publish","revision":1,"repository_id":"repo","branch":"main","recipe":"release.json","recipe_sha256":"e".repeat(64),"platform":"linux/amd64","required_checks":["test"]},"state":"succeeded"})).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO managed_builds VALUES(?1,'tenant','project',?2)",
+                params![build.id, serde_json::to_string(&build).unwrap()],
+            )
+            .unwrap();
+        let config = Config {
+            projects: vec![ProjectConfig {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+                git_remote: selected.source.remote.clone(),
+                github: Some(GitHubConfig {
+                    repository: "team/repo".into(),
+                    base_branch: "main".into(),
+                    credential_env: "GITHUB_TOKEN".into(),
+                    enabled: true,
+                }),
+                atomic_git_http: true,
+                git_bearer_token_env: Some("SOURCE_TOKEN".into()),
+                main_branch: "main".into(),
+                required_checks: vec![],
+                allowed_image_prefix: String::new(),
+                cloud_run: Default::default(),
+                docker_compose: None,
+                native_process: None,
+            }],
+        };
+        enqueue_published(&store, &config).unwrap();
+        let count = || {
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM github_publications", [], |r| {
+                    r.get::<_, u32>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(), 0);
+        store
+            .conn
+            .execute(
+                "INSERT INTO managed_publications VALUES('publication','tenant','project',?1)",
+                params![json!({"build_id":build.id,"state":"failed"}).to_string()],
+            )
+            .unwrap();
+        enqueue_published(&store, &config).unwrap();
+        assert_eq!(count(), 0);
+        store
+            .conn
+            .execute(
+                "UPDATE managed_publications SET record_json=?1",
+                params![json!({"build_id":build.id,"state":"succeeded"}).to_string()],
+            )
+            .unwrap();
+        enqueue_published(&store, &config).unwrap();
+        enqueue_published(&store, &config).unwrap();
+        assert_eq!(count(), 1);
+        store
+            .conn
+            .execute("DELETE FROM github_publications", [])
+            .unwrap();
+        let mut changed = selected;
+        changed.revision = 2;
+        store.configure_project(&changed).unwrap();
+        enqueue_published(&store, &config).unwrap();
+        assert_eq!(count(), 0);
+    }
 }
