@@ -566,6 +566,28 @@ tree against the frozen build, and passes a private directory containing only
 `source.bundle` and the named input bundles. Restoration uses Git clone and verifies graph connectivity; incomplete shallow exports are rejected before transfer. The combined bundle size is limited
 to 2 GiB. A missing or mismatched input fails before recipe execution.
 
+### Retained component inputs
+
+A project's optional `artifact_inputs` maps names to `project_id`, `build_id`,
+`receipt_sha256`, and selected artifact records (`name`, `sha256`, `size`). The
+referenced build must have succeeded in the same tenant, and every selected
+record must match its immutable result. References to unfinished builds, other
+tenants, changed receipts, or changed bytes are rejected. The references are
+part of the assembly build identity; the selected components are not rebuilt.
+
+The receipt digest covers compact, recursively key-sorted UTF-8 JSON containing
+exactly `build` and `result` from the authenticated build detail. Arrays preserve
+their order. `artifact_input_receipt` produces these canonical bytes. These are
+internal build receipts; signed distribution and qualification requirements
+remain separate.
+
+The recipe declares `artifact_inputs_argument` for a Dagger Directory argument.
+The trusted controller supplies `--artifact-inputs DIRECTORY` to the worker,
+which verifies receipts and artifact bytes before executing any recipe. Each
+named directory contains `receipt.json` and the selected files under
+`artifacts/`. Inputs have a combined 2 GiB bound and are copied and hashed in
+bounded chunks. Source and registry credentials are not part of the input.
+
 ### Managed source mirrors
 
 `releases managed-sync --config /private/source-mirrors.json --database

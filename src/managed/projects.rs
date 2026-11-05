@@ -9,6 +9,7 @@ impl Store {
     /// replaying the same revision must preserve every configured field.
     pub fn configure_project(&self, project: &Project) -> Result<(), Box<dyn Error>> {
         project.source.validate()?;
+        self.validate_artifact_inputs(&project.source.tenant_id, &project.artifact_inputs)?;
         super::validate_source_inputs(&project.source.tenant_id, &project.source_inputs)?;
         if project.mode == super::Mode::Deploy && project.deployment.is_none() {
             return Err("deployment requires a configured source-controlled step".into());

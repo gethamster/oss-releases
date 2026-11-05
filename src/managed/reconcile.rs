@@ -22,6 +22,9 @@ pub struct Project {
     /// Exact revisions of other enrolled sources required by this build.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_inputs: BTreeMap<String, crate::source::MergedRevision>,
+    /// Immutable outputs of successful builds in this tenant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifact_inputs: BTreeMap<String, super::ArtifactInput>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, super::SecretBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -48,6 +51,7 @@ impl Project {
             && self.environment == config.environment
             && self.variables == config.variables
             && self.source_inputs == config.source_inputs
+            && self.artifact_inputs == config.artifact_inputs
             && self.secrets == config.secrets
             && self.publication == config.publication
             && self.deployment == config.deployment
@@ -88,6 +92,7 @@ impl Project {
             environment: self.environment.clone(),
             variables: self.variables.clone(),
             source_inputs: self.source_inputs.clone(),
+            artifact_inputs: self.artifact_inputs.clone(),
             secrets: self.secrets.clone(),
             publication: self.publication.clone(),
             deployment: self.deployment.clone(),

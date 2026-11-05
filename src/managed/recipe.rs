@@ -24,6 +24,8 @@ pub struct DaggerRecipe {
     #[serde(default)]
     inputs_argument: Option<String>,
     #[serde(default)]
+    artifact_inputs_argument: Option<String>,
+    #[serde(default)]
     secret_arguments: BTreeMap<String, String>,
     #[serde(default)]
     secret_versions_argument: Option<String>,
@@ -113,6 +115,11 @@ impl DaggerRecipe {
         if !build.configuration.source_inputs.is_empty() && recipe.inputs_argument.is_none() {
             return Err("recipe must declare inputs_argument for configured source inputs".into());
         }
+        if !build.configuration.artifact_inputs.is_empty()
+            && recipe.artifact_inputs_argument.is_none()
+        {
+            return Err("recipe must declare artifact_inputs_argument for retained inputs".into());
+        }
         let root = snapshot.path().canonicalize()?;
         let module = snapshot.path().join(&recipe.module).canonicalize()?;
         if !module.starts_with(&root)
@@ -151,6 +158,20 @@ impl DaggerRecipe {
                     .any(|other| other == argument))
         {
             return Err("invalid source inputs argument".into());
+        }
+        if let Some(argument) = &self.artifact_inputs_argument
+            && (!function(argument)
+                || ["platform", "source"].contains(&argument.as_str())
+                || Some(argument) == self.inputs_argument.as_ref()
+                || Some(argument) == self.variables_argument.as_ref()
+                || Some(argument) == self.source_argument.as_ref()
+                || Some(argument) == self.secret_versions_argument.as_ref()
+                || self
+                    .secret_arguments
+                    .values()
+                    .any(|other| other == argument))
+        {
+            return Err("invalid artifact inputs argument".into());
         }
         let expected: BTreeSet<_> = required.iter().collect();
         if self.schema_version != 1
@@ -203,6 +224,10 @@ impl DaggerRecipe {
 
     pub fn inputs_argument(&self) -> Option<&str> {
         self.inputs_argument.as_deref()
+    }
+
+    pub fn artifact_inputs_argument(&self) -> Option<&str> {
+        self.artifact_inputs_argument.as_deref()
     }
 
     pub fn source_argument(&self) -> Option<&str> {
