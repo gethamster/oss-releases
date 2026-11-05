@@ -16,6 +16,7 @@ pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 mod secret_input;
 mod secrets;
+mod source_inputs;
 pub use secrets::{Bindings, SecretBinding};
 mod actions;
 pub use actions::{Action, ActionClaim, ActionState, Phase};

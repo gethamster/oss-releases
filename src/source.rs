@@ -174,7 +174,12 @@ fn git(
     let mut child = command.spawn()?;
     // Restoring a large verified archive indexes its files on worker storage.
     // Keep remote requests short while allowing bounded local tree operations.
-    let deadline = Instant::now() + Duration::from_secs(if authenticate { 30 } else { 300 });
+    let deadline = Instant::now()
+        + Duration::from_secs(if authenticate && source.remote.contains("://") {
+            30
+        } else {
+            300
+        });
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {

@@ -60,6 +60,36 @@ fn managed_cli_reconciles_merged_source_without_legacy_service_configuration() {
     assert_eq!(run(), first);
     let configured: releases::managed::Project = serde_json::from_value(project.clone()).unwrap();
     let snapshot = configured.source.checkout(&first.source).unwrap();
+    let inputs = path.join("source-inputs");
+    std::fs::create_dir(&inputs).unwrap();
+    std::io::copy(
+        &mut snapshot.bundle().unwrap(),
+        &mut std::fs::File::create(inputs.join("source.bundle")).unwrap(),
+    )
+    .unwrap();
+    std::fs::copy(inputs.join("source.bundle"), inputs.join("sdk.bundle")).unwrap();
+    let mut pinned = first.clone();
+    pinned
+        .configuration
+        .source_inputs
+        .insert("sdk".into(), first.source.clone());
+    let runner = || {
+        releases::managed::DaggerRunner::new(
+            "/usr/bin/true".into(),
+            "unix:///unused".into(),
+            std::time::Duration::from_secs(10),
+            1024,
+        )
+        .unwrap()
+    };
+    assert!(runner().with_source_inputs(&pinned, &inputs).is_ok());
+    pinned
+        .configuration
+        .source_inputs
+        .get_mut("sdk")
+        .unwrap()
+        .tree_sha = "0".repeat(40);
+    assert!(runner().with_source_inputs(&pinned, &inputs).is_err());
     let recipe = releases::managed::DaggerRecipe::load(&snapshot, &first).unwrap();
     assert_eq!(recipe.build_function(), "build");
     let mut stale_recipe = first.clone();

@@ -559,7 +559,12 @@ self-contained Git bundle, preserving its original commit and tree. `source`
 selects the build repository. Export checks both project scopes, the current
 configuration, and the source approval policy. Repository configuration and
 credentials are excluded. The response uses the same immutable identity headers
-and 2 GiB transfer bound as source archives.
+and 2 GiB transfer bound as source archives. A recipe declares
+`inputs_argument` for its Dagger Directory argument. The worker receives
+`--source-inputs /private/inputs`, reopens every bundle, checks its commit and
+tree against the frozen build, and passes a private directory containing only
+`source.bundle` and the named input bundles. The combined bundle size is limited
+to 2 GiB. A missing or mismatched input fails before recipe execution.
 
 ### Managed source mirrors
 

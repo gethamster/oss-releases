@@ -20,6 +20,7 @@ pub struct DaggerRunner {
     engine: String,
     timeout: Duration,
     max_artifact_bytes: u64,
+    source_inputs: Option<tempfile::TempDir>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -107,7 +108,18 @@ impl DaggerRunner {
             engine,
             timeout,
             max_artifact_bytes,
+            source_inputs: None,
         })
+    }
+
+    /// Verify original commits and trees before exposing bundles to a recipe.
+    pub fn with_source_inputs(
+        mut self,
+        build: &Build,
+        inputs: &Path,
+    ) -> Result<Self, Box<dyn Error>> {
+        self.source_inputs = Some(super::source_inputs::stage(build, inputs)?);
+        Ok(self)
     }
 
     pub fn execute(
@@ -340,6 +352,16 @@ impl DaggerRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log.try_clone()?));
+        if action.is_none() && !build.configuration.source_inputs.is_empty() {
+            let argument = recipe
+                .inputs_argument()
+                .ok_or("recipe lacks source inputs argument")?;
+            let inputs = self
+                .source_inputs
+                .as_ref()
+                .ok_or("verified source inputs are missing")?;
+            command.arg(format!("--{argument}")).arg(inputs.path());
+        }
         let step = action.and_then(|(action, _)| recipe.step(action.phase));
         if action.is_none()
             && let Some(argument) = recipe.source_argument()
