@@ -170,7 +170,17 @@ impl Execute {
     }
 }
 
-pub(crate) fn lock_result(result: &Path) -> Result<fs::File, Box<dyn Error>> {
+pub(crate) struct ResultLock(fs::File);
+
+impl Drop for ResultLock {
+    fn drop(&mut self) {
+        // A concurrent fork may inherit the descriptor before exec. Unlock
+        // explicitly so that child cannot prolong a finished execution's claim.
+        let _ = self.0.unlock();
+    }
+}
+
+pub(crate) fn lock_result(result: &Path) -> Result<ResultLock, Box<dyn Error>> {
     let mut name = result.as_os_str().to_os_string();
     name.push(".lock");
     let lock = fs::OpenOptions::new()
@@ -180,7 +190,7 @@ pub(crate) fn lock_result(result: &Path) -> Result<fs::File, Box<dyn Error>> {
         .truncate(false)
         .open(PathBuf::from(name))?;
     lock.try_lock()?;
-    Ok(lock)
+    Ok(ResultLock(lock))
 }
 
 #[cfg(test)]
