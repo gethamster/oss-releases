@@ -29,13 +29,12 @@ fn projects(store: &Store, mirrors: &[ManagedMirror]) -> Result<Config> {
         project.source.validate()?;
         let mut writer = project.source.clone();
         writer.credential_env = Some(mirror.source_credential_env.clone());
+        writer.credential_broker = None;
         writer.validate()?;
         if mirror.github.enabled && std::env::var(&mirror.source_credential_env).is_err() {
             return Err("source mirror write credential is unavailable".into());
         }
-        if !matches!(project.source.provider, Provider::OurGit)
-            || project.source.credential_env.is_none()
-        {
+        if !matches!(project.source.provider, Provider::OurGit) {
             return Err("managed source mirror requires an Our Git source".into());
         }
         // The existing transport uses only these source fields. No deployment
@@ -97,8 +96,67 @@ fn enqueue_published(store: &Store, config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Source approval is sufficient for source export, including source-only projects.
+/// Build and artifact publication remain independent consumers of the same revision.
+fn enqueue_source_approved(store: &Store, config: &Config) -> Result<()> {
+    for project in &config.projects {
+        if !project.github.as_ref().is_some_and(|github| github.enabled) {
+            continue;
+        }
+        let selected = store
+            .managed_project(&project.tenant_id, &project.project_id)?
+            .ok_or("managed source project disappeared")?;
+        // Independently configured hosts retain their publication-based contract.
+        // Only the explicit Studio approval endpoint authorizes this source path.
+        if !matches!(
+            selected.source.credential_broker,
+            Some(crate::source::CredentialBroker::Studio)
+        ) {
+            continue;
+        }
+        // Only the ref advertisement is polled once its tree is retained. Pending
+        // review still rechecks Source without downloading every blob again.
+        let directory = tempfile::tempdir()?;
+        let branch = format!("refs/heads/{}", selected.source.branch);
+        let advertised = heads(
+            directory.path(),
+            &project.git_remote,
+            project.git_bearer_token_env.as_deref(),
+            &[&branch],
+        )?;
+        let Some((_, commit)) = advertised.into_iter().find(|(name, _)| name == &branch) else {
+            continue;
+        };
+        use rusqlite::OptionalExtension;
+        let retained: Option<String> = store.conn.query_row(
+            "SELECT record_json FROM source_revisions WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.repository_id')=?3 AND json_extract(record_json,'$.branch_ref')=?4 AND json_extract(record_json,'$.commit_sha')=?5 LIMIT 1",
+            params![project.tenant_id, project.project_id, selected.source.repository_id, branch, commit],
+            |row| row.get(0),
+        ).optional()?;
+        let revision: crate::source::MergedRevision = match retained {
+            Some(value) => serde_json::from_str(&value)?,
+            None => selected.source.observe()?.revision,
+        };
+        let id = store.record_source(&revision)?;
+        if !selected.source.permits_revision(store, &revision)? {
+            continue;
+        }
+        store.conn.execute(
+            "INSERT OR IGNORE INTO github_publications(tenant,project,id,sha) VALUES(?1,?2,?3,?4)",
+            params![
+                project.tenant_id,
+                project.project_id,
+                id,
+                revision.commit_sha
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
     let config = projects(store, mirrors)?;
+    enqueue_source_approved(store, &config)?;
     enqueue_published(store, &config)?;
     tick(store, &config)
 }
@@ -107,6 +165,205 @@ pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn source_only_exports_require_approval() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            process::Command,
+            time::{Duration, Instant},
+        };
+        if let Ok(root) = std::env::var("SOURCE_EXPORT_TEST_ROOT") {
+            let store = Store::open(Path::new(&root).join("releases.db")).unwrap();
+            let selected: crate::managed::Project = serde_json::from_value(json!({
+                "source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":root,"branch":"main","credential_broker":"studio"},
+                "mode":"disabled","revision":1,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]
+            })).unwrap();
+            store.configure_project(&selected).unwrap();
+            let config = Config {
+                projects: vec![ProjectConfig {
+                    tenant_id: "tenant".into(),
+                    project_id: "project".into(),
+                    git_remote: selected.source.remote.clone(),
+                    github: Some(GitHubConfig {
+                        repository: "team/repo".into(),
+                        base_branch: "main".into(),
+                        credential_env: "GITHUB_TOKEN".into(),
+                        enabled: true,
+                    }),
+                    atomic_git_http: true,
+                    git_bearer_token_env: None,
+                    main_branch: "main".into(),
+                    required_checks: vec![],
+                    allowed_image_prefix: String::new(),
+                    cloud_run: Default::default(),
+                    docker_compose: None,
+                    native_process: None,
+                }],
+            };
+            for expected in [0, 1, 1] {
+                enqueue_source_approved(&store, &config).unwrap();
+                let count: u32 = store
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM github_publications", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(count, expected);
+            }
+            let builds: u32 = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM managed_builds", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(builds, 0);
+            return;
+        }
+        // Give the child an isolated environment; never mutate process-wide
+        // broker settings while other Rust tests are running.
+        let root = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["config", "user.name", "Source test"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(root.path())
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        std::fs::write(root.path().join("README.md"), "accepted source").unwrap();
+        for args in [
+            vec!["add", "README.md"],
+            vec!["commit", "-m", "Source fixture"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(root.path())
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut approvals = 0;
+            let mut credentials = 0;
+            while approvals < 3 && Instant::now() < deadline {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(value) => value,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let length: usize = request
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["repository_id"], "repo");
+                let response = if request.starts_with("POST /tenant/project/source-credential ") {
+                    credentials += 1;
+                    json!({"token":"fixture-read-token", "expires_at":chrono::Utc::now()+chrono::Duration::minutes(30)})
+                } else {
+                    assert!(request.starts_with("POST /tenant/project/source-approval "));
+                    assert_eq!(body["branch"], "main");
+                    assert_eq!(body["commit_sha"].as_str().unwrap().len(), 40);
+                    assert_eq!(body["tree_sha"].as_str().unwrap().len(), 40);
+                    approvals += 1;
+                    json!({"approved": approvals > 1})
+                }.to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+            }
+            assert_eq!((credentials, approvals), (1, 3));
+        });
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sync::managed::tests::source_only_exports_require_approval",
+                "--nocapture",
+            ])
+            .env("SOURCE_EXPORT_TEST_ROOT", root.path())
+            .env("RELEASES_SOURCE_BROKER_URL", format!("http://{address}"))
+            .env("RELEASES_API_TOKEN", "x".repeat(40))
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
+    fn brokered_source_keeps_a_separate_mirror_writer() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("releases.db")).unwrap();
+        let selected: crate::managed::Project = serde_json::from_value(json!({
+            "source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":"https://source.example.test/team/repo.git","branch":"main","credential_broker":"studio"},
+            "mode":"disabled","revision":1,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]
+        })).unwrap();
+        store.configure_project(&selected).unwrap();
+        let mirror = ManagedMirror {
+            tenant_id: "tenant".into(),
+            project_id: "project".into(),
+            source_credential_env: "SOURCE_WRITER".into(),
+            github: GitHubConfig {
+                repository: "team/repo".into(),
+                base_branch: "main".into(),
+                credential_env: "GITHUB_TOKEN".into(),
+                enabled: false,
+            },
+        };
+        let config = projects(&store, &[mirror]).unwrap();
+        assert_eq!(
+            config.projects[0].git_bearer_token_env.as_deref(),
+            Some("SOURCE_WRITER")
+        );
+        assert!(
+            store
+                .managed_project("tenant", "project")
+                .unwrap()
+                .unwrap()
+                .source
+                .credential_broker
+                .is_some()
+        );
+    }
 
     #[test]
     fn only_current_published_builds_enter_the_existing_outbox() {
