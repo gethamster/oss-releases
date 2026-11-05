@@ -352,10 +352,9 @@ impl DaggerRunner {
             .stdin(Stdio::null())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log.try_clone()?));
-        if action.is_none() && !build.configuration.source_inputs.is_empty() {
-            let argument = recipe
-                .inputs_argument()
-                .ok_or("recipe lacks source inputs argument")?;
+        if action.is_none()
+            && let Some(argument) = recipe.inputs_argument()
+        {
             let inputs = self
                 .source_inputs
                 .as_ref()

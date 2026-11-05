@@ -95,6 +95,7 @@ fn managed_cli_reconciles_merged_source_without_legacy_service_configuration() {
         )
         .unwrap()
     };
+    assert!(runner().with_source_inputs(&first, &inputs).is_ok());
     assert!(runner().with_source_inputs(&pinned, &inputs).is_ok());
     pinned
         .configuration
