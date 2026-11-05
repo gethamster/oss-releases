@@ -2,8 +2,8 @@ use super::{Artifact, ArtifactStore, Outcome, Publication, PublicationState};
 use crate::store::Store;
 use futures_util::StreamExt;
 use object_store::{
-    ObjectMeta, ObjectStore, PutMode, PutOptions,
-    aws::{AmazonS3, AmazonS3Builder, S3ConditionalPut},
+    ObjectMeta, ObjectStore,
+    aws::{AmazonS3, AmazonS3Builder, AwsAuthorizer, S3ConditionalPut},
     path::Path,
 };
 use serde::{Deserialize, Serialize};
@@ -28,6 +28,9 @@ pub struct S3Publisher {
     store: AmazonS3,
     id: String,
     prefix: String,
+    endpoint: url::Url,
+    region: String,
+    client: reqwest::Client,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -114,6 +117,14 @@ impl S3Destination {
             store,
             id,
             prefix: self.prefix.clone(),
+            endpoint: endpoint.join(&format!("{}/", self.bucket))?,
+            region: self.region.clone(),
+            client: reqwest::Client::builder()
+                .redirect(reqwest::redirect::Policy::none())
+                .no_proxy()
+                .connect_timeout(std::time::Duration::from_secs(10))
+                .timeout(std::time::Duration::from_secs(300))
+                .build()?,
         })
     }
 }
@@ -189,21 +200,45 @@ impl S3Publisher {
             Err(object_store::Error::NotFound { .. }) => (),
             Err(_) => return Err("cannot inspect S3 artifact".into()),
         }
-        let bytes = std::fs::read(file)?;
-        match self
+        // Stream fixed-size buffers; the source is already verified and the
+        // conditional write remains atomic even after an uncertain response.
+        let input = tokio::fs::File::open(file).await?;
+        let stream = futures_util::stream::try_unfold(input, |mut input| async move {
+            use tokio::io::AsyncReadExt;
+            let mut buffer = vec![0; 64 * 1024];
+            let count = input.read(&mut buffer).await?;
+            if count == 0 {
+                Ok::<_, std::io::Error>(None)
+            } else {
+                buffer.truncate(count);
+                Ok(Some((buffer, input)))
+            }
+        });
+        let mut request = self
+            .client
+            .put(self.endpoint.join(&key)?)
+            .header(reqwest::header::CONTENT_LENGTH, artifact.size)
+            .header(reqwest::header::IF_NONE_MATCH, "*")
+            .body(reqwest::Body::wrap_stream(stream))
+            .build()?;
+        let credential = self
             .store
-            .put_opts(
-                &path,
-                bytes.into(),
-                PutOptions {
-                    mode: PutMode::Create,
-                    ..Default::default()
-                },
-            )
+            .credentials()
+            .get_credential()
             .await
+            .map_err(|_| "S3 publication credentials unavailable")?;
+        AwsAuthorizer::new(&credential, "s3", &self.region)
+            .with_sign_payload(false)
+            .authorize(&mut request, None);
+        let response = self
+            .client
+            .execute(request)
+            .await
+            .map_err(|_| "S3 publication incomplete; reconcile the same artifact")?;
+        if !response.status().is_success()
+            && response.status() != reqwest::StatusCode::PRECONDITION_FAILED
         {
-            Ok(_) | Err(object_store::Error::AlreadyExists { .. }) => (),
-            Err(_) => return Err("S3 publication incomplete; reconcile the same artifact".into()),
+            return Err("S3 publication incomplete; reconcile the same artifact".into());
         }
         let result = self
             .store
