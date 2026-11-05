@@ -87,6 +87,11 @@ have a unique enrolled scope. An artifact spool is required, and the project's
 current mode must be `publish` or `deploy`. Without this file automatic
 publication remains disabled.
 
+Set `publish_artifacts_with_step: true` on an operator-owned target when the
+same build also has a custom publication step. This publishes its retained
+download archives to the configured destination while the step publishes OCI
+images to their registry. The two destinations retain separate durable receipts.
+
 The service checks for pending publication every five seconds, handling one
 build per project and at most four projects concurrently. Publication has a
 five-minute attempt deadline. Failed and uncertain uploads retry against the
