@@ -49,7 +49,7 @@ impl GitHubConfig {
     pub fn remote(&self) -> String {
         format!("https://github.com/{}.git", self.repository)
     }
-    fn validate(&self) -> Result<(), Box<dyn Error>> {
+    pub(crate) fn validate(&self) -> Result<(), Box<dyn Error>> {
         let parts: Vec<_> = self.repository.split('/').collect();
         if parts.len() != 2
             || parts.iter().any(|p| {

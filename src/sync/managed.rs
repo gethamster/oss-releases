@@ -1,0 +1,189 @@
+//! Reuse the GitHub outbox for independently managed, published source builds.
+use super::*;
+use crate::{
+    config::GitHubConfig,
+    managed::{Build, Mode},
+    source::Provider,
+};
+
+#[derive(Clone, Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedMirror {
+    pub tenant_id: String,
+    pub project_id: String,
+    pub github: GitHubConfig,
+    pub source_credential_env: String,
+}
+
+fn projects(store: &Store, mirrors: &[ManagedMirror]) -> Result<Config> {
+    let mut projects = Vec::new();
+    let mut scopes = std::collections::BTreeSet::new();
+    for mirror in mirrors {
+        if !scopes.insert((&mirror.tenant_id, &mirror.project_id)) {
+            return Err("duplicate managed source mirror".into());
+        }
+        mirror.github.validate()?;
+        let project = store
+            .managed_project(&mirror.tenant_id, &mirror.project_id)?
+            .ok_or("managed source mirror has no registered project")?;
+        project.source.validate()?;
+        let mut writer = project.source.clone();
+        writer.credential_env = Some(mirror.source_credential_env.clone());
+        writer.validate()?;
+        if mirror.github.enabled && std::env::var(&mirror.source_credential_env).is_err() {
+            return Err("source mirror write credential is unavailable".into());
+        }
+        if !matches!(project.source.provider, Provider::OurGit)
+            || project.source.credential_env.is_none()
+        {
+            return Err("managed source mirror requires an Our Git source".into());
+        }
+        // The existing transport uses only these source fields. No deployment
+        // target is constructed or invoked by source synchronization.
+        projects.push(ProjectConfig {
+            tenant_id: mirror.tenant_id.clone(),
+            project_id: mirror.project_id.clone(),
+            git_remote: project.source.remote,
+            github: Some(mirror.github.clone()),
+            atomic_git_http: true,
+            git_bearer_token_env: Some(mirror.source_credential_env.clone()),
+            main_branch: project.source.branch,
+            required_checks: Vec::new(),
+            allowed_image_prefix: String::new(),
+            cloud_run: Default::default(),
+            docker_compose: None,
+            native_process: None,
+        });
+    }
+    Ok(Config { projects })
+}
+
+pub fn configure_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
+    configure(store, &projects(store, mirrors)?)
+}
+
+fn enqueue_published(store: &Store, config: &Config) -> Result<()> {
+    for project in &config.projects {
+        if !project.github.as_ref().is_some_and(|github| github.enabled) {
+            continue;
+        }
+        let selected = store
+            .managed_project(&project.tenant_id, &project.project_id)?
+            .ok_or("managed source project disappeared")?;
+        if !matches!(selected.mode, Mode::Publish | Mode::Deploy) {
+            continue;
+        }
+        let mut statement = store.conn.prepare(
+            "SELECT DISTINCT b.record_json FROM managed_builds b JOIN managed_publications p
+             ON p.tenant_id=b.tenant_id AND p.project_id=b.project_id
+             AND json_extract(p.record_json,'$.build_id')=b.id
+             WHERE b.tenant_id=?1 AND b.project_id=?2
+             AND json_extract(b.record_json,'$.state')='succeeded'
+             AND json_extract(p.record_json,'$.state')='succeeded'",
+        )?;
+        let rows = statement.query_map(params![project.tenant_id, project.project_id], |r| {
+            r.get::<_, String>(0)
+        })?;
+        for row in rows {
+            let build: Build = serde_json::from_str(&row?)?;
+            if selected.accepts_build(&build) {
+                store.conn.execute(
+                    "INSERT OR IGNORE INTO github_publications(tenant,project,id,sha) VALUES(?1,?2,?3,?4)",
+                    params![project.tenant_id, project.project_id, build.id, build.source.commit_sha],
+                )?;
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
+    let config = projects(store, mirrors)?;
+    enqueue_published(store, &config)?;
+    tick(store, &config)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn only_current_published_builds_enter_the_existing_outbox() {
+        let root = tempfile::tempdir().unwrap();
+        let store = Store::open(root.path().join("releases.db")).unwrap();
+        let selected: crate::managed::Project = serde_json::from_value(json!({
+            "source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":"https://source.example.test/team/repo.git","branch":"main","credential_env":"SOURCE_TOKEN"},
+            "mode":"publish","revision":1,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]
+        })).unwrap();
+        store.configure_project(&selected).unwrap();
+        let source = json!({"schema_version":1,"tenant_id":"tenant","project_id":"project","repository_id":"repo","branch_ref":"refs/heads/main","commit_sha":"a".repeat(40),"tree_sha":"b".repeat(40)});
+        let build: Build = serde_json::from_value(json!({"schema_version":1,"id":"c".repeat(64),"source_id":"d".repeat(64),"source":source,"configuration":{"mode":"publish","revision":1,"repository_id":"repo","branch":"main","recipe":"release.json","recipe_sha256":"e".repeat(64),"platform":"linux/amd64","required_checks":["test"]},"state":"succeeded"})).unwrap();
+        store
+            .conn
+            .execute(
+                "INSERT INTO managed_builds VALUES(?1,'tenant','project',?2)",
+                params![build.id, serde_json::to_string(&build).unwrap()],
+            )
+            .unwrap();
+        let config = Config {
+            projects: vec![ProjectConfig {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+                git_remote: selected.source.remote.clone(),
+                github: Some(GitHubConfig {
+                    repository: "team/repo".into(),
+                    base_branch: "main".into(),
+                    credential_env: "GITHUB_TOKEN".into(),
+                    enabled: true,
+                }),
+                atomic_git_http: true,
+                git_bearer_token_env: Some("SOURCE_TOKEN".into()),
+                main_branch: "main".into(),
+                required_checks: vec![],
+                allowed_image_prefix: String::new(),
+                cloud_run: Default::default(),
+                docker_compose: None,
+                native_process: None,
+            }],
+        };
+        enqueue_published(&store, &config).unwrap();
+        let count = || {
+            store
+                .conn
+                .query_row("SELECT COUNT(*) FROM github_publications", [], |r| {
+                    r.get::<_, u32>(0)
+                })
+                .unwrap()
+        };
+        assert_eq!(count(), 0);
+        store
+            .conn
+            .execute(
+                "INSERT INTO managed_publications VALUES('publication','tenant','project',?1)",
+                params![json!({"build_id":build.id,"state":"failed"}).to_string()],
+            )
+            .unwrap();
+        enqueue_published(&store, &config).unwrap();
+        assert_eq!(count(), 0);
+        store
+            .conn
+            .execute(
+                "UPDATE managed_publications SET record_json=?1",
+                params![json!({"build_id":build.id,"state":"succeeded"}).to_string()],
+            )
+            .unwrap();
+        enqueue_published(&store, &config).unwrap();
+        enqueue_published(&store, &config).unwrap();
+        assert_eq!(count(), 1);
+        store
+            .conn
+            .execute("DELETE FROM github_publications", [])
+            .unwrap();
+        let mut changed = selected;
+        changed.revision = 2;
+        store.configure_project(&changed).unwrap();
+        enqueue_published(&store, &config).unwrap();
+        assert_eq!(count(), 0);
+    }
+}
