@@ -422,27 +422,44 @@ fn import_refs(
     refs: &[(String, String)],
 ) -> Result<()> {
     let g = p.github.as_ref().ok_or("missing GitHub config")?;
-    // Mark disappearance only after a complete, successful remote inventory.
+    // Inventory immutable imports once; retained refs still fence every retry.
+    let existing: std::collections::BTreeMap<_, _> = heads(
+        dir,
+        &p.git_remote,
+        p.git_bearer_token_env.as_deref(),
+        &["refs/heads/imports/github/*"],
+    )?
+    .into_iter()
+    .collect();
+    let mut missing = Vec::new();
     for (source, sha) in refs {
         let archived = archive(source, sha);
-        let existing = heads(
-            dir,
-            &p.git_remote,
-            p.git_bearer_token_env.as_deref(),
-            &[&archived],
-        )?;
-        if existing.iter().any(|(_, s)| s == sha) {
-            continue;
+        if let Some(observed) = existing.get(&archived) {
+            if observed != sha {
+                return Err("immutable import ref conflict".into());
+            }
+        } else {
+            missing.push((sha, archived));
         }
-        if !existing.is_empty() {
-            return Err("immutable import ref conflict".into());
+    }
+    // Bound argv and transfer sizes while amortizing authentication and pack work.
+    for batch in missing.chunks(64) {
+        let hashes: std::collections::BTreeSet<_> =
+            batch.iter().map(|(sha, _)| sha.as_str()).collect();
+        let mut fetch = vec!["fetch", "--no-tags", remote];
+        fetch.extend(hashes);
+        git(dir, &fetch, github_token)?;
+        let specs: Vec<_> = batch
+            .iter()
+            .map(|(sha, archived)| format!("{sha}:{archived}"))
+            .collect();
+        let mut push = vec!["push"];
+        if p.atomic_git_http {
+            push.push("--atomic");
         }
-        git(dir, &["fetch", "--no-tags", remote, sha], github_token)?;
-        git(
-            dir,
-            &["push", &p.git_remote, &format!("{sha}:{archived}")],
-            p.git_bearer_token_env.as_deref(),
-        )?;
+        push.push(&p.git_remote);
+        push.extend(specs.iter().map(String::as_str));
+        git(dir, &push, p.git_bearer_token_env.as_deref())?;
     }
 
     if let Some((_, sha)) = refs
