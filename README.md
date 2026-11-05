@@ -595,16 +595,22 @@ bounded chunks. Source and registry credentials are not part of the input.
 outbox for independently managed Our Git projects. Add `--once` for one pass.
 The file lists `{ "tenant_id", "project_id", "source_credential_env", "github" }` entries, where `github`
 is the existing repository/base-branch/credential-environment configuration.
-Each project must already have an operator-configured Our Git source and
-credential reference. `source_credential_env` names the separate source writer
-used to retain imported GitHub refs; builds keep their read-only credential.
+Each project must already have an operator-configured Our Git source, using
+its read credential or the Studio credential broker. `source_credential_env`
+names the separate source writer used to retain imported GitHub refs; builds
+keep their read-only access.
 Keep one complete mirror configuration per database.
 
-Imported branches and pull requests never advance source main. Only a successful
+Imported branches and pull requests never advance source main. For a
+Studio-brokered source, the mirror reads the current revision and requires the
+Source service's exact repository, branch, commit, and tree approval before
+queuing that revision in the existing GitHub outbox. This also exports approved
+source-only projects without requiring an artifact build. Source ancestry and
+branch protection still govern writes; an unapproved revision is never exported.
+
+Independently configured hosts retain publication-based export: a successful
 artifact publication for a successful build matching current enabled project
 settings queues its exact source commit and immutable release tag for GitHub.
-Build-only, failed, unpublished, disabled, or superseded work cannot queue an
-export. Source ancestry and branch protection still govern writes. Retries use
-the durable outbox and never rebuild or deploy artifacts. Studio-brokered source
-credentials remain with the Studio integration; this command accepts explicit
-operator source credentials only.
+Build-only, failed, unpublished, disabled, or superseded work cannot use that
+publication path. Both paths use the durable outbox; synchronization never
+rebuilds or deploys artifacts.

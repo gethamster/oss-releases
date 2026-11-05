@@ -96,8 +96,48 @@ fn enqueue_published(store: &Store, config: &Config) -> Result<()> {
     Ok(())
 }
 
+/// Source approval is sufficient for source export, including source-only projects.
+/// Build and artifact publication remain independent consumers of the same revision.
+fn enqueue_source_approved(store: &Store, config: &Config) -> Result<()> {
+    for project in &config.projects {
+        if !project.github.as_ref().is_some_and(|github| github.enabled) {
+            continue;
+        }
+        let selected = store
+            .managed_project(&project.tenant_id, &project.project_id)?
+            .ok_or("managed source project disappeared")?;
+        // Independently configured hosts retain their publication-based contract.
+        // Only the explicit Studio approval endpoint authorizes this source path.
+        if !matches!(
+            selected.source.credential_broker,
+            Some(crate::source::CredentialBroker::Studio)
+        ) {
+            continue;
+        }
+        let snapshot = selected.source.observe()?;
+        if !selected
+            .source
+            .permits_revision(store, &snapshot.revision)?
+        {
+            continue;
+        }
+        let id = store.record_source(&snapshot.revision)?;
+        store.conn.execute(
+            "INSERT OR IGNORE INTO github_publications(tenant,project,id,sha) VALUES(?1,?2,?3,?4)",
+            params![
+                project.tenant_id,
+                project.project_id,
+                id,
+                snapshot.revision.commit_sha
+            ],
+        )?;
+    }
+    Ok(())
+}
+
 pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
     let config = projects(store, mirrors)?;
+    enqueue_source_approved(store, &config)?;
     enqueue_published(store, &config)?;
     tick(store, &config)
 }
