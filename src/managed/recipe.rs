@@ -20,6 +20,8 @@ pub struct DaggerRecipe {
     #[serde(default)]
     variables_argument: Option<String>,
     #[serde(default)]
+    source_argument: Option<String>,
+    #[serde(default)]
     secret_arguments: BTreeMap<String, String>,
     #[serde(default)]
     secret_versions_argument: Option<String>,
@@ -134,6 +136,13 @@ impl DaggerRecipe {
         }
         let expected: BTreeSet<_> = required.iter().collect();
         if self.schema_version != 1
+            || self.source_argument.as_ref().is_some_and(|arg| {
+                !function(arg)
+                    || ["platform", "source"].contains(&arg.as_str())
+                    || Some(arg) == self.variables_argument.as_ref()
+                    || Some(arg) == self.secret_versions_argument.as_ref()
+                    || self.secret_arguments.values().any(|other| other == arg)
+            })
             || self.variables_argument.as_ref().is_some_and(|argument| {
                 !function(argument) || ["platform", "source"].contains(&argument.as_str())
             })
@@ -172,6 +181,10 @@ impl DaggerRecipe {
 
     pub fn variables_argument(&self) -> Option<&str> {
         self.variables_argument.as_deref()
+    }
+
+    pub fn source_argument(&self) -> Option<&str> {
+        self.source_argument.as_deref()
     }
 
     pub fn secret_arguments(&self) -> &BTreeMap<String, String> {
@@ -214,6 +227,12 @@ mod tests {
         recipe.variables_argument = Some("platform".into());
         assert!(recipe.validate(&["unit".into()]).is_err());
         recipe.variables_argument = Some("variables".into());
+        assert!(recipe.validate(&["unit".into()]).is_ok());
+        recipe.source_argument = Some("variables".into());
+        assert!(recipe.validate(&["unit".into()]).is_err());
+        recipe.source_argument = Some("source".into());
+        assert!(recipe.validate(&["unit".into()]).is_err());
+        recipe.source_argument = Some("source-identity".into());
         assert!(recipe.validate(&["unit".into()]).is_ok());
         recipe.module = "../outside".into();
         assert!(recipe.validate(&["unit".into()]).is_err());

@@ -341,6 +341,13 @@ impl DaggerRunner {
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log.try_clone()?));
         let step = action.and_then(|(action, _)| recipe.step(action.phase));
+        if action.is_none()
+            && let Some(argument) = recipe.source_argument()
+        {
+            command
+                .arg(format!("--{argument}"))
+                .arg(serde_json::to_string(&build.source)?);
+        }
         let bindings = action.and_then(|(action, _)| action.phase.bindings(build));
         let variables = bindings
             .map(|b| &b.variables)
