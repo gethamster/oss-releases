@@ -182,6 +182,12 @@ argument declaration rejects a nonempty snapshot instead of silently ignoring it
 The component's own recipe accepts build variables and protects its cache and
 execution paths from being overridden.
 
+A recipe can also declare `"source_argument": "source-identity"` to receive the
+admitted source record as JSON in each check and build. It contains the exact
+commit and tree used by the worker, without repository credentials. Native
+package recipes can use this identity when an exported tree has no commit
+metadata; it cannot be replaced by a configured build variable.
+
 GitHub sources also require read access to pull requests. GitHub must confirm
 that the exact branch commit is a completed PR merge into that same repository
 and branch. Open PRs, test merge commits, and direct branch pushes do not qualify.
