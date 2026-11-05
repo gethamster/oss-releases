@@ -114,21 +114,40 @@ fn enqueue_source_approved(store: &Store, config: &Config) -> Result<()> {
         ) {
             continue;
         }
-        let snapshot = selected.source.observe()?;
-        if !selected
-            .source
-            .permits_revision(store, &snapshot.revision)?
-        {
+        // Only the ref advertisement is polled once its tree is retained. Pending
+        // review still rechecks Source without downloading every blob again.
+        let directory = tempfile::tempdir()?;
+        let branch = format!("refs/heads/{}", selected.source.branch);
+        let advertised = heads(
+            directory.path(),
+            &project.git_remote,
+            project.git_bearer_token_env.as_deref(),
+            &[&branch],
+        )?;
+        let Some((_, commit)) = advertised.into_iter().find(|(name, _)| name == &branch) else {
+            continue;
+        };
+        use rusqlite::OptionalExtension;
+        let retained: Option<String> = store.conn.query_row(
+            "SELECT record_json FROM source_revisions WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.repository_id')=?3 AND json_extract(record_json,'$.branch_ref')=?4 AND json_extract(record_json,'$.commit_sha')=?5 LIMIT 1",
+            params![project.tenant_id, project.project_id, selected.source.repository_id, branch, commit],
+            |row| row.get(0),
+        ).optional()?;
+        let revision: crate::source::MergedRevision = match retained {
+            Some(value) => serde_json::from_str(&value)?,
+            None => selected.source.observe()?.revision,
+        };
+        let id = store.record_source(&revision)?;
+        if !selected.source.permits_revision(store, &revision)? {
             continue;
         }
-        let id = store.record_source(&snapshot.revision)?;
         store.conn.execute(
             "INSERT OR IGNORE INTO github_publications(tenant,project,id,sha) VALUES(?1,?2,?3,?4)",
             params![
                 project.tenant_id,
                 project.project_id,
                 id,
-                snapshot.revision.commit_sha
+                revision.commit_sha
             ],
         )?;
     }
