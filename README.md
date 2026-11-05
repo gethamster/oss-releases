@@ -266,7 +266,7 @@ are excluded from the transfer. The worker independently verifies the tree.
 Controllers return each artifact or log with
 `PUT .../builds/{id}/artifacts/{sha256}`, the service bearer, an
 `x-release-claim` header containing the current fencing token, and an exact
-`Content-Length`. Artifact transfers are limited to 2 GiB and five minutes. Source archives remain limited to 256 MiB. The service
+`Content-Length`. Artifact and source transfers are limited to 2 GiB and five minutes. Source export and extraction stream through private files, and the worker verifies the complete Git tree. The service
 verifies the size and digest and returns 204 only after immutable retention.
 An expired or replaced claim returns 409; a byte mismatch returns 422. Repeating
 a valid transfer reuses the retained bytes. Uploading bytes does not complete a

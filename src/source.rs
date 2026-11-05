@@ -18,6 +18,9 @@ mod github;
 mod store;
 pub(crate) use store::schema;
 
+/// Maximum source archive and expanded tree size; transfers and extraction stream to disk.
+pub const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Source {

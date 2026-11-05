@@ -1,4 +1,4 @@
-use super::{MergedRevision, Provider, Snapshot, Source, git};
+use super::{MAX_SOURCE_BYTES, MergedRevision, Provider, Snapshot, Source, git};
 use std::{
     error::Error,
     fs,
@@ -38,7 +38,7 @@ impl Snapshot {
     ) -> Result<Self, Box<dyn Error>> {
         revision.validate()?;
         let directory = tempfile::tempdir()?;
-        let mut archive = tar::Archive::new(input);
+        let mut archive = tar::Archive::new(input.take(MAX_SOURCE_BYTES));
         let mut bytes = 0u64;
         for (count, entry) in archive.entries()?.enumerate() {
             if count >= 100_000 {
@@ -56,7 +56,7 @@ impl Snapshot {
             bytes = bytes
                 .checked_add(entry.size())
                 .ok_or("source archive size overflow")?;
-            if bytes > 256 * 1024 * 1024 {
+            if bytes > MAX_SOURCE_BYTES {
                 return Err("source archive exceeds worker input allowance".into());
             }
             if !entry.unpack_in(directory.path())? {
