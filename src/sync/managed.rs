@@ -12,6 +12,7 @@ pub struct ManagedMirror {
     pub tenant_id: String,
     pub project_id: String,
     pub github: GitHubConfig,
+    pub source_credential_env: String,
 }
 
 fn projects(store: &Store, mirrors: &[ManagedMirror]) -> Result<Config> {
@@ -26,6 +27,12 @@ fn projects(store: &Store, mirrors: &[ManagedMirror]) -> Result<Config> {
             .managed_project(&mirror.tenant_id, &mirror.project_id)?
             .ok_or("managed source mirror has no registered project")?;
         project.source.validate()?;
+        let mut writer = project.source.clone();
+        writer.credential_env = Some(mirror.source_credential_env.clone());
+        writer.validate()?;
+        if mirror.github.enabled && std::env::var(&mirror.source_credential_env).is_err() {
+            return Err("source mirror write credential is unavailable".into());
+        }
         if !matches!(project.source.provider, Provider::OurGit)
             || project.source.credential_env.is_none()
         {
@@ -39,7 +46,7 @@ fn projects(store: &Store, mirrors: &[ManagedMirror]) -> Result<Config> {
             git_remote: project.source.remote,
             github: Some(mirror.github.clone()),
             atomic_git_http: true,
-            git_bearer_token_env: project.source.credential_env,
+            git_bearer_token_env: Some(mirror.source_credential_env.clone()),
             main_branch: project.source.branch,
             required_checks: Vec::new(),
             allowed_image_prefix: String::new(),

@@ -537,10 +537,12 @@ source cannot choose the worker or access the controller's credentials.
 `releases managed-sync --config /private/source-mirrors.json --database
 /private/releases.db` runs the existing fenced GitHub importer and publication
 outbox for independently managed Our Git projects. Add `--once` for one pass.
-The file lists `{ "tenant_id", "project_id", "github" }` entries, where `github`
+The file lists `{ "tenant_id", "project_id", "source_credential_env", "github" }` entries, where `github`
 is the existing repository/base-branch/credential-environment configuration.
 Each project must already have an operator-configured Our Git source and
-credential reference. Keep one complete mirror configuration per database.
+credential reference. `source_credential_env` names the separate source writer
+used to retain imported GitHub refs; builds keep their read-only credential.
+Keep one complete mirror configuration per database.
 
 Imported branches and pull requests never advance source main. Only a successful
 artifact publication for a successful build matching current enabled project
