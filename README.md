@@ -563,7 +563,8 @@ and 2 GiB transfer bound as source archives. A recipe declares
 `inputs_argument` for its Dagger Directory argument. The worker receives
 `--source-inputs /private/inputs`, reopens every bundle, checks its commit and
 tree against the frozen build, and passes a private directory containing only
-`source.bundle` and the named input bundles. The combined bundle size is limited
+`source.bundle` and the named input bundles. Restoration uses Git clone to retain
+the exported shallow boundary; it never fetches missing parent history. The combined bundle size is limited
 to 2 GiB. A missing or mismatched input fails before recipe execution.
 
 ### Managed source mirrors

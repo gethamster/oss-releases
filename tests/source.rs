@@ -22,6 +22,10 @@ fn managed_cli_reconciles_merged_source_without_legacy_service_configuration() {
     git(path, &["init", "--quiet", "-b", "main"]);
     git(path, &["config", "user.name", "Source test"]);
     git(path, &["config", "user.email", "source@example.test"]);
+    git(
+        path,
+        &["commit", "--quiet", "--allow-empty", "-m", "parent"],
+    );
     std::fs::write(
         path.join("recipe.json"),
         r#"{"schema_version":1,"module":".","build":"build","checks":{"test":"test"}}"#,

@@ -1,6 +1,6 @@
 //! Verify and stage credential-free source bundles before invoking a recipe.
 use super::Build;
-use crate::source::{MAX_SOURCE_BYTES, Provider, Source};
+use crate::source::{MAX_SOURCE_BYTES, Snapshot};
 use std::{error::Error, fs, path::Path};
 
 pub(super) fn stage(build: &Build, inputs: &Path) -> Result<tempfile::TempDir, Box<dyn Error>> {
@@ -28,21 +28,7 @@ pub(super) fn stage(build: &Build, inputs: &Path) -> Result<tempfile::TempDir, B
         }
         let target = staged.path().join(format!("{name}.bundle"));
         fs::copy(path, &target)?;
-        let source = Source {
-            provider: Provider::OurGit,
-            tenant_id: revision.tenant_id.clone(),
-            project_id: revision.project_id.clone(),
-            repository_id: revision.repository_id.clone(),
-            remote: target.to_str().ok_or("invalid source input path")?.into(),
-            branch: revision
-                .branch_ref
-                .strip_prefix("refs/heads/")
-                .ok_or("invalid source input branch")?
-                .into(),
-            credential_env: None,
-            credential_broker: None,
-        };
-        source.checkout(revision)?;
+        Snapshot::from_bundle(revision.clone(), &target)?;
     }
     Ok(staged)
 }
