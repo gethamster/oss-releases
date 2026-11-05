@@ -5,25 +5,26 @@ use axum::{
     http::{HeaderMap, StatusCode},
     response::Response,
 };
+use releases::source::MAX_SOURCE_BYTES;
 use releases::store::Store;
 use std::io::{self, Seek, Write};
 
 struct Bounded {
     file: std::fs::File,
-    remaining: usize,
+    remaining: u64,
     exhausted: bool,
 }
 
 impl Write for Bounded {
     fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
-        if bytes.len() > self.remaining {
+        if bytes.len() as u64 > self.remaining {
             self.exhausted = true;
             return Err(io::Error::other(
                 "source archive exceeds transfer allowance",
             ));
         }
         let written = self.file.write(bytes)?;
-        self.remaining -= written;
+        self.remaining -= written as u64;
         Ok(written)
     }
     fn flush(&mut self) -> io::Result<()> {
@@ -53,7 +54,7 @@ pub(super) async fn download(
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let mut output = Bounded {
             file: tempfile::tempfile().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-            remaining: 256 * 1024 * 1024,
+            remaining: MAX_SOURCE_BYTES,
             exhausted: false,
         };
         if snapshot.archive(&mut output).is_err() {
