@@ -1005,6 +1005,7 @@ fn source_inputs_participate_in_build_identity_and_cannot_cross_tenants() {
 #[test]
 fn artifact_inputs_require_success_exact_bytes_and_the_same_tenant() {
     use releases::managed::ArtifactInput;
+    use sha2::{Digest, Sha256};
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path().join("release.db")).unwrap();
     let source_id = store.record_source(&source()).unwrap();
@@ -1013,7 +1014,7 @@ fn artifact_inputs_require_success_exact_bytes_and_the_same_tenant() {
         .unwrap();
     let artifact = Artifact {
         name: "component.tar.gz".into(),
-        sha256: "d".repeat(64),
+        sha256: hex::encode(Sha256::digest(b"ok")),
         size: 2,
     };
     let mut inputs = std::collections::BTreeMap::from([(
@@ -1021,6 +1022,7 @@ fn artifact_inputs_require_success_exact_bytes_and_the_same_tenant() {
         ArtifactInput {
             project_id: "project".into(),
             build_id: build.id.clone(),
+            receipt_sha256: "0".repeat(64),
             artifacts: vec![artifact.clone()],
         },
     )]);
@@ -1046,8 +1048,43 @@ fn artifact_inputs_require_success_exact_bytes_and_the_same_tenant() {
             },
         )
         .unwrap();
+    let finished = store
+        .find_build("tenant", "project", &build.id)
+        .unwrap()
+        .unwrap();
+    let receipt = store
+        .build_result("tenant", "project", &build.id)
+        .unwrap()
+        .unwrap();
+    let bytes = releases::managed::artifact_input_receipt(&finished, &receipt).unwrap();
+    inputs.get_mut("component").unwrap().receipt_sha256 = hex::encode(Sha256::digest(&bytes));
     store.validate_artifact_inputs("tenant", &inputs).unwrap();
     assert!(store.validate_artifact_inputs("other", &inputs).is_err());
+    let incoming = tempfile::tempdir().unwrap();
+    let directory = incoming.path().join("component");
+    std::fs::create_dir_all(directory.join("artifacts")).unwrap();
+    std::fs::write(directory.join("receipt.json"), &bytes).unwrap();
+    let artifact_path = directory.join("artifacts/component.tar.gz");
+    std::fs::write(&artifact_path, b"ok").unwrap();
+    let mut assembly = build.clone();
+    assembly.configuration.artifact_inputs = inputs.clone();
+    let stage = || {
+        releases::managed::DaggerRunner::new(
+            "/bin/true".into(),
+            "native://fixture".into(),
+            std::time::Duration::from_secs(1),
+            1024,
+        )
+        .unwrap()
+        .with_artifact_inputs(&assembly, incoming.path())
+    };
+    assert!(stage().is_ok());
+    std::fs::write(&artifact_path, b"no").unwrap();
+    assert!(stage().is_err());
+    std::fs::write(&artifact_path, b"ok").unwrap();
+    std::fs::write(directory.join("receipt.json"), b"{}").unwrap();
+    assert!(stage().is_err());
+
     inputs.get_mut("component").unwrap().artifacts[0].size += 1;
     assert!(store.validate_artifact_inputs("tenant", &inputs).is_err());
 }

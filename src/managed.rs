@@ -18,7 +18,7 @@ mod artifact_inputs;
 mod secret_input;
 mod secrets;
 mod source_inputs;
-pub use artifact_inputs::ArtifactInput;
+pub use artifact_inputs::{ArtifactInput, artifact_input_receipt};
 pub use secrets::{Bindings, SecretBinding};
 mod actions;
 pub use actions::{Action, ActionClaim, ActionState, Phase};

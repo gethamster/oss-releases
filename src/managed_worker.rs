@@ -40,6 +40,8 @@ pub struct Execute {
     #[arg(long)]
     source_inputs: Option<PathBuf>,
     #[arg(long)]
+    artifact_inputs: Option<PathBuf>,
+    #[arg(long)]
     artifact_spool: PathBuf,
     #[arg(long)]
     dagger: PathBuf,
@@ -143,6 +145,11 @@ impl Execute {
         )?;
         let runner = if let Some(inputs) = &self.source_inputs {
             runner.with_source_inputs(&build, inputs)?
+        } else {
+            runner
+        };
+        let runner = if let Some(inputs) = &self.artifact_inputs {
+            runner.with_artifact_inputs(&build, inputs)?
         } else {
             runner
         };

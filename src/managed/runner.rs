@@ -21,6 +21,7 @@ pub struct DaggerRunner {
     timeout: Duration,
     max_artifact_bytes: u64,
     source_inputs: Option<tempfile::TempDir>,
+    artifact_inputs: Option<tempfile::TempDir>,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -109,6 +110,7 @@ impl DaggerRunner {
             timeout,
             max_artifact_bytes,
             source_inputs: None,
+            artifact_inputs: None,
         })
     }
 
@@ -119,6 +121,16 @@ impl DaggerRunner {
         inputs: &Path,
     ) -> Result<Self, Box<dyn Error>> {
         self.source_inputs = Some(super::source_inputs::stage(build, inputs)?);
+        Ok(self)
+    }
+
+    /// Verify and retain completed component outputs before invoking the recipe.
+    pub fn with_artifact_inputs(
+        mut self,
+        build: &Build,
+        inputs: &Path,
+    ) -> Result<Self, Box<dyn Error>> {
+        self.artifact_inputs = Some(super::artifact_inputs::stage(build, inputs)?);
         Ok(self)
     }
 
@@ -359,6 +371,15 @@ impl DaggerRunner {
                 .source_inputs
                 .as_ref()
                 .ok_or("verified source inputs are missing")?;
+            command.arg(format!("--{argument}")).arg(inputs.path());
+        }
+        if action.is_none()
+            && let Some(argument) = recipe.artifact_inputs_argument()
+        {
+            let inputs = self
+                .artifact_inputs
+                .as_ref()
+                .ok_or("verified artifact inputs are missing")?;
             command.arg(format!("--{argument}")).arg(inputs.path());
         }
         let step = action.and_then(|(action, _)| recipe.step(action.phase));
