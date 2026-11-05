@@ -22,6 +22,10 @@ fn managed_cli_reconciles_merged_source_without_legacy_service_configuration() {
     git(path, &["init", "--quiet", "-b", "main"]);
     git(path, &["config", "user.name", "Source test"]);
     git(path, &["config", "user.email", "source@example.test"]);
+    git(
+        path,
+        &["commit", "--quiet", "--allow-empty", "-m", "parent"],
+    );
     std::fs::write(
         path.join("recipe.json"),
         r#"{"schema_version":1,"module":".","build":"build","checks":{"test":"test"}}"#,
@@ -60,10 +64,19 @@ fn managed_cli_reconciles_merged_source_without_legacy_service_configuration() {
     assert_eq!(run(), first);
     let configured: releases::managed::Project = serde_json::from_value(project.clone()).unwrap();
     let snapshot = configured.source.checkout(&first.source).unwrap();
+    assert!(
+        snapshot.bundle().is_err(),
+        "incomplete history cannot form a standalone bundle"
+    );
     let inputs = path.join("source-inputs");
     std::fs::create_dir(&inputs).unwrap();
     std::io::copy(
-        &mut snapshot.bundle().unwrap(),
+        &mut configured
+            .source
+            .checkout_for_bundle(&first.source)
+            .unwrap()
+            .bundle()
+            .unwrap(),
         &mut std::fs::File::create(inputs.join("source.bundle")).unwrap(),
     )
     .unwrap();
@@ -172,7 +185,11 @@ fn snapshots_only_the_selected_merged_branch_without_changing_it() {
     );
     let bundle = path.join("source.bundle");
     std::io::copy(
-        &mut restored.bundle().unwrap(),
+        &mut source
+            .checkout_for_bundle(&revision)
+            .unwrap()
+            .bundle()
+            .unwrap(),
         &mut std::fs::File::create(&bundle).unwrap(),
     )
     .unwrap();

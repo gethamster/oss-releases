@@ -136,7 +136,7 @@ pub(super) async fn bundle(
         }
         let snapshot = configured
             .source
-            .checkout(&revision)
+            .checkout_for_bundle(&revision)
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let file = snapshot.bundle().map_err(|_| StatusCode::BAD_GATEWAY)?;
         Ok((file, revision))
