@@ -555,7 +555,7 @@ in the owning control service. Names are lowercase letters, digits, and hyphens;
 `source` is reserved for the build's own repository.
 
 `GET .../builds/{id}/source-bundles/{name}` streams the named input as a
-self-contained Git bundle, preserving its original commit and tree. `source`
+self-contained Git bundle with reachable history, preserving its original commit and tree. `source`
 selects the build repository. Export checks both project scopes, the current
 configuration, and the source approval policy. Repository configuration and
 credentials are excluded. The response uses the same immutable identity headers
@@ -563,8 +563,7 @@ and 2 GiB transfer bound as source archives. A recipe declares
 `inputs_argument` for its Dagger Directory argument. The worker receives
 `--source-inputs /private/inputs`, reopens every bundle, checks its commit and
 tree against the frozen build, and passes a private directory containing only
-`source.bundle` and the named input bundles. Restoration uses Git clone to retain
-the exported shallow boundary; it never fetches missing parent history. The combined bundle size is limited
+`source.bundle` and the named input bundles. Restoration uses Git clone and verifies graph connectivity; incomplete shallow exports are rejected before transfer. The combined bundle size is limited
 to 2 GiB. A missing or mismatched input fails before recipe execution.
 
 ### Managed source mirrors

@@ -10,7 +10,7 @@ use std::{
 };
 
 impl Snapshot {
-    /// Restore a bundle through Git clone so its shallow boundary is preserved.
+    /// Restore the original commit identity from a standalone Git bundle.
     pub fn from_bundle(revision: MergedRevision, bundle: &Path) -> Result<Self, Box<dyn Error>> {
         revision.validate()?;
         let metadata = std::fs::symlink_metadata(bundle)?;
@@ -35,6 +35,17 @@ impl Snapshot {
         git(
             directory.path(),
             &["clone", "--quiet", "--no-checkout", &source.remote, "."],
+            &source,
+            false,
+        )?;
+        git(
+            directory.path(),
+            &[
+                "fsck",
+                "--connectivity-only",
+                "--no-reflogs",
+                "--no-dangling",
+            ],
             &source,
             false,
         )?;
@@ -65,8 +76,27 @@ impl Snapshot {
         })
     }
 
-    /// Export the exact checked-out commit as a self-contained shallow bundle.
+    /// Export the exact checked-out commit and its reachable history.
     pub fn bundle(&self) -> Result<File, Box<dyn Error>> {
+        let local = Source {
+            provider: Provider::OurGit,
+            tenant_id: self.revision.tenant_id.clone(),
+            project_id: self.revision.project_id.clone(),
+            repository_id: self.revision.repository_id.clone(),
+            remote: self.path().to_string_lossy().into(),
+            branch: "main".into(),
+            credential_env: None,
+            credential_broker: None,
+        };
+        if git(
+            self.path(),
+            &["rev-parse", "--is-shallow-repository"],
+            &local,
+            false,
+        )? != "false"
+        {
+            return Err("standalone source bundles require complete reachable history".into());
+        }
         let mut output = tempfile::tempfile()?;
         let mut command = Command::new("git");
         command

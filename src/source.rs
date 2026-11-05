@@ -210,12 +210,28 @@ fn git(
 
 impl Source {
     pub fn observe(&self) -> Result<Snapshot, Box<dyn Error>> {
-        self.snapshot(None)
+        self.snapshot(None, false)
     }
 
     /// Materialize a previously retained merged revision, even after the branch
     /// advances. Callers obtain this identity from the trusted build record.
     pub fn checkout(&self, revision: &MergedRevision) -> Result<Snapshot, Box<dyn Error>> {
+        self.checkout_snapshot(revision, false)
+    }
+
+    /// Retain reachable history when exporting a standalone Git bundle.
+    pub fn checkout_for_bundle(
+        &self,
+        revision: &MergedRevision,
+    ) -> Result<Snapshot, Box<dyn Error>> {
+        self.checkout_snapshot(revision, true)
+    }
+
+    fn checkout_snapshot(
+        &self,
+        revision: &MergedRevision,
+        complete: bool,
+    ) -> Result<Snapshot, Box<dyn Error>> {
         revision.validate()?;
         if revision.tenant_id != self.tenant_id
             || revision.project_id != self.project_id
@@ -224,7 +240,7 @@ impl Source {
         {
             return Err("retained source does not belong to this project and branch".into());
         }
-        let snapshot = self.snapshot(Some(&revision.commit_sha))?;
+        let snapshot = self.snapshot(Some(&revision.commit_sha), complete)?;
         if &snapshot.revision != revision {
             return Err("source objects differ from the retained merged revision".into());
         }
@@ -265,7 +281,7 @@ impl Source {
         Ok(())
     }
 
-    fn snapshot(&self, target: Option<&str>) -> Result<Snapshot, Box<dyn Error>> {
+    fn snapshot(&self, target: Option<&str>, complete: bool) -> Result<Snapshot, Box<dyn Error>> {
         self.validate()?;
         let reference = format!("refs/heads/{}", self.branch);
         let directory = tempfile::tempdir()?;
@@ -276,19 +292,12 @@ impl Source {
             self,
             false,
         )?;
-        git(
-            directory.path(),
-            &[
-                "fetch",
-                "--quiet",
-                "--no-tags",
-                "--depth=1",
-                "origin",
-                target.unwrap_or(&reference),
-            ],
-            self,
-            true,
-        )?;
+        let mut fetch = vec!["fetch", "--quiet", "--no-tags"];
+        if !complete {
+            fetch.push("--depth=1");
+        }
+        fetch.extend(["origin", target.unwrap_or(&reference)]);
+        git(directory.path(), &fetch, self, true)?;
         let commit_sha = git(
             directory.path(),
             &["rev-parse", "FETCH_HEAD^{commit}"],
