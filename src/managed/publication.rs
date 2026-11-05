@@ -2,7 +2,7 @@ use super::{Artifact, ArtifactStore, Outcome, Publication, PublicationState};
 use crate::store::Store;
 use futures_util::StreamExt;
 use object_store::{
-    ObjectMeta, ObjectStore,
+    ClientOptions, ObjectMeta, ObjectStore,
     aws::{AmazonS3, AmazonS3Builder, AwsAuthorizer, S3ConditionalPut},
     path::Path,
 };
@@ -103,6 +103,9 @@ impl S3Destination {
             .with_allow_http(local)
             .with_virtual_hosted_style_request(false)
             .with_conditional_put(S3ConditionalPut::ETagMatch)
+            .with_client_options(
+                ClientOptions::new().with_timeout(std::time::Duration::from_secs(300)),
+            )
             .with_access_key_id(credential(&self.access_key_env)?)
             .with_secret_access_key(credential(&self.secret_key_env)?)
             .build()
@@ -305,6 +308,7 @@ mod tests {
             access_key_env: "SYSTEM_KNOWLEDGE_S3_ACCESS_KEY".into(),
             secret_key_env: "SYSTEM_KNOWLEDGE_S3_SECRET_KEY".into(),
         };
+        println!("isolated publication prefix: {}", destination.prefix);
         let publisher = destination.connect().unwrap();
         let directory = tempfile::tempdir().unwrap();
         // Cross the former 256 MiB ceiling without constructing a large Vec.
