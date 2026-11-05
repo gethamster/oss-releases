@@ -14,9 +14,11 @@ use std::{
 /// Source archives and diagnostic logs retain their smaller independent bounds.
 pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+mod artifact_inputs;
 mod secret_input;
 mod secrets;
 mod source_inputs;
+pub use artifact_inputs::ArtifactInput;
 pub use secrets::{Bindings, SecretBinding};
 mod actions;
 pub use actions::{Action, ActionClaim, ActionState, Phase};
@@ -71,6 +73,9 @@ pub struct Configuration {
     /// Exact revisions of other enrolled sources required by this build.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_inputs: BTreeMap<String, crate::source::MergedRevision>,
+    /// Immutable outputs of successful builds in this tenant.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub artifact_inputs: BTreeMap<String, ArtifactInput>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, SecretBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -132,6 +137,7 @@ impl Configuration {
         source.validate()?;
         validate_variables(&self.environment, &self.variables)?;
         validate_source_inputs(&source.tenant_id, &self.source_inputs)?;
+        artifact_inputs::validate(&self.artifact_inputs)?;
         secrets::validate(&self.variables, &self.secrets)?;
         for bindings in self.publication.iter().chain(self.deployment.iter()) {
             bindings.validate()?;
@@ -297,6 +303,7 @@ impl Store {
             .find_source(tenant, project, source_id)?
             .ok_or("merged source was not observed in this project")?;
         configuration.validate(&source)?;
+        self.validate_artifact_inputs(tenant, &configuration.artifact_inputs)?;
         let id = hex::encode(Sha256::digest(serde_json::to_vec(&(
             source_id,
             &configuration,
