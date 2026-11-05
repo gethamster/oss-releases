@@ -67,6 +67,9 @@ pub struct Configuration {
     pub environment: String,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variables: BTreeMap<String, String>,
+    /// Exact revisions of other enrolled sources required by this build.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub source_inputs: BTreeMap<String, crate::source::MergedRevision>,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub secrets: BTreeMap<String, SecretBinding>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -100,10 +103,34 @@ fn validate_variables(
     Ok(())
 }
 
+pub(crate) fn validate_source_inputs(
+    tenant: &str,
+    inputs: &BTreeMap<String, MergedRevision>,
+) -> Result<(), Box<dyn Error>> {
+    if inputs.len() > 16 {
+        return Err("too many source inputs".into());
+    }
+    for (name, revision) in inputs {
+        revision.validate()?;
+        if name.is_empty()
+            || name.len() > 64
+            || name == "source"
+            || !name
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
+            || revision.tenant_id != tenant
+        {
+            return Err("invalid source input name or tenant".into());
+        }
+    }
+    Ok(())
+}
+
 impl Configuration {
     fn validate(&self, source: &MergedRevision) -> Result<(), Box<dyn Error>> {
         source.validate()?;
         validate_variables(&self.environment, &self.variables)?;
+        validate_source_inputs(&source.tenant_id, &self.source_inputs)?;
         secrets::validate(&self.variables, &self.secrets)?;
         for bindings in self.publication.iter().chain(self.deployment.iter()) {
             bindings.validate()?;

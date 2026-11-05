@@ -515,6 +515,7 @@ mod tests {
                     required_checks: vec!["test".into()],
                     environment: String::new(),
                     variables: Default::default(),
+                    source_inputs: Default::default(),
                     secrets: Default::default(),
                     publication: None,
                     deployment: None,
