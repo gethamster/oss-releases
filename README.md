@@ -306,9 +306,11 @@ The build must have succeeded with its required evidence and have `publish` or
 
 Credentials belong to the publication process, outside the build sandbox. S3
 and R2 endpoints must support atomic `If-None-Match: *` object creation. This
-uploader streams files up to 2 GiB with bounded memory, verifies uploaded bytes,
-and does not request public access. Larger objects require a separately qualified
-multipart path that preserves create-only publication.
+uploader streams files up to 2 GiB with bounded memory and verifies uploaded
+bytes. Files above 16 MiB use 8 MiB multipart uploads with a conditional
+create-only completion. The endpoint must enforce that completion precondition.
+Failed or losing attempts abort their uploaded parts; retries reconcile committed
+objects and never overwrite them. Publication does not request public access.
 Publication identity, success, and failure are durable and separate from the
 build result. Retrying the command reconciles immutable objects without running
 Dagger. The artifact spool must remain available until publication completes.

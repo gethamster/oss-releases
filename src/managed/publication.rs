@@ -4,6 +4,7 @@ use futures_util::StreamExt;
 use object_store::{
     ClientOptions, ObjectMeta, ObjectStore,
     aws::{AmazonS3, AmazonS3Builder, AwsAuthorizer, S3ConditionalPut},
+    multipart::MultipartStore,
     path::Path,
 };
 use serde::{Deserialize, Serialize};
@@ -185,8 +186,7 @@ impl S3Publisher {
         spool: &ArtifactStore,
     ) -> Result<PublishedArtifact, Box<dyn Error>> {
         let file = spool.verify(tenant, project, artifact)?;
-        // The bounded streaming PUT preserves atomic create-only publication.
-        // Do not use overwrite-only multipart completion for immutable objects.
+        // All upload paths preserve atomic create-only publication.
         if artifact.size > crate::managed::MAX_ARTIFACT_BYTES {
             return Err("artifact exceeds managed output limit".into());
         }
@@ -203,45 +203,49 @@ impl S3Publisher {
             Err(object_store::Error::NotFound { .. }) => (),
             Err(_) => return Err("cannot inspect S3 artifact".into()),
         }
-        // Stream fixed-size buffers; the source is already verified and the
-        // conditional write remains atomic even after an uncertain response.
-        let input = tokio::fs::File::open(file).await?;
-        let stream = futures_util::stream::try_unfold(input, |mut input| async move {
-            use tokio::io::AsyncReadExt;
-            let mut buffer = vec![0; 64 * 1024];
-            let count = input.read(&mut buffer).await?;
-            if count == 0 {
-                Ok::<_, std::io::Error>(None)
-            } else {
-                buffer.truncate(count);
-                Ok(Some((buffer, input)))
+        if artifact.size > 16 * 1024 * 1024 {
+            self.multipart(&path, &file, artifact).await?;
+        } else {
+            // Stream fixed-size buffers; the source is already verified and the
+            // conditional write remains atomic even after an uncertain response.
+            let input = tokio::fs::File::open(file).await?;
+            let stream = futures_util::stream::try_unfold(input, |mut input| async move {
+                use tokio::io::AsyncReadExt;
+                let mut buffer = vec![0; 64 * 1024];
+                let count = input.read(&mut buffer).await?;
+                if count == 0 {
+                    Ok::<_, std::io::Error>(None)
+                } else {
+                    buffer.truncate(count);
+                    Ok(Some((buffer, input)))
+                }
+            });
+            let mut request = self
+                .client
+                .put(self.endpoint.join(&key)?)
+                .header(reqwest::header::CONTENT_LENGTH, artifact.size)
+                .header(reqwest::header::IF_NONE_MATCH, "*")
+                .body(reqwest::Body::wrap_stream(stream))
+                .build()?;
+            let credential = self
+                .store
+                .credentials()
+                .get_credential()
+                .await
+                .map_err(|_| "S3 publication credentials unavailable")?;
+            AwsAuthorizer::new(&credential, "s3", &self.region)
+                .with_sign_payload(false)
+                .authorize(&mut request, None);
+            let response = self
+                .client
+                .execute(request)
+                .await
+                .map_err(|_| "S3 publication incomplete; reconcile the same artifact")?;
+            if !response.status().is_success()
+                && response.status() != reqwest::StatusCode::PRECONDITION_FAILED
+            {
+                return Err("S3 publication incomplete; reconcile the same artifact".into());
             }
-        });
-        let mut request = self
-            .client
-            .put(self.endpoint.join(&key)?)
-            .header(reqwest::header::CONTENT_LENGTH, artifact.size)
-            .header(reqwest::header::IF_NONE_MATCH, "*")
-            .body(reqwest::Body::wrap_stream(stream))
-            .build()?;
-        let credential = self
-            .store
-            .credentials()
-            .get_credential()
-            .await
-            .map_err(|_| "S3 publication credentials unavailable")?;
-        AwsAuthorizer::new(&credential, "s3", &self.region)
-            .with_sign_payload(false)
-            .authorize(&mut request, None);
-        let response = self
-            .client
-            .execute(request)
-            .await
-            .map_err(|_| "S3 publication incomplete; reconcile the same artifact")?;
-        if !response.status().is_success()
-            && response.status() != reqwest::StatusCode::PRECONDITION_FAILED
-        {
-            return Err("S3 publication incomplete; reconcile the same artifact".into());
         }
         let result = self
             .store
@@ -249,6 +253,112 @@ impl S3Publisher {
             .await
             .map_err(|_| "cannot verify uploaded artifact")?;
         self.verified(key, artifact, result).await
+    }
+
+    /// Upload fixed-size parts and conditionally commit them. The object_store
+    /// multipart helper overwrites at completion, so sign this request ourselves.
+    async fn multipart(
+        &self,
+        path: &Path,
+        file: &std::path::Path,
+        artifact: &Artifact,
+    ) -> Result<(), Box<dyn Error>> {
+        use tokio::io::AsyncReadExt;
+        let upload_id = self
+            .store
+            .create_multipart(path)
+            .await
+            .map_err(|_| "cannot start S3 multipart publication")?;
+        let result: Result<bool, Box<dyn Error>> = async {
+            let mut input = tokio::fs::File::open(file).await?;
+            let mut remaining = artifact.size;
+            let mut hash = Sha256::new();
+            let mut parts = String::new();
+            let mut index = 0;
+            while remaining > 0 {
+                let size = remaining.min(8 * 1024 * 1024) as usize;
+                let mut bytes = vec![0; size];
+                input.read_exact(&mut bytes).await?;
+                hash.update(&bytes);
+                let part = self
+                    .store
+                    .put_part(path, &upload_id, index, bytes.into())
+                    .await
+                    .map_err(|_| "cannot upload S3 artifact part")?;
+                let etag = part
+                    .content_id
+                    .replace('&', "&amp;")
+                    .replace('<', "&lt;")
+                    .replace('>', "&gt;")
+                    .replace('\"', "&quot;")
+                    .replace('\'', "&apos;");
+                parts.push_str(&format!(
+                    "<Part><PartNumber>{}</PartNumber><ETag>{etag}</ETag></Part>",
+                    index + 1
+                ));
+                index += 1;
+                remaining -= size as u64;
+            }
+            if input.read(&mut [0; 1]).await? != 0
+                || hex::encode(hash.finalize()) != artifact.sha256
+            {
+                return Err("artifact changed during multipart publication".into());
+            }
+            let mut url = self.endpoint.join(path.as_ref())?;
+            url.query_pairs_mut().append_pair("uploadId", &upload_id);
+            let mut request = self
+                .client
+                .post(url)
+                .header(reqwest::header::IF_NONE_MATCH, "*")
+                .header(reqwest::header::CONTENT_TYPE, "application/xml")
+                .body(format!(
+                    "<CompleteMultipartUpload>{parts}</CompleteMultipartUpload>"
+                ))
+                .build()?;
+            let credential = self
+                .store
+                .credentials()
+                .get_credential()
+                .await
+                .map_err(|_| "S3 publication credentials unavailable")?;
+            AwsAuthorizer::new(&credential, "s3", &self.region).authorize(&mut request, None);
+            let mut response = self
+                .client
+                .execute(request)
+                .await
+                .map_err(|_| "S3 completion uncertain; reconcile the same artifact")?;
+            if response.status() == reqwest::StatusCode::PRECONDITION_FAILED {
+                return Ok(false);
+            }
+            if !response.status().is_success() {
+                return Err("S3 multipart publication incomplete".into());
+            }
+            // S3 may return HTTP 200 with an error document during completion.
+            let mut receipt = Vec::new();
+            while let Some(chunk) = response
+                .chunk()
+                .await
+                .map_err(|_| "S3 completion response incomplete")?
+            {
+                if receipt.len() + chunk.len() > 65536 {
+                    return Err("S3 completion response exceeds its allowance".into());
+                }
+                receipt.extend_from_slice(&chunk);
+            }
+            if !std::str::from_utf8(&receipt)
+                .is_ok_and(|xml| xml.contains("<CompleteMultipartUploadResult"))
+            {
+                return Err("S3 completion did not return a success receipt".into());
+            }
+            Ok(true)
+        }
+        .await;
+        // A failed or losing attempt must not leave uploaded parts behind.
+        // An uncertain completion is reconciled by the normal object readback.
+        if !matches!(&result, Ok(true)) {
+            let _ = self.store.abort_multipart(path, &upload_id).await;
+        }
+        result.map(|_| ())
     }
 
     async fn verified(
@@ -346,6 +456,22 @@ mod tests {
             first
         );
         let path = Path::from(first.key.as_str());
+        let replacement = Artifact {
+            name: "replacement".into(),
+            sha256: hex::encode(Sha256::digest(b"replace")),
+            size: 7,
+        };
+        let replacement_file = spool
+            .retain("tenant", "project", &replacement, &b"replace"[..])
+            .unwrap();
+        publisher
+            .multipart(&path, &replacement_file, &replacement)
+            .await
+            .unwrap();
+        assert_eq!(
+            publisher.store.head(&path).await.unwrap().size as u64,
+            artifact.size
+        );
         publisher
             .store
             .put(&path, b"corrupt fixture\n".to_vec().into())
