@@ -167,6 +167,169 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn source_only_exports_require_approval() {
+        use std::{
+            io::{Read, Write},
+            net::TcpListener,
+            process::Command,
+            time::{Duration, Instant},
+        };
+        if let Ok(root) = std::env::var("SOURCE_EXPORT_TEST_ROOT") {
+            let store = Store::open(Path::new(&root).join("releases.db")).unwrap();
+            let selected: crate::managed::Project = serde_json::from_value(json!({
+                "source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":root,"branch":"main","credential_broker":"studio"},
+                "mode":"disabled","revision":1,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]
+            })).unwrap();
+            store.configure_project(&selected).unwrap();
+            let config = Config {
+                projects: vec![ProjectConfig {
+                    tenant_id: "tenant".into(),
+                    project_id: "project".into(),
+                    git_remote: selected.source.remote.clone(),
+                    github: Some(GitHubConfig {
+                        repository: "team/repo".into(),
+                        base_branch: "main".into(),
+                        credential_env: "GITHUB_TOKEN".into(),
+                        enabled: true,
+                    }),
+                    atomic_git_http: true,
+                    git_bearer_token_env: None,
+                    main_branch: "main".into(),
+                    required_checks: vec![],
+                    allowed_image_prefix: String::new(),
+                    cloud_run: Default::default(),
+                    docker_compose: None,
+                    native_process: None,
+                }],
+            };
+            for expected in [0, 1, 1] {
+                enqueue_source_approved(&store, &config).unwrap();
+                let count: u32 = store
+                    .conn
+                    .query_row("SELECT COUNT(*) FROM github_publications", [], |r| r.get(0))
+                    .unwrap();
+                assert_eq!(count, expected);
+            }
+            let builds: u32 = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM managed_builds", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(builds, 0);
+            return;
+        }
+        // Give the child an isolated environment; never mutate process-wide
+        // broker settings while other Rust tests are running.
+        let root = tempfile::tempdir().unwrap();
+        for args in [
+            vec!["init", "-b", "main"],
+            vec!["config", "user.email", "test@example.invalid"],
+            vec!["config", "user.name", "Source test"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(root.path())
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        std::fs::write(root.path().join("README.md"), "accepted source").unwrap();
+        for args in [
+            vec!["add", "README.md"],
+            vec!["commit", "-m", "Source fixture"],
+        ] {
+            assert!(
+                Command::new("git")
+                    .current_dir(root.path())
+                    .args(args)
+                    .output()
+                    .unwrap()
+                    .status
+                    .success()
+            );
+        }
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let server = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(30);
+            let mut approvals = 0;
+            let mut credentials = 0;
+            while approvals < 3 && Instant::now() < deadline {
+                let (mut socket, _) = match listener.accept() {
+                    Ok(value) => value,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(10));
+                        continue;
+                    }
+                    Err(error) => panic!("{error}"),
+                };
+                socket.set_nonblocking(false).unwrap();
+                socket
+                    .set_read_timeout(Some(Duration::from_secs(5)))
+                    .unwrap();
+                let mut request = Vec::new();
+                let mut byte = [0];
+                while !request.ends_with(b"\r\n\r\n") {
+                    socket.read_exact(&mut byte).unwrap();
+                    request.push(byte[0]);
+                }
+                let request = String::from_utf8(request).unwrap();
+                let length: usize = request
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|n| n.trim().parse().unwrap())
+                    })
+                    .unwrap();
+                let mut body = vec![0; length];
+                socket.read_exact(&mut body).unwrap();
+                let body: serde_json::Value = serde_json::from_slice(&body).unwrap();
+                assert_eq!(body["repository_id"], "repo");
+                let response = if request.starts_with("POST /tenant/project/source-credential ") {
+                    credentials += 1;
+                    json!({"token":"fixture-read-token", "expires_at":chrono::Utc::now()+chrono::Duration::minutes(30)})
+                } else {
+                    assert!(request.starts_with("POST /tenant/project/source-approval "));
+                    assert_eq!(body["branch"], "main");
+                    assert_eq!(body["commit_sha"].as_str().unwrap().len(), 40);
+                    assert_eq!(body["tree_sha"].as_str().unwrap().len(), 40);
+                    approvals += 1;
+                    json!({"approved": approvals > 1})
+                }.to_string();
+                write!(
+                    socket,
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                    response.len(),
+                    response
+                )
+                .unwrap();
+            }
+            assert_eq!((credentials, approvals), (1, 3));
+        });
+        let output = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "sync::managed::tests::source_only_exports_require_approval",
+                "--nocapture",
+            ])
+            .env("SOURCE_EXPORT_TEST_ROOT", root.path())
+            .env("RELEASES_SOURCE_BROKER_URL", format!("http://{address}"))
+            .env("RELEASES_API_TOKEN", "x".repeat(40))
+            .output()
+            .unwrap();
+        server.join().unwrap();
+        assert!(
+            output.status.success(),
+            "{}",
+            String::from_utf8_lossy(&output.stdout)
+        );
+    }
+
+    #[test]
     fn brokered_source_keeps_a_separate_mirror_writer() {
         let root = tempfile::tempdir().unwrap();
         let store = Store::open(root.path().join("releases.db")).unwrap();
