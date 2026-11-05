@@ -88,6 +88,76 @@ pub(super) async fn download(
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
 
+/// Bundle names resolve only through the frozen build and enrolled sources.
+pub(super) async fn bundle(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id, name)): Path<(String, String, String, String)>,
+) -> Result<Response, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    let (file, revision) = tokio::task::spawn_blocking(move || {
+        let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let build = store
+            .find_build(&tenant, &project, &id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        let owner = store
+            .managed_project(&tenant, &project)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if !owner.accepts_build(&build) {
+            return Err(StatusCode::CONFLICT);
+        }
+        let revision = if name == "source" {
+            build.source.clone()
+        } else {
+            build
+                .configuration
+                .source_inputs
+                .get(&name)
+                .cloned()
+                .ok_or(StatusCode::NOT_FOUND)?
+        };
+        api.authorize(
+            &headers,
+            &(revision.tenant_id.clone(), revision.project_id.clone()),
+        )?;
+        let configured = store
+            .managed_project(&revision.tenant_id, &revision.project_id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if configured.mode == releases::managed::Mode::Disabled
+            || !configured
+                .source
+                .permits_revision(&store, &revision)
+                .map_err(|_| StatusCode::BAD_GATEWAY)?
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        let snapshot = configured
+            .source
+            .checkout(&revision)
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        let file = snapshot.bundle().map_err(|_| StatusCode::BAD_GATEWAY)?;
+        Ok((file, revision))
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    let size = file
+        .metadata()
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .len();
+    Response::builder()
+        .status(StatusCode::OK)
+        .header("content-type", "application/x-git-bundle")
+        .header("content-length", size.to_string())
+        .header("cache-control", "no-store")
+        .header("x-source-commit", revision.commit_sha)
+        .header("x-source-tree", revision.tree_sha)
+        .body(file_body(file))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -185,6 +255,44 @@ mod tests {
         let bytes = axum::body::to_bytes(response.into_body(), 65536)
             .await
             .unwrap();
+        let bundle_response = bundle(
+            State(api.clone()),
+            headers.clone(),
+            Path((
+                "tenant".into(),
+                "project".into(),
+                build.id.clone(),
+                "source".into(),
+            )),
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            bundle_response.headers()["x-source-commit"],
+            build.source.commit_sha
+        );
+        let bundle_bytes = axum::body::to_bytes(bundle_response.into_body(), 65536)
+            .await
+            .unwrap();
+        assert!(
+            bundle_bytes.starts_with(b"# v2 git bundle\n")
+                || bundle_bytes.starts_with(b"# v3 git bundle\n")
+        );
+        assert_eq!(
+            bundle(
+                State(api.clone()),
+                headers.clone(),
+                Path((
+                    "tenant".into(),
+                    "project".into(),
+                    build.id.clone(),
+                    "unconfigured".into()
+                ))
+            )
+            .await
+            .unwrap_err(),
+            StatusCode::NOT_FOUND
+        );
         let restored = Snapshot::from_archive(build.source, bytes.as_ref()).unwrap();
         assert_eq!(
             std::fs::read(restored.path().join("approved.txt")).unwrap(),

@@ -89,6 +89,10 @@ impl Api {
 fn router(api: Api) -> Router {
     Router::new()
         .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/source-bundles/{name}",
+            get(source::bundle),
+        )
+        .route(
             "/v1/managed/{tenant}/{project}/actions",
             get(actions::pending),
         )

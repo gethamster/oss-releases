@@ -140,6 +140,34 @@ fn snapshots_only_the_selected_merged_branch_without_changing_it() {
         std::fs::read_to_string(restored.path().join("app.txt")).unwrap(),
         "merged"
     );
+    let bundle = path.join("source.bundle");
+    std::io::copy(
+        &mut restored.bundle().unwrap(),
+        &mut std::fs::File::create(&bundle).unwrap(),
+    )
+    .unwrap();
+    let cloned = path.join("bundle-clone");
+    git(
+        path,
+        &[
+            "clone",
+            "--quiet",
+            bundle.to_str().unwrap(),
+            cloned.to_str().unwrap(),
+        ],
+    );
+    assert_eq!(git(&cloned, &["rev-parse", "HEAD"]), revision.commit_sha);
+    assert_eq!(
+        git(&cloned, &["rev-parse", "HEAD^{tree}"]),
+        revision.tree_sha
+    );
+    assert!(
+        !cloned
+            .join(".git/config")
+            .to_str()
+            .unwrap()
+            .contains("Authorization")
+    );
     let mut archive = Vec::new();
     restored.archive(&mut archive).unwrap();
     let imported =

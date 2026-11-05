@@ -13,6 +13,7 @@ use std::{
 };
 use tempfile::TempDir;
 mod archive;
+mod bundle;
 mod credentials;
 mod github;
 mod store;

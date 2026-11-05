@@ -554,6 +554,13 @@ project, or unapproved revision cannot admit the build. Source credentials remai
 in the owning control service. Names are lowercase letters, digits, and hyphens;
 `source` is reserved for the build's own repository.
 
+`GET .../builds/{id}/source-bundles/{name}` streams the named input as a
+self-contained Git bundle, preserving its original commit and tree. `source`
+selects the build repository. Export checks both project scopes, the current
+configuration, and the source approval policy. Repository configuration and
+credentials are excluded. The response uses the same immutable identity headers
+and 2 GiB transfer bound as source archives.
+
 ### Managed source mirrors
 
 `releases managed-sync --config /private/source-mirrors.json --database
