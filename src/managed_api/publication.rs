@@ -14,11 +14,14 @@ struct Configuration {
     tenant_id: String,
     project_id: String,
     destination: Destination,
+    #[serde(default)]
+    publish_artifacts_with_step: bool,
 }
 
 pub(super) struct Target {
     pub(super) scope: Scope,
     publisher: Publisher,
+    publish_artifacts_with_step: bool,
 }
 
 pub(super) fn load(
@@ -42,6 +45,7 @@ pub(super) fn load(
         targets.push(Arc::new(Target {
             scope,
             publisher: configuration.destination.connect()?,
+            publish_artifacts_with_step: configuration.publish_artifacts_with_step,
         }));
     }
     Ok(targets)
@@ -62,6 +66,7 @@ async fn once(api: &Api, target: Arc<Target>) -> Result<(), ()> {
                 &scope.project_id,
                 target.publisher.destination_id(),
                 1,
+                target.publish_artifacts_with_step,
             )
             .map_err(|_| ())?;
         if let Some(build) = builds.first() {

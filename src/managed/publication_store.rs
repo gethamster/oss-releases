@@ -53,6 +53,7 @@ impl Store {
         project: &str,
         destination: &str,
         limit: u32,
+        include_step_builds: bool,
     ) -> Result<Vec<super::Build>, Box<dyn Error>> {
         if !(1..=100).contains(&limit)
             || destination.len() != 64
@@ -64,7 +65,7 @@ impl Store {
             return Ok(Vec::new());
         };
         if !matches!(configuration.mode, Mode::Publish | Mode::Deploy)
-            || configuration.publication.is_some()
+            || (configuration.publication.is_some() && !include_step_builds)
         {
             return Ok(Vec::new());
         }

@@ -545,7 +545,7 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
     let destination = "d".repeat(64);
     assert!(
         store
-            .pending_publications("tenant", "project", &destination, 1)
+            .pending_publications("tenant", "project", &destination, 1, false)
             .unwrap()
             .is_empty()
     );
@@ -585,14 +585,14 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
         .unwrap();
     assert_eq!(
         store
-            .pending_publications("tenant", "project", &destination, 1)
+            .pending_publications("tenant", "project", &destination, 1, false)
             .unwrap()
             .len(),
         1
     );
     assert!(
         store
-            .pending_publications("other", "project", &destination, 1)
+            .pending_publications("other", "project", &destination, 1, false)
             .unwrap()
             .is_empty()
     );
@@ -617,7 +617,7 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
     let store = Store::open(path).unwrap();
     assert_eq!(
         store
-            .pending_publications("tenant", "project", &destination, 1)
+            .pending_publications("tenant", "project", &destination, 1, false)
             .unwrap()
             .len(),
         1
@@ -657,13 +657,13 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
     );
     assert!(
         store
-            .pending_publications("tenant", "project", &destination, 1)
+            .pending_publications("tenant", "project", &destination, 1, false)
             .unwrap()
             .is_empty()
     );
     assert_eq!(
         store
-            .pending_publications("tenant", "project", &"f".repeat(64), 1)
+            .pending_publications("tenant", "project", &"f".repeat(64), 1, false)
             .unwrap()
             .len(),
         1
@@ -673,7 +673,7 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
     store.configure_project(&project).unwrap();
     assert!(
         store
-            .pending_publications("tenant", "project", &"f".repeat(64), 1)
+            .pending_publications("tenant", "project", &"f".repeat(64), 1, false)
             .unwrap()
             .is_empty()
     );
@@ -883,6 +883,17 @@ fn post_build_steps_keep_identity_fence_retries_and_gate_deployment() {
             },
         )
         .unwrap();
+    assert!(
+        store
+            .pending_publications("tenant", "project", &"e".repeat(64), 1, false)
+            .unwrap()
+            .is_empty()
+    );
+    let retained = store
+        .pending_publications("tenant", "project", &"e".repeat(64), 1, true)
+        .unwrap();
+    assert_eq!(retained.len(), 1);
+    assert_eq!(retained[0].id, build.id);
     let actions = store.pending_actions("tenant", "project", 10).unwrap();
     assert_eq!(actions.len(), 1);
     assert_eq!(actions[0].phase, Phase::Publication);
