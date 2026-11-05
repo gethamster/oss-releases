@@ -36,7 +36,7 @@ pub(super) async fn upload(
         .ok_or(StatusCode::LENGTH_REQUIRED)?
         .parse::<u64>()
         .map_err(|_| StatusCode::BAD_REQUEST)?;
-    if size > 256 * 1024 * 1024 {
+    if size > releases::managed::MAX_ARTIFACT_BYTES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
     if digest.len() != 64
@@ -114,7 +114,7 @@ pub(super) async fn upload(
             sha256: digest,
             size,
         };
-        ArtifactStore::open(root, 256 * 1024 * 1024)
+        ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .retain(&tenant, &project, &artifact, file)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;

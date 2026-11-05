@@ -27,7 +27,7 @@ pub(super) async fn complete(
     let root = api.artifact_spool.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let receipt = tokio::task::spawn_blocking(move || {
         let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let spool = ArtifactStore::open(root, 256 * 1024 * 1024)
+        let spool = ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         store
             .finish_transferred_execution(&tenant, &project, &id, &token, execution, &spool)

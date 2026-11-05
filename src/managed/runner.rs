@@ -57,7 +57,7 @@ impl Execution {
             if outputs
                 .iter()
                 .try_fold(0u64, |size, artifact| size.checked_add(artifact.size))
-                .is_none_or(|size| size > 256 * 1024 * 1024)
+                .is_none_or(|size| size > crate::managed::MAX_ARTIFACT_BYTES)
             {
                 return Err("worker artifacts exceed the execution allowance".into());
             }

@@ -53,7 +53,8 @@ async fn once(api: &Api, target: Arc<Target>) -> Result<(), ()> {
     let runtime = tokio::runtime::Handle::current();
     tokio::task::spawn_blocking(move || {
         let store = Store::open(database).map_err(|_| ())?;
-        let spool = ArtifactStore::open(spool, 256 * 1024 * 1024).map_err(|_| ())?;
+        let spool =
+            ArtifactStore::open(spool, releases::managed::MAX_ARTIFACT_BYTES).map_err(|_| ())?;
         let scope = &target.scope;
         let builds = store
             .pending_publications(

@@ -182,10 +182,10 @@ impl S3Publisher {
         spool: &ArtifactStore,
     ) -> Result<PublishedArtifact, Box<dyn Error>> {
         let file = spool.verify(tenant, project, artifact)?;
-        // The first file uploader uses single-object PUT; larger archives need
-        // a separately qualified multipart protocol with completion fencing.
-        if artifact.size > 256 * 1024 * 1024 {
-            return Err("artifact exceeds single-upload limit".into());
+        // The bounded streaming PUT preserves atomic create-only publication.
+        // Do not use overwrite-only multipart completion for immutable objects.
+        if artifact.size > crate::managed::MAX_ARTIFACT_BYTES {
+            return Err("artifact exceeds managed output limit".into());
         }
         let scope = hex::encode(Sha256::digest(serde_json::to_vec(&(tenant, project))?));
         let key = format!("{scope}/{}", artifact.sha256);
@@ -307,14 +307,28 @@ mod tests {
         };
         let publisher = destination.connect().unwrap();
         let directory = tempfile::tempdir().unwrap();
-        let spool = ArtifactStore::open(directory.path(), 1024).unwrap();
+        // Cross the former 256 MiB ceiling without constructing a large Vec.
+        use std::io::Read;
+        let size = 257 * 1024 * 1024;
+        let chunk = [b'x'; 65536];
+        let mut hash = Sha256::new();
+        for _ in 0..size / chunk.len() as u64 {
+            hash.update(chunk);
+        }
         let artifact = Artifact {
-            name: "fixture.txt".into(),
-            sha256: hex::encode(Sha256::digest(b"release fixture\n")),
-            size: 16,
+            name: "fixture.bin".into(),
+            sha256: hex::encode(hash.finalize()),
+            size,
         };
+        let spool =
+            ArtifactStore::open(directory.path(), crate::managed::MAX_ARTIFACT_BYTES).unwrap();
         spool
-            .retain("tenant", "project", &artifact, &b"release fixture\n"[..])
+            .retain(
+                "tenant",
+                "project",
+                &artifact,
+                std::io::repeat(b'x').take(size),
+            )
             .unwrap();
         let first = publisher
             .publish("tenant", "project", &artifact, &spool)

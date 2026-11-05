@@ -40,7 +40,8 @@ impl Execute {
         let build: Build = crate::managed_worker::read_json(&self.build)?;
         let action: Action = crate::managed_worker::read_json(&self.action)?;
         let _lock = crate::managed_worker::lock_result(&self.result)?;
-        let spool = ArtifactStore::open(&self.artifact_spool, 256 * 1024 * 1024)?;
+        let spool =
+            ArtifactStore::open(&self.artifact_spool, releases::managed::MAX_ARTIFACT_BYTES)?;
         if self.result.try_exists()? {
             let result: Action = crate::managed_worker::read_json(&self.result)?;
             if result.id != action.id
@@ -81,7 +82,9 @@ impl Execute {
             total = total
                 .checked_add(input.metadata()?.len())
                 .ok_or("artifact size overflow")?;
-            if input.metadata()?.len() != artifact.size || total > 256 * 1024 * 1024 {
+            if input.metadata()?.len() != artifact.size
+                || total > releases::managed::MAX_ARTIFACT_BYTES
+            {
                 return Err("input artifact size differs".into());
             }
             let mut hash = Sha256::new();
@@ -113,7 +116,7 @@ impl Execute {
             self.dagger.clone(),
             self.engine.clone(),
             Duration::from_secs(self.timeout_seconds),
-            256 * 1024 * 1024,
+            releases::managed::MAX_ARTIFACT_BYTES,
         )?;
         let result = runner.execute_action(
             &snapshot,

@@ -142,7 +142,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             serde_json::from_slice(&std::fs::read(config)?)?;
         let publisher = destination.connect()?;
         let store = Store::open(database)?;
-        let spool = releases::managed::ArtifactStore::open(artifact_spool, 256 * 1024 * 1024)?;
+        let spool = releases::managed::ArtifactStore::open(
+            artifact_spool,
+            releases::managed::MAX_ARTIFACT_BYTES,
+        )?;
         let publication = publisher
             .publish_build(&store, &spool, tenant, project, build)
             .await?;
