@@ -28,7 +28,7 @@ class ReleasesBuild:
             .with_workdir("/source")
         )
         if platform == "linux/arm64":
-            # GCC crashes compiling ring under the qualified Dagger emulator.
+            # GCC crashes compiling ring under the managed Dagger emulator.
             container = container.with_env_variable("CC", "clang")
         for name, value in values.items():
             if name in {"CC", "CARGO_TARGET_DIR", "CARGO_HOME", "CARGO_BUILD_JOBS", "CARGO_INCREMENTAL", "PATH", "HOME"}:
