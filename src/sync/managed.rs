@@ -310,17 +310,31 @@ mod tests {
             }
             assert_eq!((credentials, approvals), (1, 3));
         });
-        let output = Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "sync::managed::tests::source_only_exports_require_approval",
-                "--nocapture",
-            ])
-            .env("SOURCE_EXPORT_TEST_ROOT", root.path())
-            .env("RELEASES_SOURCE_BROKER_URL", format!("http://{address}"))
-            .env("RELEASES_API_TOKEN", "x".repeat(40))
-            .output()
-            .unwrap();
+        let output = {
+            // Cargo applies the runner to the test executable, not to binaries
+            // that a test launches itself. Keep those invocations on its target.
+            let runner = std::env::var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER")
+                .ok()
+                .filter(|_| cfg!(all(target_os = "linux", target_arch = "aarch64")));
+            if let Some(runner) = runner {
+                let mut words = runner.split_ascii_whitespace();
+                let mut command = Command::new(words.next().expect("nonempty target runner"));
+                command.args(words).arg(std::env::current_exe().unwrap());
+                command
+            } else {
+                Command::new(std::env::current_exe().unwrap())
+            }
+        }
+        .args([
+            "--exact",
+            "sync::managed::tests::source_only_exports_require_approval",
+            "--nocapture",
+        ])
+        .env("SOURCE_EXPORT_TEST_ROOT", root.path())
+        .env("RELEASES_SOURCE_BROKER_URL", format!("http://{address}"))
+        .env("RELEASES_API_TOKEN", "x".repeat(40))
+        .output()
+        .unwrap();
         server.join().unwrap();
         assert!(
             output.status.success(),

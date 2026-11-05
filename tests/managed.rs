@@ -92,22 +92,36 @@ fn controller_claims_obey_configuration_and_recover_saved_handoffs() {
         "mode":"disabled", "revision":1, "recipe":"ci/dagger.json", "platform":"linux/amd64", "required_checks":["test"]
     });
     let run = |output: &std::path::Path| {
-        Command::new(env!("CARGO_BIN_EXE_releases"))
-            .args([
-                "managed-claim",
-                "--build",
-                &build.id,
-                "--worker",
-                "worker",
-                "--config",
-            ])
-            .arg(&config)
-            .arg("--database")
-            .arg(&database)
-            .arg("--output")
-            .arg(output)
-            .output()
-            .unwrap()
+        {
+            // Cargo applies the runner to the test executable, not to binaries
+            // that a test launches itself. Keep those invocations on its target.
+            let runner = std::env::var("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_RUNNER")
+                .ok()
+                .filter(|_| cfg!(all(target_os = "linux", target_arch = "aarch64")));
+            if let Some(runner) = runner {
+                let mut words = runner.split_ascii_whitespace();
+                let mut command = Command::new(words.next().expect("nonempty target runner"));
+                command.args(words).arg(env!("CARGO_BIN_EXE_releases"));
+                command
+            } else {
+                Command::new(env!("CARGO_BIN_EXE_releases"))
+            }
+        }
+        .args([
+            "managed-claim",
+            "--build",
+            &build.id,
+            "--worker",
+            "worker",
+            "--config",
+        ])
+        .arg(&config)
+        .arg("--database")
+        .arg(&database)
+        .arg("--output")
+        .arg(output)
+        .output()
+        .unwrap()
     };
     std::fs::write(&config, serde_json::to_vec(&project).unwrap()).unwrap();
     let disabled = run(&claim);
