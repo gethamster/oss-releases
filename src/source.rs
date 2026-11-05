@@ -171,7 +171,9 @@ fn git(
     let mut output = tempfile::tempfile()?;
     command.stdout(Stdio::from(output.try_clone()?));
     let mut child = command.spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // Restoring a large verified archive indexes its files on worker storage.
+    // Keep remote requests short while allowing bounded local tree operations.
+    let deadline = Instant::now() + Duration::from_secs(if authenticate { 30 } else { 300 });
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {
