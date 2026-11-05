@@ -39,6 +39,6 @@ class ReleasesBuild:
     @function
     def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> dagger.Directory:
         compiled = self.container(platform, source, variables).with_exec([
-            "sh", "-ec", "cargo build --locked --release --bin releases && mkdir -p /output && cp /target/release/releases /output/releases"
+            "sh", "-ec", "cargo build --locked --release --bin releases && mkdir -p /output && cp /target/release/releases /output/releases && cp LICENSE /output/LICENSE"
         ])
         return compiled.directory("/output")
