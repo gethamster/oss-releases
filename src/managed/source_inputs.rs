@@ -5,9 +5,6 @@ use std::{error::Error, fs, path::Path};
 
 pub(super) fn stage(build: &Build, inputs: &Path) -> Result<tempfile::TempDir, Box<dyn Error>> {
     build.configuration.validate(&build.source)?;
-    if build.configuration.source_inputs.is_empty() {
-        return Err("this build declares no source inputs".into());
-    }
     let root = inputs.canonicalize()?;
     let staged = tempfile::tempdir()?;
     let mut size = 0u64;
