@@ -116,6 +116,18 @@ reuse the same queued build. Missing or disabled configuration performs no sourc
 read. This observer queues work; the controller/worker handoff below dispatches
 and records execution separately.
 
+Walgit's events bridge can send committed ref notifications to
+`POST /v1/source/events`. Configure `RELEASES_SOURCE_WEBHOOK_SECRET` with at least
+32 bytes and give Walgit's `events.webhook_secret` the same value. Releases verifies
+the `X-Walgit-Signature` HMAC-SHA256 before parsing the JSON event array, bounded
+at 2 MiB. Missing configuration returns 503 and invalid signatures return 401.
+Branch creation and updates reconcile only enrolled Our Git projects whose
+repository path and configured branch match. Source identities come from current
+canonical readback through the existing admission contract. Duplicate or delayed
+events reuse the existing build identity. A successful response acknowledges all
+matching reconciliations, while a failure returns 502 for bridge redelivery.
+The 30-second observer remains the recovery backstop for missed notifications.
+
 Managed releases are opt-in and independent of the promotion API below. A
 trusted operator can reconcile one project's selected release branch with:
 

@@ -18,6 +18,7 @@ mod publication;
 mod receiving;
 mod secrets;
 mod source;
+mod webhooks;
 
 #[derive(Args)]
 pub struct Serve {
@@ -87,6 +88,10 @@ impl Api {
 }
 
 fn router(api: Api) -> Router {
+    let webhook = webhooks::router(
+        api.clone(),
+        std::env::var("RELEASES_SOURCE_WEBHOOK_SECRET").ok(),
+    );
     Router::new()
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/source-bundles/{name}",
@@ -161,6 +166,7 @@ fn router(api: Api) -> Router {
         )
         .layer(DefaultBodyLimit::max(65_536))
         .with_state(api)
+        .merge(webhook)
 }
 
 async fn capabilities(
