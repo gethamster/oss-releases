@@ -80,13 +80,14 @@ impl Project {
             store.record_source(revision)?;
         }
         let bytes = snapshot.source_file(&self.recipe)?;
+        let recipe: super::DaggerRecipe = serde_json::from_slice(&bytes)?;
         let configuration = Configuration {
             mode: self.mode.clone(),
             revision: self.revision,
             repository_id: self.source.repository_id.clone(),
             branch: self.source.branch.clone(),
             recipe: self.recipe.clone(),
-            recipe_sha256: hex::encode(Sha256::digest(bytes)),
+            recipe_sha256: hex::encode(Sha256::digest(&bytes)),
             platform: self.platform.clone(),
             required_checks: self.required_checks.clone(),
             environment: self.environment.clone(),
@@ -99,11 +100,50 @@ impl Project {
         };
         configuration.validate(&snapshot.revision)?;
         let id = store.record_source(&snapshot.revision)?;
-        Ok(Some(store.enqueue_build(
+        let fingerprint = if recipe.source_paths.is_empty() {
+            None
+        } else {
+            let input = self
+                .source
+                .input_fingerprint(&snapshot, &recipe.source_paths)?;
+            Some(hex::encode(Sha256::digest(serde_json::to_vec(&(
+                &configuration,
+                input,
+            ))?)))
+        };
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &store.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        if let Some(fingerprint) = &fingerprint {
+            use rusqlite::OptionalExtension;
+            let retained: Option<String> = transaction.query_row(
+                "SELECT b.record_json FROM managed_build_inputs i JOIN managed_builds b ON b.id=i.build_id
+                 WHERE i.tenant_id=?1 AND i.project_id=?2 AND i.fingerprint=?3
+                 AND json_extract(b.record_json,'$.state')!='failed'",
+                rusqlite::params![self.source.tenant_id, self.source.project_id, fingerprint],
+                |row| row.get(0),
+            ).optional()?;
+            if let Some(retained) = retained {
+                let build = serde_json::from_str(&retained)?;
+                transaction.commit()?;
+                return Ok(Some(build));
+            }
+        }
+        let build = store.enqueue_build(
             &self.source.tenant_id,
             &self.source.project_id,
             &id,
             configuration,
-        )?))
+        )?;
+        if let Some(fingerprint) = fingerprint {
+            transaction.execute(
+                "INSERT INTO managed_build_inputs(tenant_id,project_id,fingerprint,build_id) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(tenant_id,project_id,fingerprint) DO UPDATE SET build_id=excluded.build_id",
+                rusqlite::params![self.source.tenant_id,self.source.project_id,fingerprint,build.id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(Some(build))
     }
 }
