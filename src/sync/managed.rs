@@ -13,6 +13,9 @@ pub struct ManagedMirror {
     pub project_id: String,
     pub github: GitHubConfig,
     pub source_credential_env: String,
+    /// Dedicated writer for forward-only imports of the configured GitHub main.
+    #[serde(default)]
+    pub github_main_credential_env: Option<String>,
 }
 
 fn projects(store: &Store, mirrors: &[ManagedMirror]) -> Result<Config> {
@@ -158,7 +161,15 @@ pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
     let config = projects(store, mirrors)?;
     enqueue_source_approved(store, &config)?;
     enqueue_published(store, &config)?;
-    tick(store, &config)
+    tick(store, &config)?;
+    for (mirror, project) in mirrors.iter().zip(&config.projects) {
+        if mirror.github.enabled
+            && let Some(writer) = &mirror.github_main_credential_env
+        {
+            fast_forward_imported_main(project, Some(writer))?;
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -356,6 +367,7 @@ mod tests {
             tenant_id: "tenant".into(),
             project_id: "project".into(),
             source_credential_env: "SOURCE_WRITER".into(),
+            github_main_credential_env: None,
             github: GitHubConfig {
                 repository: "team/repo".into(),
                 base_branch: "main".into(),
