@@ -39,6 +39,47 @@ fn configuration() -> Configuration {
 }
 
 #[test]
+fn configured_build_can_finish_without_qualification_checks() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("release.db")).unwrap();
+    let id = store.record_source(&source()).unwrap();
+    let mut config = configuration();
+    config.required_checks.clear();
+    let build = store
+        .enqueue_build("tenant", "project", &id, config)
+        .unwrap();
+    let claim = store
+        .claim_build("tenant", "project", &build.id, "worker", 1, 60)
+        .unwrap()
+        .unwrap();
+    store
+        .finish_build(
+            "tenant",
+            "project",
+            &build.id,
+            &claim.token,
+            2,
+            Outcome::Succeeded {
+                checks: vec![],
+                artifacts: vec![Artifact {
+                    name: "binary".into(),
+                    sha256: "d".repeat(64),
+                    size: 1,
+                }],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .find_build("tenant", "project", &build.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        State::Succeeded
+    );
+}
+
+#[test]
 fn recent_builds_are_scoped_bounded_and_keep_submission_order() {
     let root = tempfile::tempdir().unwrap();
     let store = Store::open(root.path().join("release.db")).unwrap();
