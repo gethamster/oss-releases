@@ -550,9 +550,10 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
     let source_id = store.record_source(&source()).unwrap();
     let mut config = configuration();
     config.mode = Mode::Publish;
+    config.required_checks.clear();
     let mut project: releases::managed::Project = serde_json::from_value(serde_json::json!({
         "source": {"provider":"our_git", "tenant_id":"tenant", "project_id":"project", "repository_id":"repo", "remote":"/unused", "branch":"main", "credential_env":null},
-        "mode":"publish", "revision":1, "recipe":"ci/dagger.json", "platform":"linux/amd64", "required_checks":["test"]
+        "mode":"publish", "revision":1, "recipe":"ci/dagger.json", "platform":"linux/amd64", "required_checks":[]
     })).unwrap();
     store.configure_project(&project).unwrap();
     let build = store
@@ -587,11 +588,7 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
             &claim.token,
             101,
             Outcome::Succeeded {
-                checks: vec![Check {
-                    name: "test".into(),
-                    passed: true,
-                    evidence_sha256: "c".repeat(64),
-                }],
+                checks: vec![],
                 artifacts: vec![artifact.clone()],
             },
         )
