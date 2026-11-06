@@ -162,7 +162,7 @@ impl Configuration {
                 .platform
                 .bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"/_-".contains(&b))
-            || self.required_checks.is_empty()
+            || (self.required_checks.is_empty() && self.mode != Mode::Publish)
             || self.required_checks.len() > 64
             || self.required_checks.iter().any(|name| {
                 name.is_empty() || name.len() > 256 || name.chars().any(char::is_control)
