@@ -712,3 +712,18 @@ settings queues its exact source commit and immutable release tag for GitHub.
 Build-only, failed, unpublished, disabled, or superseded work cannot use that
 publication path. Both paths use the durable outbox; synchronization never
 rebuilds or deploys artifacts.
+
+A dedicated installation preparation service can run `managed-serve` with an
+empty scopes file and `RELEASES_PREPARATION_TOKEN`. Its source broker must point
+to that installation's Studio. Use a unique token per installation; never share
+it across tenant Studios. Preparation requests retain actual organization and
+project identities and are checked against the linked source before accepting
+initial revisions. The token permits only preparation status, source, leases,
+receipts, and artifact transfer; application configuration and actions retain
+their existing scope authorization. On a dedicated service, set
+`RELEASES_API_TOKEN` to the same unique token for source-broker authentication.
+
+The preparation DELETE path accepts `repository_id` alone or the complete
+`repository_id`, `workspace`, `ecosystem`, `platform` tuple; incomplete workspace
+selectors are rejected. Frozen source inputs include a matching `<name>.json`
+revision record alongside each verified `<name>.bundle`.

@@ -113,6 +113,7 @@ mod tests {
             project_id: "project".into(),
         };
         let api = Api {
+            preparation_token: None,
             publication_scopes: Arc::default(),
             database: root.path().join("releases.db"),
             artifact_spool: None,

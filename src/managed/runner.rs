@@ -507,12 +507,18 @@ impl DaggerRunner {
         let mut files = BTreeMap::new();
         if let Some(preparation) = &build.configuration.preparation {
             directories.insert("source".to_owned(), snapshot.path().to_path_buf());
-            arguments.insert("preparation".to_owned(), serde_json::to_string(preparation)?);
+            arguments.insert(
+                "preparation".to_owned(),
+                serde_json::to_string(preparation)?,
+            );
             if let Some(base) = &self.preparation_base_image {
                 files.insert("base-image".to_owned(), base.clone());
             }
         }
-        let module = self.preparation_module.as_ref().map(|module| module.path().to_path_buf())
+        let module = self
+            .preparation_module
+            .as_ref()
+            .map(|module| module.path().to_path_buf())
             .unwrap_or_else(|| snapshot.path().join(recipe.module()));
         // The child owns one Rust SDK session. Its environment and lifetime remain
         // confined to this worker; secrets travel over stdin, never argv or disk.

@@ -17,7 +17,7 @@ pub(super) async fn enqueue(
     Path(scope): Path<(String, String)>,
     Json(input): Json<PreparationRequest>,
 ) -> Result<Json<Build>, StatusCode> {
-    api.authorize(&headers, &scope)?;
+    api.authorize_preparation(&headers, &scope)?;
     if input.source.tenant_id != scope.0
         || input.source.project_id != scope.1
         || input.source.credential_env.is_some()
@@ -49,7 +49,7 @@ pub(super) async fn current(
     headers: HeaderMap,
     Path(scope): Path<(String, String)>,
 ) -> Result<Json<Vec<PreparationStatus>>, StatusCode> {
-    api.authorize(&headers, &scope)?;
+    api.authorize_preparation(&headers, &scope)?;
     Store::open(api.database)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .current_preparations(&scope.0, &scope.1)
@@ -72,7 +72,7 @@ pub(super) async fn remove(
     Path(scope): Path<(String, String)>,
     axum::extract::Query(input): axum::extract::Query<Removal>,
 ) -> Result<StatusCode, StatusCode> {
-    api.authorize(&headers, &scope)?;
+    api.authorize_preparation(&headers, &scope)?;
     let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     match (
         &input.repository_id,

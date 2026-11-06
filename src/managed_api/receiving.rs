@@ -23,7 +23,7 @@ pub(super) async fn upload(
     Path((tenant, project, id, digest)): Path<(String, String, String, String)>,
     body: Body,
 ) -> Result<StatusCode, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let root = api.artifact_spool.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let token = headers
         .get("x-release-claim")

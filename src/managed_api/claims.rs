@@ -36,7 +36,7 @@ pub(super) async fn claim(
     Path((tenant, project, id)): Path<(String, String, String)>,
     Json(input): Json<ClaimInput>,
 ) -> Result<Response, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     if !(1..=3600).contains(&input.lease_seconds) {
         return Err(StatusCode::BAD_REQUEST);
     }
@@ -69,7 +69,7 @@ pub(super) async fn renew(
     Path((tenant, project, id)): Path<(String, String, String)>,
     Json(input): Json<RenewInput>,
 ) -> Result<StatusCode, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     if !(1..=3600).contains(&input.lease_seconds) {
         return Err(StatusCode::BAD_REQUEST);
     }

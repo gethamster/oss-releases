@@ -225,6 +225,8 @@ fn retirement_preserves_receipts_and_open_downloads() {
         .unwrap()
         .unwrap();
     let mut consumer = super::super::Project {
+        follow_source_inputs: false,
+        follow_artifact_inputs: false,
         source: Source {
             project_id: "consumer".into(),
             ..request().source
@@ -293,4 +295,25 @@ fn local_image_identity_requires_a_verified_archive() {
     assert!(input.preparation.validate().is_err());
     input.preparation.runtime["base_archive_sha256"] = json!("f".repeat(64));
     assert!(input.preparation.validate().is_ok());
+}
+
+#[test]
+fn removing_one_workspace_preserves_sibling_preparations() {
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("db")).unwrap();
+    let mut input = request();
+    store.enqueue_preparation(&input).unwrap();
+    input.preparation.workspace = "packages/second".into();
+    input.preparation.selection["workspace"] = json!(input.preparation.workspace);
+    let sibling = store.enqueue_preparation(&input).unwrap();
+    store
+        .remove_preparation_slot("tenant", "project", "repo", ".", "python", "linux/amd64")
+        .unwrap();
+    let current = store.current_preparations("tenant", "project").unwrap();
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].build.id, sibling.id);
+    store
+        .remove_preparations("tenant", "project", None)
+        .unwrap();
+    assert!(store.has_preparation_scope("tenant", "project").unwrap());
 }

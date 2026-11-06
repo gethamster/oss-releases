@@ -7,7 +7,7 @@ pub(super) async fn resolve(
     headers: HeaderMap,
     Path((tenant, project, id)): Path<(String, String, String)>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let claim = headers
         .get("x-release-claim")
         .and_then(|value| value.to_str().ok())

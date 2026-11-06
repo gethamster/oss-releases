@@ -26,12 +26,10 @@ pub(super) fn stage(build: &Build, inputs: &Path) -> Result<tempfile::TempDir, B
         let target = staged.path().join(format!("{name}.bundle"));
         fs::copy(path, &target)?;
         Snapshot::from_bundle(revision.clone(), &target)?;
-        if build.configuration.preparation.is_some() {
-            fs::write(
-                staged.path().join(format!("{name}.json")),
-                serde_json::to_vec(revision)?,
-            )?;
-        }
+        fs::write(
+            staged.path().join(format!("{name}.json")),
+            serde_json::to_vec(revision)?,
+        )?;
     }
     Ok(staged)
 }
