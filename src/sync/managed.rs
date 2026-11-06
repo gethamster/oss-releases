@@ -187,15 +187,22 @@ pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
                 .iter()
                 .map(|mirror| {
                     scope.spawn(move || {
-                        Store::open(database)
-                            .and_then(|local| tick_mirror(&local, mirror))
-                            .is_err()
+                        match Store::open(database).and_then(|local| tick_mirror(&local, mirror)) {
+                            Ok(()) => false,
+                            Err(error) => {
+                                eprintln!(
+                                    "source mirror {}/{}: {error}",
+                                    mirror.tenant_id, mirror.project_id
+                                );
+                                true
+                            }
+                        }
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .any(|handle| handle.join().unwrap_or(true))
+            handles.into_iter().fold(false, |failed, handle| {
+                handle.join().unwrap_or(true) || failed
+            })
         });
     }
     if failed {
