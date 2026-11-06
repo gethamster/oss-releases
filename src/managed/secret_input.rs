@@ -1,14 +1,10 @@
-//! Anonymous memory-backed inputs keep secret bytes off the worker filesystem.
-use std::{
-    error::Error,
-    fs::File,
-    io::{Seek, Write},
-};
+//! Memory-backed logs keep secret bytes off the worker filesystem.
+use std::{error::Error, fs::File};
 
 #[cfg(target_os = "linux")]
 fn memory_file() -> Result<File, Box<dyn Error>> {
     use std::os::fd::FromRawFd;
-    // No CLOEXEC: Dagger reads this anonymous descriptor through /proc/self/fd.
+    // The worker explicitly passes this log descriptor to its SDK child.
     // SAFETY: the static name is NUL terminated; ownership of a valid fd is transferred once.
     let fd = unsafe { libc::memfd_create(c"release-secret".as_ptr(), 0) };
     if fd < 0 {
@@ -20,12 +16,6 @@ fn memory_file() -> Result<File, Box<dyn Error>> {
 #[cfg(not(target_os = "linux"))]
 fn memory_file() -> Result<File, Box<dyn Error>> {
     Err("build secret injection requires the Linux memory-backed worker".into())
-}
-pub(super) fn input(value: &str) -> Result<File, Box<dyn Error>> {
-    let mut file = memory_file()?;
-    file.write_all(value.as_bytes())?;
-    file.rewind()?;
-    Ok(file)
 }
 pub(super) fn log_file(has_secrets: bool) -> Result<File, Box<dyn Error>> {
     if has_secrets {
