@@ -6,7 +6,13 @@ use releases::{
     store::Store,
 };
 use serde::Deserialize;
-use std::{collections::BTreeSet, error::Error, path::Path, sync::Arc, time::Duration};
+use std::{
+    collections::BTreeSet,
+    error::Error,
+    path::Path,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -72,6 +78,7 @@ async fn once(api: &Api, target: Arc<Target>) -> Result<(), ()> {
         if let Some(build) = builds.first() {
             // A timed-out upload may have committed. The retained publication ID
             // and conditional, verified uploads reconcile it on the next tick.
+            let started = Instant::now();
             runtime.block_on(async {
                 tokio::time::timeout(
                     Duration::from_secs(300),
@@ -88,6 +95,14 @@ async fn once(api: &Api, target: Arc<Target>) -> Result<(), ()> {
                 .map_err(|_| ())?;
                 Ok(())
             })?;
+            eprintln!(
+                "{}",
+                serde_json::json!({
+                    "phase": "publication", "build_id": build.id,
+                    "project_id": scope.project_id,
+                    "elapsed_ms": started.elapsed().as_millis(), "succeeded": true
+                })
+            );
         }
         Ok(())
     })
