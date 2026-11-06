@@ -106,7 +106,7 @@ fn configured_main_import_is_forward_only_and_repeatable() {
         None,
     )
     .unwrap();
-    assert!(fast_forward_imported_main(&f.project, None).is_err());
+    fast_forward_imported_main(&f.project, None).unwrap();
     assert_eq!(
         heads(&f.work, &f.project.git_remote, None, &["refs/heads/main"]).unwrap()[0].1,
         f.second
