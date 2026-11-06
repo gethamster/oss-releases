@@ -23,6 +23,16 @@ pub struct Preparation {
     pub implementation_sha256: String,
     pub selection: serde_json::Value,
     pub runtime: serde_json::Value,
+    #[serde(default)]
+    pub git_dependencies: Vec<GitDependency>,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct GitDependency {
+    pub input: String,
+    pub remote: String,
+    pub commit: String,
 }
 
 fn digest(value: &str) -> bool {
@@ -118,6 +128,15 @@ impl PreparationRequest {
                 .map(|(n, s)| (n.clone(), s.revision.clone()))
                 .collect(),
         )?;
+        for git in &self.preparation.git_dependencies {
+            let input = self
+                .source_inputs
+                .get(&git.input)
+                .ok_or("Git dependency has no authorized source input")?;
+            if git.remote != input.source.remote || git.commit != input.revision.commit_sha {
+                return Err("Git dependency differs from its authorized source input".into());
+            }
+        }
         for dependency in self.source_inputs.values() {
             if dependency.source.tenant_id != self.source.tenant_id
                 || dependency.source.project_id != self.source.project_id
@@ -343,6 +362,27 @@ impl Store {
             "DELETE FROM managed_preparations WHERE tenant_id=?1 AND project_id=?2
             AND (?3 IS NULL OR json_extract(request_json,'$.source.repository_id')=?3)",
             params![tenant, project, repository],
+        )?;
+        Ok(())
+    }
+
+    /// Retire one workspace/platform without invalidating its sibling outputs.
+    pub fn remove_preparation_slot(
+        &self,
+        tenant: &str,
+        project: &str,
+        repository: &str,
+        workspace: &str,
+        ecosystem: &str,
+        platform: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        self.conn.execute(
+            "DELETE FROM managed_preparations WHERE tenant_id=?1 AND project_id=?2
+            AND json_extract(request_json,'$.source.repository_id')=?3
+            AND json_extract(request_json,'$.preparation.workspace')=?4
+            AND json_extract(request_json,'$.preparation.ecosystem')=?5
+            AND json_extract(request_json,'$.platform')=?6",
+            params![tenant, project, repository, workspace, ecosystem, platform],
         )?;
         Ok(())
     }

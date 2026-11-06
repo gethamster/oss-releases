@@ -61,6 +61,9 @@ pub(super) async fn current(
 #[serde(deny_unknown_fields)]
 pub(super) struct Removal {
     repository_id: Option<String>,
+    workspace: Option<String>,
+    ecosystem: Option<String>,
+    platform: Option<String>,
 }
 
 pub(super) async fn remove(
@@ -70,9 +73,22 @@ pub(super) async fn remove(
     axum::extract::Query(input): axum::extract::Query<Removal>,
 ) -> Result<StatusCode, StatusCode> {
     api.authorize(&headers, &scope)?;
-    Store::open(api.database)
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        .remove_preparations(&scope.0, &scope.1, input.repository_id.as_deref())
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    match (
+        &input.repository_id,
+        &input.workspace,
+        &input.ecosystem,
+        &input.platform,
+    ) {
+        (Some(repository), Some(workspace), Some(ecosystem), Some(platform)) => store
+            .remove_preparation_slot(
+                &scope.0, &scope.1, repository, workspace, ecosystem, platform,
+            ),
+        (repository, None, None, None) => {
+            store.remove_preparations(&scope.0, &scope.1, repository.as_deref())
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
+    }
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(StatusCode::NO_CONTENT)
 }

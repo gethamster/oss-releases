@@ -27,6 +27,7 @@ fn request() -> PreparationRequest {
         retry: false,
         source_inputs: BTreeMap::new(),
         preparation: Preparation {
+            git_dependencies: Vec::new(),
             workspace: ".".into(),
             ecosystem: "python".into(),
             fingerprint: "c".repeat(64),
