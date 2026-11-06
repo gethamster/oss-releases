@@ -151,7 +151,8 @@ impl Project {
     pub fn accepts_build(&self, build: &Build) -> bool {
         let config = &build.configuration;
         let source = &build.source;
-        self.mode != Mode::Disabled
+        config.preparation.is_none()
+            && self.mode != Mode::Disabled
             && self.mode == config.mode
             && self.revision == config.revision
             && self.source.tenant_id == source.tenant_id
@@ -199,6 +200,7 @@ impl Project {
             .transpose()?
             .unwrap_or_default();
         let configuration = Configuration {
+            preparation: None,
             mode: self.mode.clone(),
             revision: self.revision,
             repository_id: self.source.repository_id.clone(),

@@ -20,6 +20,7 @@ fn source() -> MergedRevision {
 }
 fn configuration() -> Configuration {
     Configuration {
+        preparation: None,
         mode: Mode::BuildOnly,
         revision: 1,
         repository_id: "repo".into(),

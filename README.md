@@ -291,6 +291,54 @@ receipt; an invalid result or stale fence returns 409. Execution reports are
 limited to 65 logs of at most 4 MiB each and 2 GiB of output artifacts.
 Publication remains a separate operation and reuses these retained bytes.
 
+### Automatic dependency preparation
+
+The trusted System source service can request preparation independently of a
+project's release configuration with `POST /v1/managed/{tenant}/{project}/preparations`.
+The body contains `source`, `revision`, `platform`, `preparation`, optional
+`source_inputs`, and optional `retry`. `source` is the existing source binding
+with `credential_broker: "studio"`; inline credentials and environment references
+are refused. `revision` binds the exact currently observed default-branch commit
+and tree. Preparation does not record merge approval or authorize publication.
+
+`preparation` contains `workspace`, `ecosystem` (`python`, `node`, `rust`, `go`),
+`fingerprint`, `base_image`, `implementation_sha256`, and the System-owned
+`selection` and `runtime` objects. The selection repeats the workspace,
+ecosystem and fingerprint; runtime binds the platform and base image. Matching
+requests reuse their original build across source-only commits. A changed input
+supersedes that workspace/platform's queued job. `retry: true` replaces only a
+failed attempt. Optional `source_inputs` map names to exact `source`/`revision`
+pairs in the same project, fetched through the authorized source broker.
+
+`GET` on the same path returns current `{build,result,receipt_sha256}` entries.
+`DELETE` removes current bindings, optionally restricted by `repository_id` in
+the query. Discovery includes preparation scopes even with application Releases
+disabled. Existing pending-build, claim, source, bundle, completion and artifact
+endpoints serve preparation jobs. Superseded jobs cannot be claimed or selected.
+
+The controller supplies `managed-execute --preparation-module /private/module.tar`.
+This uncompressed tar contains the installed System Dagger module at its root.
+The worker verifies its SHA-256 against `implementation_sha256`, safely extracts
+it, and invokes its fixed `verify` and `build` functions with `platform`, explicit
+customer `source`, and the frozen `preparation` JSON. The customer repository
+supplies no executable recipe. When source bundles are present, the verified
+bundle directory is passed as `source-inputs`.
+
+Private and local base images use `--preparation-base-image /private/base.tar`.
+The worker verifies and stages that archive against `runtime.base_archive_sha256`
+and passes it as `base-image`, without registry credentials. A local `sha256:`
+image ID requires this archive. The installed module is capped at 64 MiB, base
+archives at the existing 24 GiB environment allowance, and preparation output
+at the usual 2 GiB combined limit. Controllers must reserve the staging space.
+
+Preparation has no publication or deployment steps. Completed cache artifacts
+can be reclaimed after their current binding and all retained artifact-input
+references are gone and project workers are idle. Retirement is durable before
+file removal, retains receipts/logs, and preserves already opened downloads.
+New references and downloads of retired caches are refused. The observer retries
+retirement after interruptions. System authorizes thread restoration against its
+current source binding before accessing these private service endpoints.
+
 ### Managed artifact publication
 
 Publish a completed managed build separately from execution:

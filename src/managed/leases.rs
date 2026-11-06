@@ -67,17 +67,23 @@ impl Store {
         if !matches!(build.state, State::Queued | State::Running) {
             return Ok(None);
         }
-        let configured: Option<String> = tx
-            .query_row(
-                "SELECT record_json FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
-                params![tenant, project],
-                |row| row.get(0),
-            )
-            .optional()?;
-        if let Some(json) = configured {
-            let project: Project = serde_json::from_str(&json)?;
-            if !project.accepts_build(&build) {
+        if build.configuration.preparation.is_some() {
+            if !self.accepts_managed_build(&build)? {
                 return Ok(None);
+            }
+        } else {
+            let configured: Option<String> = tx
+                .query_row(
+                    "SELECT record_json FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
+                    params![tenant, project],
+                    |row| row.get(0),
+                )
+                .optional()?;
+            if let Some(json) = configured {
+                let project: Project = serde_json::from_str(&json)?;
+                if !project.accepts_build(&build) {
+                    return Ok(None);
+                }
             }
         }
         let prior: Option<(String, String, i64)> = tx

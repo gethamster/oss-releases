@@ -6,9 +6,23 @@ use std::time::Duration;
 
 pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> {
     let path = api.database.clone();
+    let api_spool = api.artifact_spool.clone();
     let scope = scope.clone();
     tokio::task::spawn_blocking(move || {
         let store = Store::open(path).map_err(|_| ())?;
+        if let Some(root) = &api_spool {
+            let spool =
+                releases::managed::ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)
+                    .map_err(|_| ())?;
+            store
+                .prune_preparation_artifacts(
+                    &scope.tenant_id,
+                    &scope.project_id,
+                    &spool,
+                    chrono::Utc::now().timestamp(),
+                )
+                .map_err(|_| ())?;
+        }
         let Some(project) = store
             .managed_project(&scope.tenant_id, &scope.project_id)
             .map_err(|_| ())?

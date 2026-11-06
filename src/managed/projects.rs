@@ -9,7 +9,7 @@ impl Store {
     /// replaying the same revision must preserve every configured field.
     pub fn configure_project(&self, project: &Project) -> Result<(), Box<dyn Error>> {
         project.source.validate()?;
-        self.validate_artifact_inputs(&project.source.tenant_id, &project.artifact_inputs)?;
+
         super::validate_source_inputs(&project.source.tenant_id, &project.source_inputs)?;
         if project.mode == super::Mode::Deploy && project.deployment.is_none() {
             return Err("deployment requires a configured source-controlled step".into());
@@ -29,6 +29,7 @@ impl Store {
         }
         let source = &project.source;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        self.validate_artifact_inputs(&project.source.tenant_id, &project.artifact_inputs)?;
         let prior: Option<(i64, String)> = tx.query_row(
             "SELECT revision,record_json FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
             params![source.tenant_id, source.project_id], |row| Ok((row.get(0)?, row.get(1)?)),
@@ -53,7 +54,7 @@ impl Store {
     /// List configured project identities for an authorized controller to filter.
     pub fn managed_project_scopes(&self) -> Result<Vec<(String, String)>, Box<dyn Error>> {
         let mut statement = self.conn.prepare(
-            "SELECT tenant_id,project_id FROM managed_projects ORDER BY tenant_id,project_id",
+            "SELECT tenant_id,project_id FROM managed_projects UNION SELECT tenant_id,project_id FROM managed_preparations UNION SELECT b.tenant_id,b.project_id FROM managed_builds b JOIN managed_preparation_sources s ON s.build_id=b.id JOIN managed_build_results r ON r.build_id=b.id ORDER BY tenant_id,project_id",
         )?;
         let rows = statement.query_map([], |row| Ok((row.get(0)?, row.get(1)?)))?;
         rows.collect::<Result<Vec<_>, _>>().map_err(Into::into)

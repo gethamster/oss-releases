@@ -444,6 +444,7 @@ mod tests {
                 "project",
                 &source_id,
                 super::super::Configuration {
+                    preparation: None,
                     mode: super::super::Mode::Publish,
                     revision: 1,
                     repository_id: "repo".into(),

@@ -15,6 +15,8 @@ struct Request {
     function: String,
     arguments: BTreeMap<String, String>,
     directories: BTreeMap<String, PathBuf>,
+    #[serde(default)]
+    files: BTreeMap<String, PathBuf>,
     secrets: BTreeMap<String, String>,
     output: Option<PathBuf>,
     timeout_ms: u64,
@@ -92,6 +94,10 @@ async fn invoke(client: &Query, request: Request) -> Result<(), Box<dyn Error>> 
     for (name, path) in request.directories {
         let directory = client.host().directory(path.to_string_lossy()).id().await?;
         selection = selection.arg(&camel(&name), directory);
+    }
+    for (name, path) in request.files {
+        let file = client.host().file(path.to_string_lossy()).id().await?;
+        selection = selection.arg(&camel(&name), file);
     }
     for (name, value) in request.secrets {
         let secret = client
