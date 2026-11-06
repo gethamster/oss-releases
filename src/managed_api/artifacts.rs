@@ -75,6 +75,21 @@ fn download_record(receipt: Receipt, digest: &str, retired: bool) -> Result<Arti
         .ok_or(StatusCode::NOT_FOUND)
 }
 
+pub(super) fn file_body(file: std::fs::File) -> Body {
+    let stream =
+        futures_util::stream::try_unfold(tokio::fs::File::from_std(file), |mut file| async move {
+            let mut chunk = vec![0; 65536];
+            let read = file.read(&mut chunk).await?;
+            if read == 0 {
+                Ok::<_, std::io::Error>(None)
+            } else {
+                chunk.truncate(read);
+                Ok(Some((chunk, file)))
+            }
+        });
+    Body::from_stream(stream)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -117,19 +132,4 @@ mod tests {
         };
         assert_eq!(download_record(success, &log.sha256, false).unwrap(), log);
     }
-}
-
-pub(super) fn file_body(file: std::fs::File) -> Body {
-    let stream =
-        futures_util::stream::try_unfold(tokio::fs::File::from_std(file), |mut file| async move {
-            let mut chunk = vec![0; 65536];
-            let read = file.read(&mut chunk).await?;
-            if read == 0 {
-                Ok::<_, std::io::Error>(None)
-            } else {
-                chunk.truncate(read);
-                Ok(Some((chunk, file)))
-            }
-        });
-    Body::from_stream(stream)
 }
