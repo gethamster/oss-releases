@@ -80,7 +80,12 @@ impl Project {
             store.record_source(revision)?;
         }
         let bytes = snapshot.source_file(&self.recipe)?;
-        let recipe: super::DaggerRecipe = serde_json::from_slice(&bytes)?;
+        let recipe: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let source_paths: Vec<String> = recipe
+            .get("source_paths")
+            .map(|paths| serde_json::from_value(paths.clone()))
+            .transpose()?
+            .unwrap_or_default();
         let configuration = Configuration {
             mode: self.mode.clone(),
             revision: self.revision,
@@ -100,12 +105,10 @@ impl Project {
         };
         configuration.validate(&snapshot.revision)?;
         let id = store.record_source(&snapshot.revision)?;
-        let fingerprint = if recipe.source_paths.is_empty() {
+        let fingerprint = if source_paths.is_empty() {
             None
         } else {
-            let input = self
-                .source
-                .input_fingerprint(&snapshot, &recipe.source_paths)?;
+            let input = self.source.input_fingerprint(&snapshot, &source_paths)?;
             Some(hex::encode(Sha256::digest(serde_json::to_vec(&(
                 &configuration,
                 input,
