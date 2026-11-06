@@ -25,6 +25,9 @@ pub struct Project {
     /// Resolve same-repository bundles at this build's selected main revision.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow_source_inputs: bool,
+    /// Follow the latest completed outputs from the configured component projects.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_artifact_inputs: bool,
     /// Immutable outputs of successful builds in this tenant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub artifact_inputs: BTreeMap<String, super::ArtifactInput>,
@@ -55,6 +58,63 @@ impl Project {
         inputs
     }
 
+    fn resolved_artifact_inputs(
+        &self,
+        store: &Store,
+    ) -> Result<BTreeMap<String, super::ArtifactInput>, Box<dyn Error>> {
+        let mut inputs = self.artifact_inputs.clone();
+        if self.follow_artifact_inputs {
+            for input in inputs.values_mut() {
+                if let Some(build) = store
+                    .recent_builds(&self.source.tenant_id, &input.project_id, 100)?
+                    .into_iter()
+                    .find(|build| build.state == super::State::Succeeded)
+                {
+                    let receipt = store
+                        .build_result(&self.source.tenant_id, &input.project_id, &build.id)?
+                        .ok_or("completed component has no retained receipt")?;
+                    let super::Outcome::Succeeded { artifacts, .. } = &receipt.outcome else {
+                        return Err("completed component has no successful outcome".into());
+                    };
+                    let selected = input
+                        .artifacts
+                        .iter()
+                        .map(|old| {
+                            artifacts
+                                .iter()
+                                .find(|new| new.name == old.name)
+                                .cloned()
+                                .ok_or("completed component changed its output names")
+                        })
+                        .collect::<Result<Vec<_>, _>>()?;
+                    input.build_id = build.id.clone();
+                    input.receipt_sha256 = hex::encode(Sha256::digest(
+                        super::artifact_input_receipt(&build, &receipt)?,
+                    ));
+                    input.artifacts = selected;
+                }
+            }
+        }
+        Ok(inputs)
+    }
+
+    fn accepts_artifact_inputs(&self, inputs: &BTreeMap<String, super::ArtifactInput>) -> bool {
+        if !self.follow_artifact_inputs {
+            return self.artifact_inputs == *inputs;
+        }
+        self.artifact_inputs.len() == inputs.len()
+            && self.artifact_inputs.iter().all(|(name, configured)| {
+                inputs.get(name).is_some_and(|input| {
+                    input.project_id == configured.project_id
+                        && input
+                            .artifacts
+                            .iter()
+                            .map(|a| &a.name)
+                            .eq(configured.artifacts.iter().map(|a| &a.name))
+                })
+            })
+    }
+
     /// Check frozen build inputs against the currently authorized settings.
     pub fn accepts_build(&self, build: &Build) -> bool {
         let config = &build.configuration;
@@ -72,7 +132,7 @@ impl Project {
             && self.environment == config.environment
             && self.variables == config.variables
             && self.resolved_source_inputs(source) == config.source_inputs
-            && self.artifact_inputs == config.artifact_inputs
+            && self.accepts_artifact_inputs(&config.artifact_inputs)
             && self.secrets == config.secrets
             && self.publication == config.publication
             && self.deployment == config.deployment
@@ -120,7 +180,7 @@ impl Project {
             environment: self.environment.clone(),
             variables: self.variables.clone(),
             source_inputs,
-            artifact_inputs: self.artifact_inputs.clone(),
+            artifact_inputs: self.resolved_artifact_inputs(store)?,
             secrets: self.secrets.clone(),
             publication: self.publication.clone(),
             deployment: self.deployment.clone(),
@@ -134,6 +194,8 @@ impl Project {
             Some(hex::encode(Sha256::digest(serde_json::to_vec(&(
                 self,
                 &configuration.recipe_sha256,
+                &configuration.artifact_inputs,
+                &configuration.source_inputs,
                 input,
             ))?)))
         };
