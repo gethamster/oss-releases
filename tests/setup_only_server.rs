@@ -175,3 +175,86 @@ fn non_unicode_setup_configuration_fails_closed() {
         assert!(!output.status.success());
     }
 }
+
+#[test]
+fn dedicated_preparation_server_starts_without_application_enrollment() {
+    let directory = tempfile::tempdir().unwrap();
+    let scopes = directory.path().join("scopes.json");
+    std::fs::write(&scopes, "[]").unwrap();
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let bind = listener.local_addr().unwrap();
+    drop(listener);
+    let token = "p".repeat(40);
+    let mut server = Server(
+        binary()
+            .arg("managed-serve")
+            .arg("--bind")
+            .arg(bind.to_string())
+            .arg("--database")
+            .arg(directory.path().join("preparation.db"))
+            .arg("--scopes")
+            .arg(scopes)
+            .arg("--artifact-spool")
+            .arg(directory.path().join("artifacts"))
+            .env("RELEASES_API_TOKEN", &token)
+            .env("RELEASES_PREPARATION_TOKEN", &token)
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap(),
+    );
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(1))
+        .build()
+        .unwrap();
+    let base = format!("http://{bind}/v1/managed");
+    let deadline = Instant::now() + Duration::from_secs(10);
+    loop {
+        assert!(
+            server.0.try_wait().unwrap().is_none(),
+            "preparation service exited"
+        );
+        if let Ok(response) = client
+            .get(format!("{base}/projects"))
+            .bearer_auth(&token)
+            .send()
+        {
+            assert!(response.status().is_success());
+            assert_eq!(response.text().unwrap(), "[]");
+            break;
+        }
+        assert!(
+            Instant::now() < deadline,
+            "preparation service did not become ready"
+        );
+        std::thread::sleep(Duration::from_millis(50));
+    }
+    let scope = format!("{}/{}", uuid::Uuid::new_v4(), uuid::Uuid::new_v4());
+    assert_eq!(
+        client
+            .get(format!("{base}/{scope}/configuration"))
+            .bearer_auth(&token)
+            .send()
+            .unwrap()
+            .status(),
+        403
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/{scope}/preparations"))
+            .bearer_auth(&token)
+            .send()
+            .unwrap()
+            .status(),
+        200
+    );
+    assert_eq!(
+        client
+            .get(format!("{base}/projects"))
+            .send()
+            .unwrap()
+            .status(),
+        401
+    );
+}

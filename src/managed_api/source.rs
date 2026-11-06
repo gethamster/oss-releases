@@ -37,19 +37,33 @@ pub(super) async fn download(
     headers: HeaderMap,
     Path((tenant, project, id)): Path<(String, String, String)>,
 ) -> Result<Response, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let (file, size, revision) = tokio::task::spawn_blocking(move || {
         let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let build = store
             .find_build(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .ok_or(StatusCode::NOT_FOUND)?;
-        let configured = store
-            .managed_project(&tenant, &project)
+        if build.configuration.preparation.is_some()
+            && !store
+                .accepts_managed_build(&build)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        let source = if let Some(preparation) = store
+            .preparation_request(&build)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .ok_or(StatusCode::NOT_FOUND)?;
-        let snapshot = configured
-            .source
+        {
+            preparation.source
+        } else {
+            store
+                .managed_project(&tenant, &project)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .ok_or(StatusCode::NOT_FOUND)?
+                .source
+        };
+        let snapshot = source
             .checkout(&build.source)
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let mut output = Bounded {
@@ -94,18 +108,17 @@ pub(super) async fn bundle(
     headers: HeaderMap,
     Path((tenant, project, id, name)): Path<(String, String, String, String)>,
 ) -> Result<Response, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let (file, revision) = tokio::task::spawn_blocking(move || {
         let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let build = store
             .find_build(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .ok_or(StatusCode::NOT_FOUND)?;
-        let owner = store
-            .managed_project(&tenant, &project)
+        if !store
+            .accepts_managed_build(&build)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .ok_or(StatusCode::NOT_FOUND)?;
-        if !owner.accepts_build(&build) {
+        {
             return Err(StatusCode::CONFLICT);
         }
         let revision = if name == "source" {
@@ -118,24 +131,44 @@ pub(super) async fn bundle(
                 .cloned()
                 .ok_or(StatusCode::NOT_FOUND)?
         };
-        api.authorize(
-            &headers,
-            &(revision.tenant_id.clone(), revision.project_id.clone()),
-        )?;
-        let configured = store
-            .managed_project(&revision.tenant_id, &revision.project_id)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .ok_or(StatusCode::NOT_FOUND)?;
-        if configured.mode == releases::managed::Mode::Disabled
-            || !configured
-                .source
-                .permits_revision(&store, &revision)
-                .map_err(|_| StatusCode::BAD_GATEWAY)?
-        {
+        if build.configuration.preparation.is_none() {
+            api.authorize(
+                &headers,
+                &(revision.tenant_id.clone(), revision.project_id.clone()),
+            )?;
+        } else if revision.tenant_id != tenant || revision.project_id != project {
             return Err(StatusCode::FORBIDDEN);
         }
-        let snapshot = configured
-            .source
+        let source = if let Some(preparation) = store
+            .preparation_request(&build)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            if name == "source" {
+                preparation.source
+            } else {
+                preparation
+                    .source_inputs
+                    .get(&name)
+                    .ok_or(StatusCode::NOT_FOUND)?
+                    .source
+                    .clone()
+            }
+        } else {
+            let configured = store
+                .managed_project(&revision.tenant_id, &revision.project_id)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            if configured.mode == releases::managed::Mode::Disabled
+                || !configured
+                    .source
+                    .permits_revision(&store, &revision)
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            configured.source
+        };
+        let snapshot = source
             .checkout_for_bundle(&revision)
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let file = snapshot.bundle().map_err(|_| StatusCode::BAD_GATEWAY)?;
@@ -199,6 +232,7 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "--quiet", "-m", "Approved"]);
         let api = Api {
+            preparation_token: None,
             publication_scopes: Arc::default(),
             database: root.path().join("releases.db"),
             artifact_spool: None,

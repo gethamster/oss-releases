@@ -230,6 +230,7 @@ mod tests {
     async fn completion_accepts_large_valid_manifests_and_bounds_oversized_requests() {
         let root = tempfile::tempdir().unwrap();
         let api = Api {
+            preparation_token: None,
             database: root.path().join("releases.db"),
             artifact_spool: Some(root.path().join("artifacts")),
             scopes: Arc::new(BTreeSet::from([Scope {

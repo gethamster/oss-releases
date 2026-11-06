@@ -7,7 +7,7 @@ use axum::{
     response::Response,
 };
 use releases::{
-    managed::{ArtifactStore, Outcome},
+    managed::{Artifact, ArtifactStore, Outcome, Receipt},
     store::Store,
 };
 use tokio::io::AsyncReadExt;
@@ -17,7 +17,7 @@ pub(super) async fn download(
     headers: HeaderMap,
     Path((tenant, project, id, digest)): Path<(String, String, String, String)>,
 ) -> Result<Response, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let root = api
         .artifact_spool
         .clone()
@@ -29,24 +29,21 @@ pub(super) async fn download(
             .find_build(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .ok_or(StatusCode::NOT_FOUND)?;
+        let retired = store
+            .preparation_artifacts_retired(&id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let result = store
             .build_result(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .ok_or(StatusCode::CONFLICT)?;
-        let Outcome::Succeeded { artifacts, .. } = result.outcome else {
-            return Err(StatusCode::CONFLICT);
-        };
-        let artifact = artifacts
-            .into_iter()
-            .find(|a| a.sha256 == digest)
-            .ok_or(StatusCode::NOT_FOUND)?;
+        let artifact = download_record(result, &digest, retired)?;
         let spool = ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let path = spool
             .verify(&tenant, &project, &artifact)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let file = std::fs::File::open(path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        Ok((file, artifact))
+        Ok::<_, StatusCode>((file, artifact))
     })
     .await
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
@@ -58,6 +55,24 @@ pub(super) async fn download(
         .header("x-content-sha256", artifact.sha256)
         .body(file_body(file))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn download_record(receipt: Receipt, digest: &str, retired: bool) -> Result<Artifact, StatusCode> {
+    // Logs remain immutable evidence for either outcome; they never authorize
+    // dependency restoration or publication of a failed build's outputs.
+    if let Some(log) = receipt.logs.into_iter().find(|log| log.sha256 == digest) {
+        return Ok(log);
+    }
+    if retired {
+        return Err(StatusCode::GONE);
+    }
+    let Outcome::Succeeded { artifacts, .. } = receipt.outcome else {
+        return Err(StatusCode::CONFLICT);
+    };
+    artifacts
+        .into_iter()
+        .find(|artifact| artifact.sha256 == digest)
+        .ok_or(StatusCode::NOT_FOUND)
 }
 
 pub(super) fn file_body(file: std::fs::File) -> Body {
@@ -73,4 +88,48 @@ pub(super) fn file_body(file: std::fs::File) -> Body {
             }
         });
     Body::from_stream(stream)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn failed_and_retired_jobs_expose_only_their_verified_logs() {
+        let log = Artifact {
+            name: "logs/build.log".into(),
+            sha256: "a".repeat(64),
+            size: 3,
+        };
+        let receipt = Receipt {
+            worker: "worker".into(),
+            completed_at: 1,
+            outcome: Outcome::Failed {
+                code: "build_failed".into(),
+            },
+            logs: vec![log.clone()],
+        };
+        assert_eq!(
+            download_record(receipt.clone(), &log.sha256, false).unwrap(),
+            log
+        );
+        assert_eq!(
+            download_record(receipt.clone(), &log.sha256, true).unwrap(),
+            log
+        );
+        assert_eq!(
+            download_record(receipt, &"b".repeat(64), false),
+            Err(StatusCode::CONFLICT)
+        );
+        let success = Receipt {
+            worker: "worker".into(),
+            completed_at: 1,
+            outcome: Outcome::Succeeded {
+                checks: vec![],
+                artifacts: vec![],
+            },
+            logs: vec![log.clone()],
+        };
+        assert_eq!(download_record(success, &log.sha256, false).unwrap(), log);
+    }
 }

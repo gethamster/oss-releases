@@ -37,6 +37,12 @@ pub struct Execute {
     build: PathBuf,
     #[arg(long)]
     source_archive: PathBuf,
+    /// Operator-installed uncompressed tar archive for dependency preparation.
+    #[arg(long)]
+    preparation_module: Option<PathBuf>,
+    /// Verified archive of the target thread image, supplied by the controller.
+    #[arg(long)]
+    preparation_base_image: Option<PathBuf>,
     #[arg(long)]
     source_inputs: Option<PathBuf>,
     #[arg(long)]
@@ -143,6 +149,21 @@ impl Execute {
             Duration::from_secs(self.timeout_seconds),
             releases::managed::MAX_ARTIFACT_BYTES,
         )?;
+        let runner = if build.configuration.preparation.is_some() {
+            runner.with_preparation_module(
+                &build,
+                self.preparation_module
+                    .as_deref()
+                    .ok_or("preparation module required")?,
+            )?
+        } else {
+            runner
+        };
+        let runner = if let Some(base) = &self.preparation_base_image {
+            runner.with_preparation_base_image(&build, base)?
+        } else {
+            runner
+        };
         let runner = if let Some(inputs) = &self.source_inputs {
             runner.with_source_inputs(&build, inputs)?
         } else {

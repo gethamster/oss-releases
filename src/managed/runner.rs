@@ -21,6 +21,8 @@ pub struct DaggerRunner {
     timeout: Duration,
     max_artifact_bytes: u64,
     source_inputs: Option<tempfile::TempDir>,
+    preparation_module: Option<tempfile::TempDir>,
+    preparation_base_image: Option<PathBuf>,
     artifact_inputs: Option<tempfile::TempDir>,
 }
 
@@ -110,8 +112,65 @@ impl DaggerRunner {
             timeout,
             max_artifact_bytes,
             source_inputs: None,
+            preparation_module: None,
+            preparation_base_image: None,
             artifact_inputs: None,
         })
+    }
+
+    /// Verify and extract the operator-installed preparation archive outside customer source.
+    pub fn with_preparation_module(
+        mut self,
+        build: &Build,
+        archive: &Path,
+    ) -> Result<Self, Box<dyn Error>> {
+        let preparation = build
+            .configuration
+            .preparation
+            .as_ref()
+            .ok_or("build is not a preparation")?;
+        self.preparation_module = Some(super::preparation::extract_module(
+            archive,
+            &preparation.implementation_sha256,
+        )?);
+        Ok(self)
+    }
+
+    /// Verify the immutable controller-owned base image without duplicating its layers.
+    pub fn with_preparation_base_image(
+        mut self,
+        build: &Build,
+        path: &Path,
+    ) -> Result<Self, Box<dyn Error>> {
+        let expected = build
+            .configuration
+            .preparation
+            .as_ref()
+            .and_then(|p| p.runtime.get("base_archive_sha256"))
+            .and_then(|v| v.as_str())
+            .ok_or("preparation base archive digest missing")?;
+        let mut source = std::fs::File::open(path)?;
+        let mut hash = Sha256::new();
+        let mut total = 0_u64;
+        let mut buffer = [0; 65536];
+        loop {
+            let count = source.read(&mut buffer)?;
+            if count == 0 {
+                break;
+            }
+            total = total
+                .checked_add(count as u64)
+                .ok_or("base archive size overflow")?;
+            if total > 24 * 1024 * 1024 * 1024 {
+                return Err("base archive exceeds transfer allowance".into());
+            }
+            hash.update(&buffer[..count]);
+        }
+        if hex::encode(hash.finalize()) != expected {
+            return Err("preparation base archive digest mismatch".into());
+        }
+        self.preparation_base_image = Some(path.canonicalize()?);
+        Ok(self)
     }
 
     /// Verify original commits and trees before exposing bundles to a recipe.
@@ -165,7 +224,23 @@ impl DaggerRunner {
         {
             return Err("resolved build secrets differ from their authorized bindings".into());
         }
-        let recipe = DaggerRecipe::load(snapshot, build)?;
+        let recipe = if build.configuration.preparation.is_some() {
+            if self.preparation_module.is_none() {
+                return Err("installed preparation module is missing".into());
+            }
+            if build
+                .configuration
+                .preparation
+                .as_ref()
+                .is_some_and(|p| p.runtime.get("base_archive_sha256").is_some())
+                && self.preparation_base_image.is_none()
+            {
+                return Err("verified preparation base archive missing".into());
+            }
+            DaggerRecipe::preparation(build)?
+        } else {
+            DaggerRecipe::load(snapshot, build)?
+        };
         let work = tempfile::tempdir()?;
         let deadline = Instant::now() + self.timeout;
         let mut checks = Vec::new();
@@ -429,11 +504,33 @@ impl DaggerRunner {
                 "source":build.source,"artifacts":action.artifacts}))?,
             );
         }
+        let mut files = BTreeMap::new();
+        if let Some(preparation) = &build.configuration.preparation {
+            directories.insert("source".to_owned(), snapshot.path().to_path_buf());
+            arguments.insert(
+                "preparation".to_owned(),
+                serde_json::to_string(preparation)?,
+            );
+            if let Some(base) = &self.preparation_base_image {
+                files.insert("base-image".to_owned(), base.clone());
+            }
+        }
+        preparation_transfer_inputs(
+            build.configuration.preparation.is_some(),
+            function,
+            &mut directories,
+            &mut files,
+        );
+        let module = self
+            .preparation_module
+            .as_ref()
+            .map(|module| module.path().to_path_buf())
+            .unwrap_or_else(|| snapshot.path().join(recipe.module()));
         // The child owns one Rust SDK session. Its environment and lifetime remain
         // confined to this worker; secrets travel over stdin, never argv or disk.
         let request = serde_json::to_vec(&serde_json::json!({
-            "cli": self.executable, "module": snapshot.path().join(recipe.module()),
-            "function": function, "arguments": arguments, "directories": directories,
+            "cli": self.executable, "module": module,
+            "function": function, "arguments": arguments, "directories": directories, "files": files,
             "secrets": secret_arguments, "output": output,
             "timeout_ms": deadline.saturating_duration_since(Instant::now()).as_millis() as u64
         }))?;
@@ -532,4 +629,52 @@ fn collect(
         }
     }
     Ok(())
+}
+
+// The installation-owned verify function only inspects checkout inputs. Optional
+// base-image/source-inputs arguments would otherwise transfer gigabytes into a
+// separate SDK session before build imports them. Worker-side hash verification
+// still happens before either invocation; build retains its complete arguments.
+fn preparation_transfer_inputs(
+    owned_preparation: bool,
+    function: &str,
+    directories: &mut BTreeMap<String, PathBuf>,
+    files: &mut BTreeMap<String, PathBuf>,
+) {
+    if owned_preparation && function == "verify" {
+        directories.remove("source-inputs");
+        files.remove("base-image");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_owned_preparation_verify_omits_unused_transfers() {
+        let directories = BTreeMap::from([
+            ("source".into(), PathBuf::from("/verified/source")),
+            ("source-inputs".into(), PathBuf::from("/verified/bundles")),
+        ]);
+        let files = BTreeMap::from([("base-image".into(), PathBuf::from("/verified/base.tar"))]);
+        for (owned, function) in [(false, "verify"), (true, "build")] {
+            let (mut actual_directories, mut actual_files) = (directories.clone(), files.clone());
+            preparation_transfer_inputs(
+                owned,
+                function,
+                &mut actual_directories,
+                &mut actual_files,
+            );
+            assert_eq!(actual_directories, directories);
+            assert_eq!(actual_files, files);
+        }
+        let (mut actual_directories, mut actual_files) = (directories, files);
+        preparation_transfer_inputs(true, "verify", &mut actual_directories, &mut actual_files);
+        assert_eq!(
+            actual_directories,
+            BTreeMap::from([("source".into(), PathBuf::from("/verified/source"))])
+        );
+        assert!(actual_files.is_empty());
+    }
 }

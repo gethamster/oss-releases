@@ -102,6 +102,21 @@ impl ArtifactStore {
         Ok(path)
     }
 
+    /// Remove only an optional cache whose references the Store has retired.
+    pub(super) fn remove_cache_artifact(
+        &self,
+        tenant: &str,
+        project: &str,
+        artifact: &Artifact,
+    ) -> Result<(), Box<dyn Error>> {
+        let path = self.location(tenant, project, artifact)?;
+        match fs::remove_file(path) {
+            Ok(()) => Ok(()),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(error.into()),
+        }
+    }
+
     pub fn verify(
         &self,
         tenant: &str,

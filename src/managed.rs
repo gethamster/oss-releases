@@ -14,6 +14,8 @@ use std::{
 /// Source archives and diagnostic logs retain their smaller independent bounds.
 pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+mod preparation;
+pub use preparation::{Preparation, PreparationRequest, PreparationSource, PreparationStatus};
 mod artifact_inputs;
 mod secret_input;
 mod secrets;
@@ -57,6 +59,9 @@ pub enum Mode {
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Configuration {
+    /// Installation-owned dependency job, independent of release settings.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub preparation: Option<Preparation>,
     #[serde(default)]
     pub mode: Mode,
     pub revision: u64,
@@ -135,6 +140,26 @@ pub(crate) fn validate_source_inputs(
 impl Configuration {
     fn validate(&self, source: &MergedRevision) -> Result<(), Box<dyn Error>> {
         source.validate()?;
+        if let Some(preparation) = &self.preparation {
+            preparation.validate()?;
+            if preparation.runtime.get("platform").and_then(|v| v.as_str())
+                != Some(self.platform.as_str())
+            {
+                return Err("preparation runtime platform mismatch".into());
+            }
+            if self.mode != Mode::BuildOnly
+                || self.publication.is_some()
+                || self.deployment.is_some()
+                || !self.secrets.is_empty()
+                || !self.variables.is_empty()
+                || self.recipe != "dependency-preparation"
+                || self.recipe_sha256 != preparation.implementation_sha256
+                || self.required_checks != ["dependencies"]
+                || !matches!(self.platform.as_str(), "linux/amd64" | "linux/arm64")
+            {
+                return Err("invalid dependency preparation execution configuration".into());
+            }
+        }
         validate_variables(&self.environment, &self.variables)?;
         validate_source_inputs(&source.tenant_id, &self.source_inputs)?;
         artifact_inputs::validate(&self.artifact_inputs)?;
@@ -195,7 +220,14 @@ pub struct Build {
 
 pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     connection.execute_batch(
-        "CREATE TABLE IF NOT EXISTS managed_actions(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,project_id TEXT NOT NULL,record_json TEXT NOT NULL);
+        "CREATE TABLE IF NOT EXISTS managed_preparations (
+        tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, slot TEXT NOT NULL,
+        build_id TEXT NOT NULL, request_json TEXT NOT NULL,
+        PRIMARY KEY(tenant_id,project_id,slot)
+    );
+    CREATE TABLE IF NOT EXISTS managed_retired_preparations (build_id TEXT PRIMARY KEY);
+    CREATE TABLE IF NOT EXISTS managed_preparation_sources (build_id TEXT PRIMARY KEY, request_json TEXT NOT NULL);
+    CREATE TABLE IF NOT EXISTS managed_actions(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,project_id TEXT NOT NULL,record_json TEXT NOT NULL);
     CREATE TABLE IF NOT EXISTS managed_action_leases(action_id TEXT PRIMARY KEY REFERENCES managed_actions(id),worker TEXT NOT NULL,token TEXT NOT NULL,expires_at INTEGER NOT NULL);
     CREATE TABLE IF NOT EXISTS managed_action_attempts(action_id TEXT NOT NULL REFERENCES managed_actions(id),attempt INTEGER NOT NULL,record_json TEXT NOT NULL,PRIMARY KEY(action_id,attempt));
     CREATE TABLE IF NOT EXISTS managed_projects (
@@ -251,30 +283,24 @@ impl Store {
         if !(1..=100).contains(&limit) {
             return Err("build list limit must be between 1 and 100".into());
         }
-        let Some(configuration) = self.managed_project(tenant, project)? else {
-            return Ok(Vec::new());
-        };
-        if configuration.mode == Mode::Disabled {
-            return Ok(Vec::new());
-        }
         let mut statement = self.conn.prepare(
             "SELECT b.record_json FROM managed_builds b
              WHERE b.tenant_id=?1 AND b.project_id=?2
-               AND json_extract(b.record_json,'$.configuration.revision')=?3
                AND NOT EXISTS (SELECT 1 FROM managed_build_results r WHERE r.build_id=b.id)
-             ORDER BY b.rowid ASC LIMIT ?4",
+             ORDER BY b.rowid ASC",
         )?;
-        let rows = statement.query_map(
-            params![tenant, project, configuration.revision, limit],
-            |row| row.get::<_, String>(0),
-        )?;
-        let builds: Vec<Build> = rows
-            .map(|row| Ok(serde_json::from_str(&row?)?))
-            .collect::<Result<_, Box<dyn Error>>>()?;
-        Ok(builds
-            .into_iter()
-            .filter(|build| configuration.accepts_build(build))
-            .collect())
+        let rows = statement.query_map(params![tenant, project], |row| row.get::<_, String>(0))?;
+        let mut builds = Vec::new();
+        for row in rows {
+            let build: Build = serde_json::from_str(&row?)?;
+            if self.accepts_managed_build(&build)? {
+                builds.push(build);
+                if builds.len() == limit as usize {
+                    break;
+                }
+            }
+        }
+        Ok(builds)
     }
 
     /// Read a bounded page of builds in reverse submission order for one project.
@@ -305,6 +331,16 @@ impl Store {
         source_id: &str,
         configuration: Configuration,
     ) -> Result<Build, Box<dyn Error>> {
+        // Preparation may call this inside its binding transaction. Ordinary
+        // callers acquire the same writer lock before validating artifact refs.
+        let tx = if self.conn.is_autocommit() {
+            Some(rusqlite::Transaction::new_unchecked(
+                &self.conn,
+                rusqlite::TransactionBehavior::Immediate,
+            )?)
+        } else {
+            None
+        };
         let source = self
             .find_source(tenant, project, source_id)?
             .ok_or("merged source was not observed in this project")?;
@@ -331,6 +367,9 @@ impl Store {
             .ok_or("managed build was not retained")?;
         if recorded.source != build.source || recorded.configuration != build.configuration {
             return Err("managed build identity conflicts with its recorded inputs".into());
+        }
+        if let Some(tx) = tx {
+            tx.commit()?;
         }
         Ok(recorded)
     }

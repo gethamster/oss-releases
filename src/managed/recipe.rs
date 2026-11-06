@@ -79,6 +79,17 @@ impl StepRecipe {
 }
 
 impl DaggerRecipe {
+    pub(super) fn preparation(build: &Build) -> Result<Self, Box<dyn Error>> {
+        build.configuration.validate(&build.source)?;
+        let mut recipe: Self = serde_json::from_value(serde_json::json!({
+            "schema_version":1,"module":".","build":"build","checks":{"dependencies":"verify"}
+        }))?;
+        if !build.configuration.source_inputs.is_empty() {
+            recipe.inputs_argument = Some("source-inputs".into());
+        }
+        Ok(recipe)
+    }
+
     pub fn load(snapshot: &Snapshot, build: &Build) -> Result<Self, Box<dyn Error>> {
         if snapshot.revision != build.source {
             return Err("worker source differs from queued build".into());
