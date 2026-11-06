@@ -71,7 +71,7 @@ class ReleasesBuild:
             "sh", "-ec", "cargo build --locked --release --bin releases && mkdir -p /output /payload/bin && cp "
             + binary + " /output/releases && cp LICENSE /output/LICENSE && cp /output/releases /payload/bin/releases"
             + " && cp LICENSE /payload/LICENSE && tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner"
-            + " -cf - -C /payload bin LICENSE | gzip -n > /output/releases-" + platform.replace("/", "-") + ".tar.gz"
+            + " -cf /tmp/releases.tar -C /payload bin LICENSE && gzip -n -c /tmp/releases.tar > /output/releases-" + platform.replace("/", "-") + ".tar.gz"
         ])
         await (dag.container(platform=dagger.Platform(platform)).from_(UBUNTU)
                .with_file("/usr/local/bin/releases", compiled.file("/output/releases"))
