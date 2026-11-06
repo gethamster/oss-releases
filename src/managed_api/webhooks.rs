@@ -130,6 +130,14 @@ async fn receive(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::process::Command;
+
+    mod http_git {
+        include!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/tests/support/http_git.rs"
+        ));
+    }
 
     #[test]
     fn signatures_bind_the_complete_body() {
@@ -173,5 +181,121 @@ mod tests {
             "main",
             &refs
         ));
+    }
+
+    #[tokio::test]
+    async fn signed_delivery_reads_canonical_main_and_deduplicates() {
+        let root = tempfile::tempdir().unwrap();
+        let repo = root.path().join("repo");
+        std::fs::create_dir(&repo).unwrap();
+        let git = |args: &[&str]| {
+            let result = Command::new("git")
+                .args([
+                    "-c",
+                    "commit.gpgsign=false",
+                    "-c",
+                    "user.name=Fixture",
+                    "-c",
+                    "user.email=fixture@example.test",
+                ])
+                .args(args)
+                .current_dir(&repo)
+                .output()
+                .unwrap();
+            assert!(
+                result.status.success(),
+                "{}",
+                String::from_utf8_lossy(&result.stderr)
+            );
+            String::from_utf8(result.stdout).unwrap().trim().to_owned()
+        };
+        git(&["init", "--quiet", "-b", "main"]);
+        std::fs::write(
+            repo.join("release.json"),
+            r#"{"schema_version":1,"module":".","build":"build","checks":{}}"#,
+        )
+        .unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "initial source"]);
+        let first = git(&["rev-parse", "HEAD"]);
+        let source = http_git::GitHttp::new(&repo);
+        let api = Api {
+            database: root.path().join("releases.db"),
+            artifact_spool: None,
+            scopes: Arc::new(BTreeSet::from([Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            publication_scopes: Arc::default(),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("unused".into()),
+        };
+        let store = Store::open(&api.database).unwrap();
+        let project = serde_json::from_value(serde_json::json!({
+            "source": {"provider":"our_git", "tenant_id":"tenant", "project_id":"project",
+                "repository_id":"repository", "remote":source.url.replace("/repo.git", "/team/repo.git"),
+                "branch":"main", "credential_env":null},
+            "mode":"build_only", "revision":1, "recipe":"release.json",
+            "platform":"linux/amd64", "required_checks":[]
+        })).unwrap();
+        store.configure_project(&project).unwrap();
+        let secret = "fixture-webhook-key".repeat(3);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/source/events", listener.local_addr().unwrap());
+        let app = router(api, Some(secret.clone()));
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body = serde_json::json!([{"action":"update", "ref_type":"branch",
+            "ref_name":"refs/heads/main", "repo":"team/repo", "new":"untrusted-hint",
+            "_walgit":{"schema_version":1,"seq":"7"}}])
+        .to_string();
+        let client = reqwest::Client::new();
+        assert_eq!(
+            client
+                .post(&endpoint)
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert!(
+            store
+                .recent_builds("tenant", "project", 10)
+                .unwrap()
+                .is_empty()
+        );
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        for _ in 0..2 {
+            let response = client
+                .post(&endpoint)
+                .header("x-walgit-signature", &signature)
+                .body(body.clone())
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::OK);
+        }
+        let builds = store.recent_builds("tenant", "project", 10).unwrap();
+        assert_eq!(builds.len(), 1);
+        assert_eq!(builds[0].source.commit_sha, first);
+        std::fs::write(repo.join("changed.txt"), "new canonical source").unwrap();
+        git(&["add", "."]);
+        git(&["commit", "--quiet", "-m", "new source"]);
+        let latest = git(&["rev-parse", "HEAD"]);
+        let response = client
+            .post(&endpoint)
+            .header("x-walgit-signature", &signature)
+            .body(body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(response.status(), StatusCode::OK);
+        let builds = store.recent_builds("tenant", "project", 10).unwrap();
+        assert_eq!(builds.len(), 2);
+        assert_eq!(builds[0].source.commit_sha, latest);
+        server.abort();
     }
 }
