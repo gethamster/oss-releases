@@ -398,7 +398,17 @@ impl Serve {
         {
             return Err("enrolled tenants must be Studio organization UUIDs".into());
         }
-        if (scopes.is_empty() && enrollment_tenants.is_empty())
+        let preparation_token = std::env::var("RELEASES_PREPARATION_TOKEN")
+            .ok()
+            .map(|token| {
+                if token.len() < 32 {
+                    Err("RELEASES_PREPARATION_TOKEN must contain at least 32 bytes")
+                } else {
+                    Ok(Arc::new(token))
+                }
+            })
+            .transpose()?;
+        if (scopes.is_empty() && enrollment_tenants.is_empty() && preparation_token.is_none())
             || scopes.len() > 1024
             || scopes.iter().any(|s| {
                 [&s.tenant_id, &s.project_id]
@@ -431,10 +441,7 @@ impl Serve {
             scopes: Arc::new(scopes),
             enrollment_tenants: Arc::new(enrollment_tenants),
             token: Arc::new(token),
-            preparation_token: std::env::var("RELEASES_PREPARATION_TOKEN")
-                .ok()
-                .filter(|t| t.len() >= 32)
-                .map(Arc::new),
+            preparation_token,
         };
         let (stop, receiver) = tokio::sync::watch::channel(false);
         let observer = tokio::spawn(observer::run(api.clone(), receiver.clone()));
