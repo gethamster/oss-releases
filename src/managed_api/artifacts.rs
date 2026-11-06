@@ -29,6 +29,12 @@ pub(super) async fn download(
             .find_build(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .ok_or(StatusCode::NOT_FOUND)?;
+        if store
+            .preparation_artifacts_retired(&id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            return Err(StatusCode::GONE);
+        }
         let result = store
             .build_result(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

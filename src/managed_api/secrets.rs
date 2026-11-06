@@ -31,11 +31,10 @@ pub(super) async fn resolve(
             .find_build(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .ok_or(StatusCode::NOT_FOUND)?;
-        let configuration = store
-            .managed_project(&tenant, &project)
+        if !store
+            .accepts_managed_build(&build)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .ok_or(StatusCode::NOT_FOUND)?;
-        if !configuration.accepts_build(&build) || build.state != releases::managed::State::Running
+            || build.state != releases::managed::State::Running
         {
             return Err(StatusCode::FORBIDDEN);
         }

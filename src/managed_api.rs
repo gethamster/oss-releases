@@ -14,6 +14,7 @@ mod artifacts;
 mod claims;
 mod completion;
 mod observer;
+mod preparation;
 mod publication;
 mod receiving;
 mod secrets;
@@ -97,6 +98,12 @@ fn router(api: Api) -> Router {
         std::env::var("RELEASES_SOURCE_WEBHOOK_SECRET").ok(),
     );
     Router::new()
+        .route(
+            "/v1/managed/{tenant}/{project}/preparations",
+            get(preparation::current)
+                .post(preparation::enqueue)
+                .delete(preparation::remove),
+        )
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/source-bundles/{name}",
             get(source::bundle),
@@ -524,6 +531,7 @@ mod tests {
                 "project",
                 &source_id,
                 releases::managed::Configuration {
+                    preparation: None,
                     mode: releases::managed::Mode::BuildOnly,
                     revision: 2,
                     repository_id: "repo".into(),

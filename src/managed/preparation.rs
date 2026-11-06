@@ -1,0 +1,484 @@
+//! Dependency jobs share execution receipts without configuring application releases.
+use super::{Build, Configuration, Mode, Receipt, State, artifact_input_receipt};
+use crate::{
+    source::{MergedRevision, Source},
+    store::Store,
+};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    path::{Component, Path},
+};
+
+#[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct Preparation {
+    pub workspace: String,
+    pub ecosystem: String,
+    pub fingerprint: String,
+    pub base_image: String,
+    pub implementation_sha256: String,
+    pub selection: serde_json::Value,
+    pub runtime: serde_json::Value,
+}
+
+fn digest(value: &str) -> bool {
+    value.len() == 64
+        && value
+            .bytes()
+            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+}
+
+impl Preparation {
+    pub(super) fn validate(&self) -> Result<(), Box<dyn Error>> {
+        if self.workspace.is_empty()
+            || self.workspace.len() > 1024
+            || self.workspace.chars().any(char::is_control)
+            || !Path::new(&self.workspace)
+                .components()
+                .all(|p| matches!(p, Component::Normal(_) | Component::CurDir))
+            || !matches!(self.ecosystem.as_str(), "python" | "node" | "rust" | "go")
+            || !digest(&self.fingerprint)
+            || !digest(&self.implementation_sha256)
+            || self.base_image.len() > 1024
+            || !(self
+                .base_image
+                .rsplit_once("@sha256:")
+                .is_some_and(|(name, hash)| !name.is_empty() && digest(hash))
+                || self.base_image.strip_prefix("sha256:").is_some_and(digest)
+                    && self
+                        .runtime
+                        .get("base_archive_sha256")
+                        .and_then(|v| v.as_str())
+                        .is_some_and(digest))
+            || self.selection.get("workspace").and_then(|v| v.as_str())
+                != Some(self.workspace.as_str())
+            || self.selection.get("ecosystem").and_then(|v| v.as_str())
+                != Some(self.ecosystem.as_str())
+            || self.selection.get("fingerprint").and_then(|v| v.as_str())
+                != Some(self.fingerprint.as_str())
+            || self.runtime.get("base_image").and_then(|v| v.as_str())
+                != Some(self.base_image.as_str())
+            || !self.selection.is_object()
+            || !self.runtime.is_object()
+            || serde_json::to_vec(self)?.len() > 48 * 1024
+        {
+            return Err("invalid dependency preparation inputs".into());
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparationSource {
+    pub source: Source,
+    pub revision: MergedRevision,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct PreparationRequest {
+    pub source: Source,
+    pub revision: MergedRevision,
+    pub preparation: Preparation,
+    pub platform: String,
+    #[serde(default)]
+    pub source_inputs: BTreeMap<String, PreparationSource>,
+    #[serde(default)]
+    pub retry: bool,
+}
+
+impl PreparationRequest {
+    fn slot(&self) -> Result<String, Box<dyn Error>> {
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+            &self.source.repository_id,
+            &self.preparation.workspace,
+            &self.preparation.ecosystem,
+            &self.platform,
+        ))?)))
+    }
+
+    /// Verify authorized source bytes before accepting the initial branch revision.
+    /// This deliberately creates no application-release merge approval.
+    pub fn verify_source(&self) -> Result<(), Box<dyn Error>> {
+        self.preparation.validate()?;
+        self.source.validate()?;
+        if self.source.observe()?.revision != self.revision {
+            return Err("preparation source is no longer the selected branch tip".into());
+        }
+        super::validate_source_inputs(
+            &self.source.tenant_id,
+            &self
+                .source_inputs
+                .iter()
+                .map(|(n, s)| (n.clone(), s.revision.clone()))
+                .collect(),
+        )?;
+        for dependency in self.source_inputs.values() {
+            if dependency.source.tenant_id != self.source.tenant_id
+                || dependency.source.project_id != self.source.project_id
+            {
+                return Err("preparation dependency belongs to another project".into());
+            }
+            dependency.source.checkout(&dependency.revision)?;
+        }
+        Ok(())
+    }
+}
+
+#[derive(Clone, Debug, Serialize)]
+pub struct PreparationStatus {
+    pub build: Build,
+    pub result: Option<Receipt>,
+    pub receipt_sha256: Option<String>,
+}
+
+impl Store {
+    /// Repeated compatible requests reuse their original source and output identity.
+    /// The caller must first verify the source through the authorized reader.
+    pub fn enqueue_preparation(
+        &self,
+        request: &PreparationRequest,
+    ) -> Result<Build, Box<dyn Error>> {
+        request.preparation.validate()?;
+        request.source.validate()?;
+        request.revision.validate()?;
+        if request.source.tenant_id != request.revision.tenant_id
+            || request.source.project_id != request.revision.project_id
+            || request.source.repository_id != request.revision.repository_id
+            || format!("refs/heads/{}", request.source.branch) != request.revision.branch_ref
+        {
+            return Err("preparation source identity mismatch".into());
+        }
+        let tenant = &request.source.tenant_id;
+        let project = &request.source.project_id;
+        let slot = request.slot()?;
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let prior: Option<(String,String)> = tx.query_row(
+            "SELECT build_id,request_json FROM managed_preparations WHERE tenant_id=?1 AND project_id=?2 AND slot=?3",
+            params![tenant,project,slot], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?;
+        let mut revision = 1;
+        if let Some((id, json)) = prior {
+            let old: PreparationRequest = serde_json::from_str(&json)?;
+            let build = self
+                .find_build(tenant, project, &id)?
+                .ok_or("preparation build missing")?;
+            if old.preparation == request.preparation
+                && old.platform == request.platform
+                && old.source.remote == request.source.remote
+                && old.source.branch == request.source.branch
+                && !(request.retry && build.state == State::Failed)
+            {
+                return Ok(build);
+            }
+            revision = build
+                .configuration
+                .revision
+                .checked_add(1)
+                .ok_or("preparation revision overflow")?;
+        }
+        let source_id = self.record_source(&request.revision)?;
+        let configuration = Configuration {
+            preparation: Some(request.preparation.clone()),
+            mode: Mode::BuildOnly,
+            revision,
+            repository_id: request.source.repository_id.clone(),
+            branch: request.source.branch.clone(),
+            recipe: "dependency-preparation".into(),
+            recipe_sha256: request.preparation.implementation_sha256.clone(),
+            platform: request.platform.clone(),
+            required_checks: vec!["dependencies".into()],
+            environment: String::new(),
+            variables: BTreeMap::new(),
+            source_inputs: request
+                .source_inputs
+                .iter()
+                .map(|(n, s)| (n.clone(), s.revision.clone()))
+                .collect(),
+            artifact_inputs: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            publication: None,
+            deployment: None,
+        };
+        let build = self.enqueue_build(tenant, project, &source_id, configuration)?;
+        let json = serde_json::to_string(request)?;
+        tx.execute(
+            "INSERT INTO managed_preparation_sources(build_id,request_json) VALUES(?1,?2)
+            ON CONFLICT(build_id) DO NOTHING",
+            params![build.id, json],
+        )?;
+        tx.execute("INSERT INTO managed_preparations(tenant_id,project_id,slot,build_id,request_json) VALUES(?1,?2,?3,?4,?5)
+            ON CONFLICT(tenant_id,project_id,slot) DO UPDATE SET build_id=excluded.build_id,request_json=excluded.request_json",
+            params![tenant,project,slot,build.id,json])?;
+        tx.commit()?;
+        Ok(build)
+    }
+
+    pub fn preparation_request(
+        &self,
+        build: &Build,
+    ) -> Result<Option<PreparationRequest>, Box<dyn Error>> {
+        if build.configuration.preparation.is_none() {
+            return Ok(None);
+        }
+        let json: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT request_json FROM managed_preparation_sources WHERE build_id=?1",
+                [&build.id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        json.map(|json| serde_json::from_str(&json).map_err(Into::into))
+            .transpose()
+    }
+
+    pub fn accepts_managed_build(&self, build: &Build) -> Result<bool, Box<dyn Error>> {
+        if build.configuration.preparation.is_some() {
+            return Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM managed_preparations WHERE tenant_id=?1 AND project_id=?2 AND build_id=?3)",
+                params![build.source.tenant_id,build.source.project_id,build.id],|row|row.get(0))?);
+        }
+        Ok(self
+            .managed_project(&build.source.tenant_id, &build.source.project_id)?
+            .is_some_and(|project| project.accepts_build(build)))
+    }
+
+    pub fn current_preparations(
+        &self,
+        tenant: &str,
+        project: &str,
+    ) -> Result<Vec<PreparationStatus>, Box<dyn Error>> {
+        let mut statement = self.conn.prepare("SELECT build_id FROM managed_preparations WHERE tenant_id=?1 AND project_id=?2 ORDER BY slot LIMIT 1000")?;
+        let ids = statement.query_map(params![tenant, project], |row| row.get::<_, String>(0))?;
+        let mut output = Vec::new();
+        for id in ids {
+            let id = id?;
+            let build = self
+                .find_build(tenant, project, &id)?
+                .ok_or("preparation build missing")?;
+            let result = self.build_result(tenant, project, &id)?;
+            let receipt_sha256 = result
+                .as_ref()
+                .map(|result| {
+                    artifact_input_receipt(&build, result)
+                        .map(|bytes| hex::encode(Sha256::digest(bytes)))
+                })
+                .transpose()?;
+            output.push(PreparationStatus {
+                build,
+                result,
+                receipt_sha256,
+            });
+        }
+        Ok(output)
+    }
+}
+
+/// Only regular files/directories within an immutable installed module are accepted.
+pub(super) fn extract_module(
+    path: &Path,
+    expected: &str,
+) -> Result<tempfile::TempDir, Box<dyn Error>> {
+    use std::io::{Read, Seek};
+    let mut file = std::fs::File::open(path)?;
+    if file.metadata()?.len() > 64 * 1024 * 1024 {
+        return Err("preparation module exceeds 64 MiB".into());
+    }
+    let mut hash = Sha256::new();
+    let mut buffer = [0; 65536];
+    loop {
+        let count = file.read(&mut buffer)?;
+        if count == 0 {
+            break;
+        }
+        hash.update(&buffer[..count]);
+    }
+    if hex::encode(hash.finalize()) != expected {
+        return Err("preparation module digest differs from installed job identity".into());
+    }
+    file.rewind()?;
+    let root = tempfile::tempdir()?;
+    let mut total = 0_u64;
+    for entry in tar::Archive::new(file).entries()? {
+        let mut entry = entry?;
+        let relative = entry.path()?.into_owned();
+        let kind = entry.header().entry_type();
+        if !relative
+            .components()
+            .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
+            || (!kind.is_file() && !kind.is_dir())
+        {
+            return Err("unsafe preparation module member".into());
+        }
+        total = total
+            .checked_add(entry.size())
+            .ok_or("module size overflow")?;
+        if total > 64 * 1024 * 1024 {
+            return Err("expanded module exceeds 64 MiB".into());
+        }
+        if !entry.unpack_in(root.path())? {
+            return Err("module member escapes installation".into());
+        }
+    }
+    if !root.path().join("dagger.json").is_file() {
+        return Err("preparation module lacks dagger.json".into());
+    }
+    Ok(root)
+}
+
+impl Store {
+    /// Unlink only current dependency bindings; retain immutable build evidence.
+    pub fn remove_preparations(
+        &self,
+        tenant: &str,
+        project: &str,
+        repository: Option<&str>,
+    ) -> Result<(), Box<dyn Error>> {
+        self.conn.execute(
+            "DELETE FROM managed_preparations WHERE tenant_id=?1 AND project_id=?2
+            AND (?3 IS NULL OR json_extract(request_json,'$.source.repository_id')=?3)",
+            params![tenant, project, repository],
+        )?;
+        Ok(())
+    }
+
+    pub fn preparation_artifacts_retired(&self, build_id: &str) -> Result<bool, Box<dyn Error>> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_retired_preparations WHERE build_id=?1)",
+            [build_id],
+            |row| row.get(0),
+        )?)
+    }
+
+    /// Reclaim optional superseded caches only while this project's workers are idle.
+    /// Receipts remain immutable. Open downloads retain their file descriptors.
+    pub fn prune_preparation_artifacts(
+        &self,
+        tenant: &str,
+        project: &str,
+        spool: &super::ArtifactStore,
+        now: i64,
+    ) -> Result<(), Box<dyn Error>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM managed_build_leases l JOIN managed_builds b ON b.id=l.build_id
+            WHERE b.tenant_id=?1 AND b.project_id=?2 AND l.expires_at>?3
+            AND NOT EXISTS(SELECT 1 FROM managed_build_results r WHERE r.build_id=b.id))",params![tenant,project,now],|row|row.get(0))?;
+        if active || !self.pending_builds(tenant, project, 1)?.is_empty() {
+            return Ok(());
+        }
+        let mut statement=tx.prepare("SELECT b.record_json,r.record_json FROM managed_builds b JOIN managed_build_results r ON r.build_id=b.id
+            WHERE b.tenant_id=?1 AND b.project_id=?2")?;
+        let records = statement
+            .query_map(params![tenant, project], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+            })?
+            .map(|row| {
+                let (build, receipt) = row?;
+                Ok((
+                    serde_json::from_str::<Build>(&build)?,
+                    serde_json::from_str::<Receipt>(&receipt)?,
+                ))
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        let mut all_builds =
+            tx.prepare("SELECT record_json FROM managed_builds WHERE tenant_id=?1")?;
+        let references = all_builds
+            .query_map(params![tenant], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str::<Build>(&row?)?))
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        let mut configurations =
+            tx.prepare("SELECT record_json FROM managed_projects WHERE tenant_id=?1")?;
+        let configured = configurations
+            .query_map([tenant], |row| row.get::<_, String>(0))?
+            .map(|row| Ok(serde_json::from_str::<super::Project>(&row?)?))
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        for (build, _) in &records {
+            if build.configuration.preparation.is_none() || self.accepts_managed_build(build)? {
+                continue;
+            }
+            let referenced = references.iter().any(|owner| {
+                owner
+                    .configuration
+                    .artifact_inputs
+                    .values()
+                    .any(|input| input.build_id == build.id)
+            }) || configured.iter().any(|owner| {
+                owner
+                    .artifact_inputs
+                    .values()
+                    .any(|input| input.build_id == build.id)
+            });
+            if referenced {
+                continue;
+            }
+            tx.execute("INSERT INTO managed_retired_preparations(build_id) VALUES(?1) ON CONFLICT DO NOTHING",[&build.id])?;
+        }
+        drop(statement);
+        drop(all_builds);
+        drop(configurations);
+        // Persist retirement before touching files, so a crash cannot resurrect an
+        // immutable receipt whose optional cache has already been deleted.
+        tx.commit()?;
+        self.delete_retired_preparation_files(tenant, project, spool, now)
+    }
+
+    fn delete_retired_preparation_files(
+        &self,
+        tenant: &str,
+        project: &str,
+        spool: &super::ArtifactStore,
+        now: i64,
+    ) -> Result<(), Box<dyn Error>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let active:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM managed_build_leases l JOIN managed_builds b ON b.id=l.build_id
+            WHERE b.tenant_id=?1 AND b.project_id=?2 AND l.expires_at>?3
+            AND NOT EXISTS(SELECT 1 FROM managed_build_results r WHERE r.build_id=b.id))",params![tenant,project,now],|row|row.get(0))?;
+        if active || !self.pending_builds(tenant, project, 1)?.is_empty() {
+            return Ok(());
+        }
+        let mut statement=tx.prepare("SELECT r.record_json, EXISTS(SELECT 1 FROM managed_retired_preparations p WHERE p.build_id=b.id)
+            FROM managed_builds b JOIN managed_build_results r ON r.build_id=b.id WHERE b.tenant_id=?1 AND b.project_id=?2")?;
+        let records = statement
+            .query_map(params![tenant, project], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })?
+            .map(|row| {
+                let (json, retired) = row?;
+                Ok((serde_json::from_str::<Receipt>(&json)?, retired))
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        let mut retained = std::collections::BTreeSet::new();
+        let mut garbage = Vec::new();
+        for (receipt, retired) in records {
+            for log in receipt.logs {
+                retained.insert(log.sha256);
+            }
+            if let super::Outcome::Succeeded { artifacts, .. } = receipt.outcome {
+                if retired {
+                    garbage.extend(artifacts);
+                } else {
+                    for artifact in artifacts {
+                        retained.insert(artifact.sha256);
+                    }
+                }
+            }
+        }
+        for artifact in garbage {
+            if !retained.contains(&artifact.sha256) {
+                spool.remove_cache_artifact(tenant, project, &artifact)?;
+            }
+        }
+        drop(statement);
+        tx.commit()?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+#[path = "preparation_tests.rs"]
+mod tests;

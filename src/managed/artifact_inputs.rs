@@ -76,6 +76,9 @@ impl Store {
     ) -> Result<(), Box<dyn Error>> {
         validate(inputs)?;
         for input in inputs.values() {
+            if self.preparation_artifacts_retired(&input.build_id)? {
+                return Err("dependency cache artifacts have been retired".into());
+            }
             let build = self
                 .find_build(tenant, &input.project_id, &input.build_id)?
                 .ok_or("artifact input build is outside this tenant or missing")?;
