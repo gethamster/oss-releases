@@ -32,6 +32,7 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Serve the release API.
     Serve,
     #[command(hide = true)]
     DaggerSession,
