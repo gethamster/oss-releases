@@ -34,6 +34,23 @@ pub struct Project {
 }
 
 impl Project {
+    fn resolved_source_inputs(
+        &self,
+        source: &crate::source::MergedRevision,
+    ) -> BTreeMap<String, crate::source::MergedRevision> {
+        let mut inputs = self.source_inputs.clone();
+        for input in inputs.values_mut() {
+            if input.tenant_id == source.tenant_id
+                && input.repository_id == source.repository_id
+                && input.branch_ref == source.branch_ref
+            {
+                input.commit_sha.clone_from(&source.commit_sha);
+                input.tree_sha.clone_from(&source.tree_sha);
+            }
+        }
+        inputs
+    }
+
     /// Check frozen build inputs against the currently authorized settings.
     pub fn accepts_build(&self, build: &Build) -> bool {
         let config = &build.configuration;
@@ -50,7 +67,7 @@ impl Project {
             && self.required_checks == config.required_checks
             && self.environment == config.environment
             && self.variables == config.variables
-            && self.source_inputs == config.source_inputs
+            && self.resolved_source_inputs(source) == config.source_inputs
             && self.artifact_inputs == config.artifact_inputs
             && self.secrets == config.secrets
             && self.publication == config.publication
@@ -68,7 +85,8 @@ impl Project {
         if !self.source.permits_revision(store, &snapshot.revision)? {
             return Ok(None);
         }
-        for revision in self.source_inputs.values() {
+        let source_inputs = self.resolved_source_inputs(&snapshot.revision);
+        for revision in source_inputs.values() {
             let dependency = store
                 .managed_project(&revision.tenant_id, &revision.project_id)?
                 .ok_or("source input project is not enrolled")?;
@@ -97,7 +115,7 @@ impl Project {
             required_checks: self.required_checks.clone(),
             environment: self.environment.clone(),
             variables: self.variables.clone(),
-            source_inputs: self.source_inputs.clone(),
+            source_inputs,
             artifact_inputs: self.artifact_inputs.clone(),
             secrets: self.secrets.clone(),
             publication: self.publication.clone(),
@@ -110,7 +128,8 @@ impl Project {
         } else {
             let input = self.source.input_fingerprint(&snapshot, &source_paths)?;
             Some(hex::encode(Sha256::digest(serde_json::to_vec(&(
-                &configuration,
+                self,
+                &configuration.recipe_sha256,
                 input,
             ))?)))
         };
