@@ -200,9 +200,11 @@ pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
                     })
                 })
                 .collect();
-            handles.into_iter().fold(false, |failed, handle| {
-                handle.join().unwrap_or(true) || failed
-            })
+            let mut failed = false;
+            for handle in handles {
+                failed = handle.join().unwrap_or(true) || failed;
+            }
+            failed
         });
     }
     if failed {
