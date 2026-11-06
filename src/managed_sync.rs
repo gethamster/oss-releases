@@ -27,7 +27,7 @@ impl Sync {
                 println!("{}", serde_json::json!({"checked_projects":mirrors.len()}));
                 return Ok(());
             }
-            std::thread::sleep(Duration::from_secs(60));
+            std::thread::sleep(Duration::from_secs(10));
         }
     }
 }

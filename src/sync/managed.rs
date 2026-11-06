@@ -157,17 +157,49 @@ fn enqueue_source_approved(store: &Store, config: &Config) -> Result<()> {
     Ok(())
 }
 
-pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
-    let config = projects(store, mirrors)?;
+fn tick_mirror(store: &Store, mirror: &ManagedMirror) -> Result<()> {
+    let config = projects(store, std::slice::from_ref(mirror))?;
     enqueue_source_approved(store, &config)?;
     enqueue_published(store, &config)?;
     tick(store, &config)?;
-    for (mirror, project) in mirrors.iter().zip(&config.projects) {
-        if mirror.github.enabled
-            && let Some(writer) = &mirror.github_main_credential_env
-        {
-            fast_forward_imported_main(project, Some(writer))?;
+    if mirror.github.enabled
+        && let Some(writer) = &mirror.github_main_credential_env
+    {
+        fast_forward_imported_main(&config.projects[0], Some(writer))?;
+    }
+    Ok(())
+}
+
+pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
+    projects(store, mirrors)?;
+    // Each repository owns its synchronization lease. Publish its imported main
+    // immediately rather than waiting for every other repository's Git transfer.
+    let Some(database) = store.conn.path().filter(|path| !path.is_empty()) else {
+        for mirror in mirrors {
+            tick_mirror(store, mirror)?;
         }
+        return Ok(());
+    };
+    let mut failed = false;
+    for batch in mirrors.chunks(4) {
+        failed |= std::thread::scope(|scope| {
+            let handles: Vec<_> = batch
+                .iter()
+                .map(|mirror| {
+                    scope.spawn(move || {
+                        Store::open(database)
+                            .and_then(|local| tick_mirror(&local, mirror))
+                            .is_err()
+                    })
+                })
+                .collect();
+            handles
+                .into_iter()
+                .any(|handle| handle.join().unwrap_or(true))
+        });
+    }
+    if failed {
+        return Err("managed source synchronization failed".into());
     }
     Ok(())
 }
