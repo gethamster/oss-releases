@@ -268,15 +268,15 @@ mod tests {
         let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
         mac.update(body.as_bytes());
         let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
-        for _ in 0..2 {
-            let response = client
+        let deliveries = (0..4).map(|_| {
+            client
                 .post(&endpoint)
                 .header("x-walgit-signature", &signature)
                 .body(body.clone())
                 .send()
-                .await
-                .unwrap();
-            assert_eq!(response.status(), StatusCode::OK);
+        });
+        for response in futures_util::future::join_all(deliveries).await {
+            assert_eq!(response.unwrap().status(), StatusCode::OK);
         }
         let builds = store.recent_builds("tenant", "project", 10).unwrap();
         assert_eq!(builds.len(), 1);
