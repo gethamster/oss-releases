@@ -1,1 +1,1 @@
-{"schema_version":1,"module":".","build":"build","checks":{"test":"test"},"variables_argument":"variables"}
+{"schema_version":1,"module":".","build":"build","checks":{"test":"test"},"variables_argument":"variables","source_paths":["Cargo.toml","Cargo.lock","src","LICENSE",".dagger","dagger.json","release.json"]}

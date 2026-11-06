@@ -212,6 +212,13 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         project_id TEXT NOT NULL,
         record_json TEXT NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS managed_build_inputs (
+        tenant_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        fingerprint TEXT NOT NULL,
+        build_id TEXT NOT NULL REFERENCES managed_builds(id),
+        PRIMARY KEY(tenant_id,project_id,fingerprint)
+    );
     CREATE TABLE IF NOT EXISTS managed_build_leases (
         build_id TEXT PRIMARY KEY REFERENCES managed_builds(id),
         worker TEXT NOT NULL,

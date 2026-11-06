@@ -17,6 +17,9 @@ pub struct DaggerRecipe {
     module: String,
     build: String,
     checks: BTreeMap<String, String>,
+    /// Complete source files and directory trees that affect this component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) source_paths: Vec<String>,
     #[serde(default)]
     variables_argument: Option<String>,
     #[serde(default)]
@@ -209,7 +212,7 @@ impl DaggerRecipe {
             || !Path::new(&self.module)
                 .components()
                 .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-            || self.checks.keys().collect::<BTreeSet<_>>() != expected
+            || !expected.is_subset(&self.checks.keys().collect::<BTreeSet<_>>())
             || expected.len() != required.len()
             || self.checks.values().any(|name| !function(name))
         {

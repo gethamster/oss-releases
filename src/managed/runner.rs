@@ -6,7 +6,7 @@ use std::{
     collections::BTreeMap,
     error::Error,
     fs,
-    io::{Read, Seek, SeekFrom},
+    io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     process::{Command, Stdio},
     time::{Duration, Instant},
@@ -170,7 +170,11 @@ impl DaggerRunner {
         let deadline = Instant::now() + self.timeout;
         let mut checks = Vec::new();
         let mut logs = Vec::new();
-        for (name, function) in recipe.checks() {
+        for (name, function) in recipe
+            .checks()
+            .iter()
+            .filter(|(name, _)| build.configuration.required_checks.contains(name))
+        {
             let (passed, log) = self.call(
                 snapshot,
                 build,
@@ -343,115 +347,119 @@ impl DaggerRunner {
         action: Option<(&super::Action, &Path)>,
     ) -> Result<(bool, Artifact), Box<dyn Error>> {
         let mut log = super::secret_input::log_file(!secrets.is_empty())?;
-        let mut command = Command::new(&self.executable);
+        let step = action.and_then(|(action, _)| recipe.step(action.phase));
+        let bindings = action.and_then(|(action, _)| action.phase.bindings(build));
+        let mut arguments = BTreeMap::new();
+        let mut directories = BTreeMap::new();
+        let mut secret_arguments = BTreeMap::new();
+        arguments.insert("platform".to_owned(), build.configuration.platform.clone());
+        if action.is_none() {
+            if let Some(argument) = recipe.inputs_argument() {
+                directories.insert(
+                    argument.to_owned(),
+                    self.source_inputs
+                        .as_ref()
+                        .ok_or("verified source inputs are missing")?
+                        .path()
+                        .to_path_buf(),
+                );
+            }
+            if let Some(argument) = recipe.artifact_inputs_argument() {
+                directories.insert(
+                    argument.to_owned(),
+                    self.artifact_inputs
+                        .as_ref()
+                        .ok_or("verified artifact inputs are missing")?
+                        .path()
+                        .to_path_buf(),
+                );
+            }
+            if let Some(argument) = recipe.source_argument() {
+                arguments.insert(argument.to_owned(), serde_json::to_string(&build.source)?);
+            }
+        }
+        let variables_argument = step
+            .and_then(|s| s.variables_argument.as_deref())
+            .or_else(|| {
+                action
+                    .is_none()
+                    .then(|| recipe.variables_argument())
+                    .flatten()
+            });
+        if let Some(argument) = variables_argument {
+            arguments.insert(
+                argument.to_owned(),
+                serde_json::to_string(
+                    bindings
+                        .map(|b| &b.variables)
+                        .unwrap_or(&build.configuration.variables),
+                )?,
+            );
+        }
+        for (name, argument) in step
+            .map(|s| &s.secret_arguments)
+            .unwrap_or_else(|| recipe.secret_arguments())
+        {
+            secret_arguments.insert(argument.to_owned(), &secrets[name]);
+        }
+        let versions_argument = step
+            .and_then(|s| s.secret_versions_argument.as_deref())
+            .or_else(|| {
+                action
+                    .is_none()
+                    .then(|| recipe.secret_versions_argument())
+                    .flatten()
+            });
+        if let Some(argument) = versions_argument {
+            arguments.insert(
+                argument.to_owned(),
+                serde_json::to_string(
+                    bindings
+                        .map(|b| &b.secrets)
+                        .unwrap_or(&build.configuration.secrets),
+                )?,
+            );
+        }
+        if let Some((action, artifacts)) = action {
+            directories.insert("artifacts".into(), artifacts.to_path_buf());
+            arguments.insert(
+                "execution".into(),
+                serde_json::to_string(&serde_json::json!({
+                "operation_id":action.id,"attempt":action.attempt,"build_id":build.id,
+                "source":build.source,"artifacts":action.artifacts}))?,
+            );
+        }
+        // The child owns one Rust SDK session. Its environment and lifetime remain
+        // confined to this worker; secrets travel over stdin, never argv or disk.
+        let request = serde_json::to_vec(&serde_json::json!({
+            "cli": self.executable, "module": snapshot.path().join(recipe.module()),
+            "function": function, "arguments": arguments, "directories": directories,
+            "secrets": secret_arguments, "output": output,
+            "timeout_ms": deadline.saturating_duration_since(Instant::now()).as_millis() as u64
+        }))?;
+        let mut command = Command::new(std::env::current_exe()?);
         command
+            .arg("dagger-session")
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", home)
             .env("DAGGER_NO_NAG", "1")
             .env("_EXPERIMENTAL_DAGGER_RUNNER_HOST", &self.engine)
-            .args([
-                "--progress",
-                "plain",
-                "-m",
-                recipe.module(),
-                "call",
-                function,
-                "--platform",
-                &build.configuration.platform,
-            ])
             .current_dir(snapshot.path())
-            .stdin(Stdio::null())
+            .stdin(Stdio::piped())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log.try_clone()?));
-        if action.is_none()
-            && let Some(argument) = recipe.inputs_argument()
-        {
-            let inputs = self
-                .source_inputs
-                .as_ref()
-                .ok_or("verified source inputs are missing")?;
-            command.arg(format!("--{argument}")).arg(inputs.path());
-        }
-        if action.is_none()
-            && let Some(argument) = recipe.artifact_inputs_argument()
-        {
-            let inputs = self
-                .artifact_inputs
-                .as_ref()
-                .ok_or("verified artifact inputs are missing")?;
-            command.arg(format!("--{argument}")).arg(inputs.path());
-        }
-        let step = action.and_then(|(action, _)| recipe.step(action.phase));
-        if action.is_none()
-            && let Some(argument) = recipe.source_argument()
-        {
-            command
-                .arg(format!("--{argument}"))
-                .arg(serde_json::to_string(&build.source)?);
-        }
-        let bindings = action.and_then(|(action, _)| action.phase.bindings(build));
-        let variables = bindings
-            .map(|b| &b.variables)
-            .unwrap_or(&build.configuration.variables);
-        let references = bindings
-            .map(|b| &b.secrets)
-            .unwrap_or(&build.configuration.secrets);
-        let variables_argument = step
-            .and_then(|s| s.variables_argument.as_deref())
-            .or_else(|| {
-                if action.is_none() {
-                    recipe.variables_argument()
-                } else {
-                    None
-                }
-            });
-        if let Some(argument) = variables_argument {
-            command
-                .arg(format!("--{argument}"))
-                .arg(serde_json::to_string(variables)?);
-        }
-        let mut secret_files = Vec::new();
-        let arguments = step
-            .map(|s| &s.secret_arguments)
-            .unwrap_or_else(|| recipe.secret_arguments());
-        for (name, argument) in arguments {
-            let file = super::secret_input::input(&secrets[name])?;
-            #[cfg(unix)]
-            {
-                use std::os::fd::AsRawFd;
-                command
-                    .arg(format!("--{argument}"))
-                    .arg(format!("file:///proc/self/fd/{}", file.as_raw_fd()));
-            }
-            secret_files.push(file);
-        }
-        let versions_argument = step
-            .and_then(|s| s.secret_versions_argument.as_deref())
-            .or_else(|| {
-                if action.is_none() {
-                    recipe.secret_versions_argument()
-                } else {
-                    None
-                }
-            });
-        if let Some(argument) = versions_argument {
-            command
-                .arg(format!("--{argument}"))
-                .arg(serde_json::to_string(references)?);
-        }
-        if let Some((action, artifacts)) = action {
-            command.arg("--artifacts").arg(artifacts).arg("--execution").arg(serde_json::to_string(&serde_json::json!({"operation_id":action.id,"attempt":action.attempt,"build_id":build.id,"source":build.source,"artifacts":action.artifacts}))?);
-        }
-        if let Some(output) = output {
-            command.args(["export", "--path"]).arg(output);
-        }
         #[cfg(unix)]
         {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
         let mut child = command.spawn()?;
+        child
+            .stdin
+            .take()
+            .ok_or("SDK request pipe missing")?
+            .write_all(&request)?;
         let status = loop {
             if let Some(status) = child.try_wait()? {
                 break status;

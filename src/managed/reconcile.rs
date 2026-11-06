@@ -22,6 +22,9 @@ pub struct Project {
     /// Exact revisions of other enrolled sources required by this build.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_inputs: BTreeMap<String, crate::source::MergedRevision>,
+    /// Resolve same-repository bundles at this build's selected main revision.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_source_inputs: bool,
     /// Immutable outputs of successful builds in this tenant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub artifact_inputs: BTreeMap<String, super::ArtifactInput>,
@@ -34,6 +37,24 @@ pub struct Project {
 }
 
 impl Project {
+    fn resolved_source_inputs(
+        &self,
+        source: &crate::source::MergedRevision,
+    ) -> BTreeMap<String, crate::source::MergedRevision> {
+        let mut inputs = self.source_inputs.clone();
+        for input in inputs.values_mut() {
+            if self.follow_source_inputs
+                && input.tenant_id == source.tenant_id
+                && input.repository_id == source.repository_id
+                && input.branch_ref == source.branch_ref
+            {
+                input.commit_sha.clone_from(&source.commit_sha);
+                input.tree_sha.clone_from(&source.tree_sha);
+            }
+        }
+        inputs
+    }
+
     /// Check frozen build inputs against the currently authorized settings.
     pub fn accepts_build(&self, build: &Build) -> bool {
         let config = &build.configuration;
@@ -50,7 +71,7 @@ impl Project {
             && self.required_checks == config.required_checks
             && self.environment == config.environment
             && self.variables == config.variables
-            && self.source_inputs == config.source_inputs
+            && self.resolved_source_inputs(source) == config.source_inputs
             && self.artifact_inputs == config.artifact_inputs
             && self.secrets == config.secrets
             && self.publication == config.publication
@@ -68,7 +89,8 @@ impl Project {
         if !self.source.permits_revision(store, &snapshot.revision)? {
             return Ok(None);
         }
-        for revision in self.source_inputs.values() {
+        let source_inputs = self.resolved_source_inputs(&snapshot.revision);
+        for revision in source_inputs.values() {
             let dependency = store
                 .managed_project(&revision.tenant_id, &revision.project_id)?
                 .ok_or("source input project is not enrolled")?;
@@ -80,18 +102,24 @@ impl Project {
             store.record_source(revision)?;
         }
         let bytes = snapshot.source_file(&self.recipe)?;
+        let recipe: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let source_paths: Vec<String> = recipe
+            .get("source_paths")
+            .map(|paths| serde_json::from_value(paths.clone()))
+            .transpose()?
+            .unwrap_or_default();
         let configuration = Configuration {
             mode: self.mode.clone(),
             revision: self.revision,
             repository_id: self.source.repository_id.clone(),
             branch: self.source.branch.clone(),
             recipe: self.recipe.clone(),
-            recipe_sha256: hex::encode(Sha256::digest(bytes)),
+            recipe_sha256: hex::encode(Sha256::digest(&bytes)),
             platform: self.platform.clone(),
             required_checks: self.required_checks.clone(),
             environment: self.environment.clone(),
             variables: self.variables.clone(),
-            source_inputs: self.source_inputs.clone(),
+            source_inputs,
             artifact_inputs: self.artifact_inputs.clone(),
             secrets: self.secrets.clone(),
             publication: self.publication.clone(),
@@ -99,11 +127,49 @@ impl Project {
         };
         configuration.validate(&snapshot.revision)?;
         let id = store.record_source(&snapshot.revision)?;
-        Ok(Some(store.enqueue_build(
+        let fingerprint = if source_paths.is_empty() {
+            None
+        } else {
+            let input = self.source.input_fingerprint(&snapshot, &source_paths)?;
+            Some(hex::encode(Sha256::digest(serde_json::to_vec(&(
+                self,
+                &configuration.recipe_sha256,
+                input,
+            ))?)))
+        };
+        let transaction = rusqlite::Transaction::new_unchecked(
+            &store.conn,
+            rusqlite::TransactionBehavior::Immediate,
+        )?;
+        if let Some(fingerprint) = &fingerprint {
+            use rusqlite::OptionalExtension;
+            let retained: Option<String> = transaction.query_row(
+                "SELECT b.record_json FROM managed_build_inputs i JOIN managed_builds b ON b.id=i.build_id
+                 WHERE i.tenant_id=?1 AND i.project_id=?2 AND i.fingerprint=?3
+                 AND json_extract(b.record_json,'$.state')!='failed'",
+                rusqlite::params![self.source.tenant_id, self.source.project_id, fingerprint],
+                |row| row.get(0),
+            ).optional()?;
+            if let Some(retained) = retained {
+                let build = serde_json::from_str(&retained)?;
+                transaction.commit()?;
+                return Ok(Some(build));
+            }
+        }
+        let build = store.enqueue_build(
             &self.source.tenant_id,
             &self.source.project_id,
             &id,
             configuration,
-        )?))
+        )?;
+        if let Some(fingerprint) = fingerprint {
+            transaction.execute(
+                "INSERT INTO managed_build_inputs(tenant_id,project_id,fingerprint,build_id) VALUES(?1,?2,?3,?4)
+                 ON CONFLICT(tenant_id,project_id,fingerprint) DO UPDATE SET build_id=excluded.build_id",
+                rusqlite::params![self.source.tenant_id,self.source.project_id,fingerprint,build.id],
+            )?;
+        }
+        transaction.commit()?;
+        Ok(Some(build))
     }
 }

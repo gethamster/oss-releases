@@ -15,6 +15,7 @@ use releases::{
 };
 use tokio::sync::Mutex;
 
+mod dagger_sdk_worker;
 mod managed_action_worker;
 mod managed_api;
 mod managed_control;
@@ -31,6 +32,8 @@ struct Cli {
 #[derive(Subcommand)]
 enum Command {
     Serve,
+    #[command(hide = true)]
+    DaggerSession,
     /// Serve private managed-release settings without the legacy promotion runtime.
     ManagedServe(managed_api::Serve),
     /// Mirror published managed source using the existing GitHub outbox.
@@ -89,6 +92,9 @@ struct AppState {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if matches!(cli.command, Command::DaggerSession) {
+        return dagger_sdk_worker::run().await;
+    }
     if setup_only::enabled_from_env()? {
         if !matches!(cli.command, Command::Serve) {
             return Err("work is unavailable until tenant setup is complete".into());
@@ -196,6 +202,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     match cli.command {
+        Command::DaggerSession => unreachable!("SDK session exits before service configuration"),
         Command::NativeExec { .. } => {
             unreachable!("native exec exits before service configuration")
         }
