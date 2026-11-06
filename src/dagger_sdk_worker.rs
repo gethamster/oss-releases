@@ -75,7 +75,13 @@ async fn invoke(client: &Query, request: Request) -> Result<(), Box<dyn Error>> 
         .module_source(request.module.to_string_lossy())
         .as_module();
     let name = module.name().await?;
-    module.serve().await?;
+    // The pinned SDK models Void as String, but the engine correctly returns
+    // null for this side effect. Keep the SDK query and accept its JSON result.
+    let _: serde_json::Value = module
+        .selection
+        .select("serve")
+        .execute(client.graphql_client.clone())
+        .await?;
     let mut selection = client
         .selection
         .select(&camel(&name))
