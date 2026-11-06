@@ -23,7 +23,7 @@ pub struct Project {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_inputs: BTreeMap<String, crate::source::MergedRevision>,
     /// Resolve same-repository bundles at this build's selected main revision.
-    #[serde(default)]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow_source_inputs: bool,
     /// Immutable outputs of successful builds in this tenant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
