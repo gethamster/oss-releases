@@ -170,7 +170,11 @@ impl DaggerRunner {
         let deadline = Instant::now() + self.timeout;
         let mut checks = Vec::new();
         let mut logs = Vec::new();
-        for (name, function) in recipe.checks() {
+        for (name, function) in recipe
+            .checks()
+            .iter()
+            .filter(|(name, _)| build.configuration.required_checks.contains(name))
+        {
             let (passed, log) = self.call(
                 snapshot,
                 build,

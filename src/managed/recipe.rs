@@ -212,7 +212,7 @@ impl DaggerRecipe {
             || !Path::new(&self.module)
                 .components()
                 .all(|part| matches!(part, Component::Normal(_) | Component::CurDir))
-            || self.checks.keys().collect::<BTreeSet<_>>() != expected
+            || !expected.is_subset(&self.checks.keys().collect::<BTreeSet<_>>())
             || expected.len() != required.len()
             || self.checks.values().any(|name| !function(name))
         {
