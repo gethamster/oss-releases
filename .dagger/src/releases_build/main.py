@@ -34,7 +34,7 @@ class ReleasesBuild:
             .with_mounted_cache("/target", dag.cache_volume("releases-cross-arm64" if platform == "linux/arm64" else "releases-target-linux-amd64"))
             .with_env_variable("CARGO_TARGET_DIR", "/target")
             .with_env_variable("CARGO_PROFILE_DEV_DEBUG", "0")
-            .with_env_variable("CARGO_INCREMENTAL", "0")
+            .with_env_variable("CARGO_INCREMENTAL", "1")
             .with_directory("/source", source, exclude=["target", ".git"])
             .with_workdir("/source")
         )
