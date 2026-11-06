@@ -18,6 +18,7 @@ mod publication;
 mod receiving;
 mod secrets;
 mod source;
+mod system_tracks;
 mod webhooks;
 
 #[derive(Args)]
@@ -33,6 +34,9 @@ pub struct Serve {
     enrollment_tenants: Option<PathBuf>,
     #[arg(long)]
     publications: Option<PathBuf>,
+    /// Private configuration for the separately authorized System track inspector.
+    #[arg(long)]
+    system_tracks_config: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8083")]
     bind: SocketAddr,
 }
@@ -344,6 +348,8 @@ impl Serve {
         if token.len() < 32 {
             return Err("RELEASES_API_TOKEN must contain at least 32 bytes".into());
         }
+        let system_tracks =
+            system_tracks::configured(self.system_tracks_config.as_deref(), &token)?;
         Store::open(&self.database)?;
         let publications = publication::load(self.publications.as_deref(), &scopes)?;
         if !publications.is_empty() && self.artifact_spool.is_none() {
@@ -365,9 +371,12 @@ impl Serve {
         let (stop, receiver) = tokio::sync::watch::channel(false);
         let observer = tokio::spawn(observer::run(api.clone(), receiver.clone()));
         let publisher = tokio::spawn(publication::run(api.clone(), publications, receiver));
-        let result = axum::serve(listener, router(api))
-            .with_graceful_shutdown(shutdown())
-            .await;
+        let result = axum::serve(
+            listener,
+            router(api).merge(system_tracks::router(system_tracks)),
+        )
+        .with_graceful_shutdown(shutdown())
+        .await;
         let _ = stop.send(true);
         observer.await?;
         publisher.await?;

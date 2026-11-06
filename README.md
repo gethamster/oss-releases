@@ -41,6 +41,44 @@ The private settings API can run independently of legacy delivery and promotion:
 releases managed-serve --database /private/releases.db --scopes /private/scopes.json
 ```
 
+#### System track inspection
+
+The same private server can expose the installation-wide track overview with
+`--system-tracks-config /private/system-tracks.json`. This is read-only and uses
+a separate `RELEASES_SYSTEM_TOKEN` of at least 32 printable bytes, distinct from
+`RELEASES_API_TOKEN`. Project credentials cannot access System tracks, and the
+System token cannot access project APIs. Studio must authorize an installation
+operator before forwarding this credential; it must never enter the browser.
+
+The operator-owned configuration points to the pinned SRE inspector:
+
+```json
+{
+  "command": ["/usr/bin/python3", "/opt/oss-sre/scripts/inspect-tracks.py"],
+  "public_key": "/private/track-public-key.pem",
+  "status_file": "/private/track-promotion/status.json"
+}
+```
+
+`command` contains one executable path or an executable and script path, all
+absolute. `status_file` is optional and, when supplied, points to the existing
+automatic track controller's `work_root/status.json`. The inspector verifies the
+published catalog using the public key; its own configured storage access stays
+server-side. No request may select an executable, storage origin, or key.
+
+`GET /v1/system/releases` returns the inspector's public projection: automatic
+promotion policy, observation time, three published tracks, component versions
+and artifact hashes, candidates, and promotion history. `GET
+/v1/system/releases/candidates/{digest}` uses the same envelope for one candidate.
+Candidate IDs are lowercase SHA-256 digests. Both endpoints require the separate
+System bearer token and return `Cache-Control: no-store`. Responses omit unknown
+inspector fields and never include private configuration or command output.
+Disabled or busy inspection returns 503, an invalid candidate digest returns
+400, inspector failure returns 502, and a 30-second deadline returns 504. At most
+two inspectors run concurrently, with a 2 MiB output bound. These endpoints do
+not approve or promote releases; the existing controller retains automatic
+promotion through Early release and General release.
+
 The scopes file is an explicit list such as
 `[{"tenant_id":"example-tenant","project_id":"example-project"}]`. Set the
 existing `RELEASES_API_TOKEN` in the authorized service environment. The listener
