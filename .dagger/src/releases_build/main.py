@@ -68,7 +68,10 @@ class ReleasesBuild:
     async def build(self, platform: str, source: Annotated[dagger.Directory, DefaultPath("/")], variables: str = "{}") -> dagger.Directory:
         binary = "/target/" + (ARM_TARGET + "/" if platform == "linux/arm64" else "") + "release/releases"
         compiled = self.container(platform, source, variables).with_exec([
-            "sh", "-ec", "cargo build --locked --release --bin releases && mkdir -p /output && cp " + binary + " /output/releases && cp LICENSE /output/LICENSE"
+            "sh", "-ec", "cargo build --locked --release --bin releases && mkdir -p /output /payload/bin && cp "
+            + binary + " /output/releases && cp LICENSE /output/LICENSE && cp /output/releases /payload/bin/releases"
+            + " && cp LICENSE /payload/LICENSE && tar --sort=name --mtime=@0 --owner=0 --group=0 --numeric-owner"
+            + " -cf - -C /payload bin LICENSE | gzip -n > /output/releases-" + platform.replace("/", "-") + ".tar.gz"
         ])
         await (dag.container(platform=dagger.Platform(platform)).from_(UBUNTU)
                .with_file("/usr/local/bin/releases", compiled.file("/output/releases"))
