@@ -161,13 +161,32 @@ mod tests {
         git(&source, &["merge", "--quiet", "--ff-only", "thread/work"]);
         let next = once(&api, &scope).await.unwrap().unwrap();
         assert_ne!(next.id, first.id);
+        std::fs::write(
+            source.join("release.json"),
+            r#"{"schema_version":1,"module":".","build":"build","checks":{"test":"test"},"source_paths":["component.txt"]}"#,
+        )
+        .unwrap();
+        git(&source, &["add", "."]);
+        git(
+            &source,
+            &["commit", "--quiet", "-m", "select component inputs"],
+        );
+        let selected = once(&api, &scope).await.unwrap().unwrap();
+        std::fs::write(source.join("README.md"), "unrelated documentation").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "--quiet", "-m", "documentation"]);
+        assert_eq!(once(&api, &scope).await.unwrap().unwrap().id, selected.id);
+        std::fs::write(source.join("component.txt"), "changed component").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "--quiet", "-m", "component change"]);
+        assert_ne!(once(&api, &scope).await.unwrap().unwrap().id, selected.id);
         project.mode = Mode::Disabled;
         project.revision = 2;
         store.configure_project(&project).unwrap();
         assert!(once(&api, &scope).await.unwrap().is_none());
         assert_eq!(
             store.recent_builds("tenant", "project", 20).unwrap().len(),
-            2
+            4
         );
     }
 }

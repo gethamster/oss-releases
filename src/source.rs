@@ -209,6 +209,36 @@ fn git(
 }
 
 impl Source {
+    /// Fingerprint exact Git trees and blobs selected by a component recipe.
+    pub(crate) fn input_fingerprint(
+        &self,
+        snapshot: &Snapshot,
+        paths: &[String],
+    ) -> Result<String, Box<dyn Error>> {
+        use sha2::{Digest, Sha256};
+        use std::path::Component;
+        if paths.is_empty()
+            || paths.len() > 32
+            || paths.iter().any(|path| {
+                path.is_empty()
+                    || path.len() > 1024
+                    || path.chars().any(char::is_control)
+                    || path.contains([':', '*', '?', '[', '\\'])
+                    || !Path::new(path)
+                        .components()
+                        .all(|part| matches!(part, Component::Normal(name) if name != ".git"))
+            })
+        {
+            return Err("source paths must be bounded literal files or directories".into());
+        }
+        let mut args = vec!["ls-tree", "-z", "HEAD", "--"];
+        args.extend(paths.iter().map(String::as_str));
+        let entries = git(snapshot.path(), &args, self, false)?;
+        Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
+            paths, entries,
+        ))?)))
+    }
+
     pub fn observe(&self) -> Result<Snapshot, Box<dyn Error>> {
         self.snapshot(None, false)
     }

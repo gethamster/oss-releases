@@ -17,6 +17,9 @@ pub struct DaggerRecipe {
     module: String,
     build: String,
     checks: BTreeMap<String, String>,
+    /// Complete source files and directory trees that affect this component.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) source_paths: Vec<String>,
     #[serde(default)]
     variables_argument: Option<String>,
     #[serde(default)]
