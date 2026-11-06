@@ -93,6 +93,59 @@ impl Fixture {
     }
 }
 #[test]
+fn configured_main_import_is_forward_only_and_repeatable() {
+    let f = Fixture::new();
+    let upstream = "refs/heads/upstreams/github/base/main";
+    git(
+        &f.work,
+        &[
+            "push",
+            &f.project.git_remote,
+            &format!("{}:{upstream}", f.first),
+        ],
+        None,
+    )
+    .unwrap();
+    assert!(fast_forward_imported_main(&f.project, None).is_err());
+    assert_eq!(
+        heads(&f.work, &f.project.git_remote, None, &["refs/heads/main"]).unwrap()[0].1,
+        f.second
+    );
+    git(
+        &f.work,
+        &[
+            "-c",
+            "user.name=test",
+            "-c",
+            "user.email=test@example.test",
+            "commit",
+            "--allow-empty",
+            "-m",
+            "three",
+        ],
+        None,
+    )
+    .unwrap();
+    let third = git(&f.work, &["rev-parse", "HEAD"], None).unwrap();
+    git(
+        &f.work,
+        &[
+            "push",
+            &f.project.git_remote,
+            &format!("{third}:{upstream}"),
+        ],
+        None,
+    )
+    .unwrap();
+    fast_forward_imported_main(&f.project, None).unwrap();
+    fast_forward_imported_main(&f.project, None).unwrap();
+    assert_eq!(
+        heads(&f.work, &f.project.git_remote, None, &["refs/heads/main"]).unwrap()[0].1,
+        third
+    );
+}
+
+#[test]
 fn imports_preserve_history_rewrites_and_deletions_without_touching_main() {
     let f = Fixture::new();
     let store = f.store();

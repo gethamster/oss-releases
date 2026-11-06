@@ -1,4 +1,4 @@
-//! Durable GitHub interoperability. Import refs never promote WALGIT main.
+//! Durable GitHub interoperability with explicitly configured forward-only main imports.
 mod managed;
 use crate::{
     config::{Config, ProjectConfig},
@@ -530,6 +530,53 @@ fn import_refs(
     result?;
     Ok(())
 }
+fn fast_forward_imported_main(p: &ProjectConfig, writer: Option<&str>) -> Result<()> {
+    let github = p.github.as_ref().ok_or("missing GitHub config")?;
+    let directory = tempfile::tempdir()?;
+    let dir = directory.path();
+    git(dir, &["init", "--quiet"], None)?;
+    let main = format!("refs/heads/{}", p.main_branch);
+    let imported = format!("refs/heads/upstreams/github/base/{}", github.base_branch);
+    let refs = heads(
+        dir,
+        &p.git_remote,
+        p.git_bearer_token_env.as_deref(),
+        &[&main, &imported],
+    )?;
+    let current = refs
+        .iter()
+        .find(|(name, _)| name == &main)
+        .ok_or("canonical main is absent")?;
+    let target = refs
+        .iter()
+        .find(|(name, _)| name == &imported)
+        .ok_or("imported GitHub main is absent")?;
+    if current.1 == target.1 {
+        return Ok(());
+    }
+    git(
+        dir,
+        &["fetch", "--no-tags", &p.git_remote, &current.1, &target.1],
+        p.git_bearer_token_env.as_deref(),
+    )?;
+    git(
+        dir,
+        &["merge-base", "--is-ancestor", &current.1, &target.1],
+        None,
+    )?;
+    git(
+        dir,
+        &[
+            "push",
+            &format!("--force-with-lease={main}:{}", current.1),
+            &p.git_remote,
+            &format!("{}:{main}", target.1),
+        ],
+        writer,
+    )?;
+    Ok(())
+}
+
 fn publish(p: &ProjectConfig, dir: &Path, job: &Publication) -> Result<(bool, bool, bool)> {
     let g = p.github.as_ref().ok_or("missing GitHub config")?;
     let remote = g.remote();
