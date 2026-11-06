@@ -126,6 +126,7 @@ mod tests {
             environment: String::new(),
             variables: Default::default(),
             source_inputs: Default::default(),
+            follow_source_inputs: false,
             artifact_inputs: Default::default(),
             secrets: Default::default(),
             publication: None,

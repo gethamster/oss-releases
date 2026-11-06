@@ -22,6 +22,9 @@ pub struct Project {
     /// Exact revisions of other enrolled sources required by this build.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_inputs: BTreeMap<String, crate::source::MergedRevision>,
+    /// Resolve same-repository bundles at this build's selected main revision.
+    #[serde(default)]
+    pub follow_source_inputs: bool,
     /// Immutable outputs of successful builds in this tenant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub artifact_inputs: BTreeMap<String, super::ArtifactInput>,
@@ -40,7 +43,8 @@ impl Project {
     ) -> BTreeMap<String, crate::source::MergedRevision> {
         let mut inputs = self.source_inputs.clone();
         for input in inputs.values_mut() {
-            if input.tenant_id == source.tenant_id
+            if self.follow_source_inputs
+                && input.tenant_id == source.tenant_id
                 && input.repository_id == source.repository_id
                 && input.branch_ref == source.branch_ref
             {
