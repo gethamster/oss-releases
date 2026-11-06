@@ -22,7 +22,7 @@ pub struct Project {
     /// Exact revisions of other enrolled sources required by this build.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_inputs: BTreeMap<String, crate::source::MergedRevision>,
-    /// Resolve same-repository bundles at this build's selected main revision.
+    /// Resolve source bundles from their current canonical branches when queuing a build.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow_source_inputs: bool,
     /// Follow the latest completed outputs from the configured component projects.
@@ -42,20 +42,52 @@ pub struct Project {
 impl Project {
     fn resolved_source_inputs(
         &self,
+        store: &Store,
         source: &crate::source::MergedRevision,
-    ) -> BTreeMap<String, crate::source::MergedRevision> {
+    ) -> Result<BTreeMap<String, crate::source::MergedRevision>, Box<dyn Error>> {
         let mut inputs = self.source_inputs.clone();
-        for input in inputs.values_mut() {
-            if self.follow_source_inputs
-                && input.tenant_id == source.tenant_id
-                && input.repository_id == source.repository_id
-                && input.branch_ref == source.branch_ref
-            {
-                input.commit_sha.clone_from(&source.commit_sha);
-                input.tree_sha.clone_from(&source.tree_sha);
+        if self.follow_source_inputs {
+            for input in inputs.values_mut() {
+                let selected = if input.repository_id == source.repository_id
+                    && input.branch_ref == source.branch_ref
+                {
+                    source.clone()
+                } else {
+                    store
+                        .managed_project(&input.tenant_id, &input.project_id)?
+                        .ok_or("source input project is not enrolled")?
+                        .source
+                        .observe()?
+                        .revision
+                };
+                if selected.repository_id != input.repository_id
+                    || selected.branch_ref != input.branch_ref
+                {
+                    return Err("source input project changed its repository or branch".into());
+                }
+                input.commit_sha = selected.commit_sha;
+                input.tree_sha = selected.tree_sha;
             }
         }
-        inputs
+        Ok(inputs)
+    }
+
+    fn accepts_source_inputs(
+        &self,
+        inputs: &BTreeMap<String, crate::source::MergedRevision>,
+    ) -> bool {
+        if !self.follow_source_inputs {
+            return self.source_inputs == *inputs;
+        }
+        self.source_inputs.len() == inputs.len()
+            && self.source_inputs.iter().all(|(name, configured)| {
+                inputs.get(name).is_some_and(|input| {
+                    input.tenant_id == configured.tenant_id
+                        && input.project_id == configured.project_id
+                        && input.repository_id == configured.repository_id
+                        && input.branch_ref == configured.branch_ref
+                })
+            })
     }
 
     fn resolved_artifact_inputs(
@@ -131,7 +163,7 @@ impl Project {
             && self.required_checks == config.required_checks
             && self.environment == config.environment
             && self.variables == config.variables
-            && self.resolved_source_inputs(source) == config.source_inputs
+            && self.accepts_source_inputs(&config.source_inputs)
             && self.accepts_artifact_inputs(&config.artifact_inputs)
             && self.secrets == config.secrets
             && self.publication == config.publication
@@ -149,14 +181,12 @@ impl Project {
         if !self.source.permits_revision(store, &snapshot.revision)? {
             return Ok(None);
         }
-        let source_inputs = self.resolved_source_inputs(&snapshot.revision);
+        let source_inputs = self.resolved_source_inputs(store, &snapshot.revision)?;
         for revision in source_inputs.values() {
             let dependency = store
                 .managed_project(&revision.tenant_id, &revision.project_id)?
                 .ok_or("source input project is not enrolled")?;
-            if dependency.mode == Mode::Disabled
-                || !dependency.source.permits_revision(store, revision)?
-            {
+            if !dependency.source.permits_revision(store, revision)? {
                 return Ok(None);
             }
             store.record_source(revision)?;
