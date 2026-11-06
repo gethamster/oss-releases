@@ -22,7 +22,7 @@ pub struct DaggerRunner {
     max_artifact_bytes: u64,
     source_inputs: Option<tempfile::TempDir>,
     preparation_module: Option<tempfile::TempDir>,
-    preparation_base_image: Option<tempfile::NamedTempFile>,
+    preparation_base_image: Option<PathBuf>,
     artifact_inputs: Option<tempfile::TempDir>,
 }
 
@@ -136,7 +136,7 @@ impl DaggerRunner {
         Ok(self)
     }
 
-    /// Stage the trusted base image with no registry credentials in the worker.
+    /// Verify the immutable controller-owned base image without duplicating its layers.
     pub fn with_preparation_base_image(
         mut self,
         build: &Build,
@@ -150,7 +150,6 @@ impl DaggerRunner {
             .and_then(|v| v.as_str())
             .ok_or("preparation base archive digest missing")?;
         let mut source = std::fs::File::open(path)?;
-        let mut staged = tempfile::NamedTempFile::new()?;
         let mut hash = Sha256::new();
         let mut total = 0_u64;
         let mut buffer = [0; 65536];
@@ -166,12 +165,11 @@ impl DaggerRunner {
                 return Err("base archive exceeds transfer allowance".into());
             }
             hash.update(&buffer[..count]);
-            std::io::Write::write_all(&mut staged, &buffer[..count])?;
         }
         if hex::encode(hash.finalize()) != expected {
             return Err("preparation base archive digest mismatch".into());
         }
-        self.preparation_base_image = Some(staged);
+        self.preparation_base_image = Some(path.canonicalize()?);
         Ok(self)
     }
 
@@ -511,7 +509,7 @@ impl DaggerRunner {
             directories.insert("source".to_owned(), snapshot.path().to_path_buf());
             arguments.insert("preparation".to_owned(), serde_json::to_string(preparation)?);
             if let Some(base) = &self.preparation_base_image {
-                files.insert("base-image".to_owned(), base.path().to_path_buf());
+                files.insert("base-image".to_owned(), base.clone());
             }
         }
         let module = self.preparation_module.as_ref().map(|module| module.path().to_path_buf())
