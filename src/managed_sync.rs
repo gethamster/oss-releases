@@ -22,10 +22,14 @@ impl Sync {
         let store = Store::open(&self.database)?;
         sync::configure_managed(&store, &mirrors)?;
         loop {
-            sync::tick_managed(&store, &mirrors)?;
+            let result = sync::tick_managed(&store, &mirrors);
             if self.once {
+                result?;
                 println!("{}", serde_json::json!({"checked_projects":mirrors.len()}));
                 return Ok(());
+            }
+            if result.is_err() {
+                eprintln!("some source mirrors need reconciliation; continuing other repositories");
             }
             std::thread::sleep(Duration::from_secs(10));
         }

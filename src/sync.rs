@@ -559,6 +559,15 @@ fn fast_forward_imported_main(p: &ProjectConfig, writer: Option<&str>) -> Result
         &["fetch", "--no-tags", &p.git_remote, &current.1, &target.1],
         p.git_bearer_token_env.as_deref(),
     )?;
+    if git(
+        dir,
+        &["merge-base", "--is-ancestor", &target.1, &current.1],
+        None,
+    )
+    .is_ok()
+    {
+        return Ok(());
+    }
     git(
         dir,
         &["merge-base", "--is-ancestor", &current.1, &target.1],

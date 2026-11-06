@@ -109,14 +109,8 @@ fn enqueue_source_approved(store: &Store, config: &Config) -> Result<()> {
         let selected = store
             .managed_project(&project.tenant_id, &project.project_id)?
             .ok_or("managed source project disappeared")?;
-        // Independently configured hosts retain their publication-based contract.
-        // Only the explicit Studio approval endpoint authorizes this source path.
-        if !matches!(
-            selected.source.credential_broker,
-            Some(crate::source::CredentialBroker::Studio)
-        ) {
-            continue;
-        }
+        // The configured source admission contract authorizes canonical main.
+        // Its public mirror must not wait for an artifact build or publication.
         // Only the ref advertisement is polled once its tree is retained. Pending
         // review still rechecks Source without downloading every blob again.
         let directory = tempfile::tempdir()?;
@@ -187,15 +181,24 @@ pub fn tick_managed(store: &Store, mirrors: &[ManagedMirror]) -> Result<()> {
                 .iter()
                 .map(|mirror| {
                     scope.spawn(move || {
-                        Store::open(database)
-                            .and_then(|local| tick_mirror(&local, mirror))
-                            .is_err()
+                        match Store::open(database).and_then(|local| tick_mirror(&local, mirror)) {
+                            Ok(()) => false,
+                            Err(error) => {
+                                eprintln!(
+                                    "source mirror {}/{}: {error}",
+                                    mirror.tenant_id, mirror.project_id
+                                );
+                                true
+                            }
+                        }
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .any(|handle| handle.join().unwrap_or(true))
+            let mut failed = false;
+            for handle in handles {
+                failed = handle.join().unwrap_or(true) || failed;
+            }
+            failed
         });
     }
     if failed {
@@ -210,7 +213,7 @@ mod tests {
     use serde_json::json;
 
     #[test]
-    fn source_only_exports_require_approval() {
+    fn source_exports_follow_the_configured_admission_contract() {
         use std::{
             io::{Read, Write},
             net::TcpListener,
@@ -219,7 +222,7 @@ mod tests {
         };
         if let Ok(root) = std::env::var("SOURCE_EXPORT_TEST_ROOT") {
             let store = Store::open(Path::new(&root).join("releases.db")).unwrap();
-            let selected: crate::managed::Project = serde_json::from_value(json!({
+            let mut selected: crate::managed::Project = serde_json::from_value(json!({
                 "source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":root,"branch":"main","credential_broker":"studio"},
                 "mode":"disabled","revision":1,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]
             })).unwrap();
@@ -258,6 +261,22 @@ mod tests {
                 .query_row("SELECT COUNT(*) FROM managed_builds", [], |r| r.get(0))
                 .unwrap();
             assert_eq!(builds, 0);
+            selected.source.credential_broker = None;
+            selected.revision += 1;
+            store.configure_project(&selected).unwrap();
+            store
+                .conn
+                .execute("DELETE FROM github_publications", [])
+                .unwrap();
+            enqueue_source_approved(&store, &config).unwrap();
+            let direct: u32 = store
+                .conn
+                .query_row("SELECT COUNT(*) FROM github_publications", [], |r| r.get(0))
+                .unwrap();
+            assert_eq!(
+                direct, 1,
+                "canonical direct source exports without an artifact build"
+            );
             return;
         }
         // Give the child an isolated environment; never mutate process-wide
@@ -370,7 +389,7 @@ mod tests {
         }
         .args([
             "--exact",
-            "sync::managed::tests::source_only_exports_require_approval",
+            "sync::managed::tests::source_exports_follow_the_configured_admission_contract",
             "--nocapture",
         ])
         .env("SOURCE_EXPORT_TEST_ROOT", root.path())
