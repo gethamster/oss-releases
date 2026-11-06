@@ -83,11 +83,15 @@ fn enqueue_published(store: &Store, config: &Config) -> Result<()> {
              AND json_extract(b.record_json,'$.state')='succeeded'
              AND json_extract(p.record_json,'$.state')='succeeded'",
         )?;
-        let rows = statement.query_map(params![project.tenant_id, project.project_id], |r| {
-            r.get::<_, String>(0)
-        })?;
+        let rows = statement
+            .query_map(params![project.tenant_id, project.project_id], |r| {
+                r.get::<_, String>(0)
+            })?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        // End the read snapshot before writing beside other repository workers.
+        drop(statement);
         for row in rows {
-            let build: Build = serde_json::from_str(&row?)?;
+            let build: Build = serde_json::from_str(&row)?;
             if selected.accepts_build(&build) {
                 store.conn.execute(
                     "INSERT OR IGNORE INTO github_publications(tenant,project,id,sha) VALUES(?1,?2,?3,?4)",
