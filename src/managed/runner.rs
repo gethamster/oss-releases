@@ -515,6 +515,12 @@ impl DaggerRunner {
                 files.insert("base-image".to_owned(), base.clone());
             }
         }
+        preparation_transfer_inputs(
+            build.configuration.preparation.is_some(),
+            function,
+            &mut directories,
+            &mut files,
+        );
         let module = self
             .preparation_module
             .as_ref()
@@ -623,4 +629,52 @@ fn collect(
         }
     }
     Ok(())
+}
+
+// The installation-owned verify function only inspects checkout inputs. Optional
+// base-image/source-inputs arguments would otherwise transfer gigabytes into a
+// separate SDK session before build imports them. Worker-side hash verification
+// still happens before either invocation; build retains its complete arguments.
+fn preparation_transfer_inputs(
+    owned_preparation: bool,
+    function: &str,
+    directories: &mut BTreeMap<String, PathBuf>,
+    files: &mut BTreeMap<String, PathBuf>,
+) {
+    if owned_preparation && function == "verify" {
+        directories.remove("source-inputs");
+        files.remove("base-image");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_owned_preparation_verify_omits_unused_transfers() {
+        let directories = BTreeMap::from([
+            ("source".into(), PathBuf::from("/verified/source")),
+            ("source-inputs".into(), PathBuf::from("/verified/bundles")),
+        ]);
+        let files = BTreeMap::from([("base-image".into(), PathBuf::from("/verified/base.tar"))]);
+        for (owned, function) in [(false, "verify"), (true, "build")] {
+            let (mut actual_directories, mut actual_files) = (directories.clone(), files.clone());
+            preparation_transfer_inputs(
+                owned,
+                function,
+                &mut actual_directories,
+                &mut actual_files,
+            );
+            assert_eq!(actual_directories, directories);
+            assert_eq!(actual_files, files);
+        }
+        let (mut actual_directories, mut actual_files) = (directories, files);
+        preparation_transfer_inputs(true, "verify", &mut actual_directories, &mut actual_files);
+        assert_eq!(
+            actual_directories,
+            BTreeMap::from([("source".into(), PathBuf::from("/verified/source"))])
+        );
+        assert!(actual_files.is_empty());
+    }
 }
