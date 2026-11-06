@@ -229,6 +229,7 @@ mod tests {
             publication_scopes: Arc::default(),
             enrollment_tenants: Arc::default(),
             token: Arc::new("unused".into()),
+            preparation_token: None,
         };
         let store = Store::open(&api.database).unwrap();
         let project = serde_json::from_value(serde_json::json!({

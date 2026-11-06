@@ -130,6 +130,7 @@ async fn routes_require_system_token_and_preserve_project_auth() {
         publication_scopes: Arc::new(Default::default()),
         enrollment_tenants: Arc::new(Default::default()),
         token: Arc::new("p".repeat(32)),
+        preparation_token: Some(Arc::new("d".repeat(32))),
     };
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
@@ -138,6 +139,15 @@ async fn routes_require_system_token_and_preserve_project_auth() {
     let client = reqwest::Client::new();
     let request =
         |path: &str, token: &str| client.get(format!("{url}{path}")).bearer_auth(token).send();
+    for path in [
+        "/v1/system/releases",
+        "/v1/managed/tenant/project/capabilities",
+    ] {
+        assert_eq!(
+            request(path, &"d".repeat(32)).await.unwrap().status(),
+            StatusCode::UNAUTHORIZED
+        );
+    }
     assert_eq!(
         request("/v1/system/releases", &"p".repeat(32))
             .await

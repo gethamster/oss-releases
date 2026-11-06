@@ -36,11 +36,14 @@ with an explicit project; the operator performs expired authentication.
 
 ## Relevant checks and delivery
 
-Use the affected Rust tests and [CI](.github/workflows/ci.yml) for formatting,
-lint, and test requirements. [README.md](README.md) documents the service contract,
-local setup, and supported deployment paths. A process health check alone does
-not verify promotion. Smoke-test the affected path when behavior changes; do not
-require a promotion or application release for guidance-only changes.
+Run `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`,
+and the affected `cargo test --locked` targets. [README.md](README.md) documents
+the service contract, local setup, and supported deployment paths. A process
+health check alone does not verify promotion. Smoke-test the affected path when
+behavior changes; guidance-only changes do not require an application release.
 
-Contributor-only changes are excluded from application CI. Code and mixed changes
-keep the existing checks.
+Use the configured canonical Foundry repository and Source review workflow for
+contributor changes. GitHub Actions is not the verification or delivery authority.
+Keep GitHub support for customer source repositories; contributor review does not
+change that provider contract. Respect the user's endpoint: a review branch or
+Source submission does not authorize approval, merging, publication, or deployment.

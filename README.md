@@ -142,7 +142,9 @@ service environment and never enter build requests or sandbox workers.
 To let build-only projects retrieve output, also set
 `--artifact-spool /private/artifacts`. Authenticated callers can then download
 `GET /v1/managed/{tenant}/{project}/builds/{id}/artifacts/{sha256}`. Only artifacts
-in the successful build result are available. The server verifies retained bytes
+in a successful build result are available as dependency outputs. Verified log
+records are also downloadable for successful or failed jobs, including superseded
+preparations; this does not make failed outputs eligible for restoration. The server verifies retained bytes
 before streaming and supplies their size, an ETag, and `x-content-sha256`.
 Publication credentials and a configured destination are not required.
 
@@ -362,21 +364,28 @@ pairs in the same project, fetched through the authorized source broker.
 
 `GET` on the same path returns current `{build,result,receipt_sha256}` entries.
 `DELETE` removes current bindings, optionally restricted by `repository_id` in
-the query. Discovery includes preparation scopes even with application Releases
+the query. Add all of `workspace`, `ecosystem`, and `platform` to retire just one
+repository slot; partial slot selectors are rejected. Discovery includes preparation scopes even with application Releases
 disabled. Existing pending-build, claim, source, bundle, completion and artifact
 endpoints serve preparation jobs. Superseded jobs cannot be claimed or selected.
+An interrupted superseded job can retain `running` in historical build records
+after its lease expires; this is not an active or retryable job and does not block
+current preparation or cleanup. Current preparation status uses the current bindings.
 
 The controller supplies `managed-execute --preparation-module /private/module.tar`.
 This uncompressed tar contains the installed System Dagger module at its root.
 The worker verifies its SHA-256 against `implementation_sha256`, safely extracts
 it, and invokes its fixed `verify` and `build` functions with `platform`, explicit
 customer `source`, and the frozen `preparation` JSON. The customer repository
-supplies no executable recipe. When source bundles are present, the verified
-bundle directory is passed as `source-inputs`.
+supplies no executable recipe. The fixed `verify` function receives the checkout
+and frozen JSON only. The `build` function also receives the verified bundle
+directory as `source-inputs` when present.
 
 Private and local base images use `--preparation-base-image /private/base.tar`.
-The worker verifies and stages that archive against `runtime.base_archive_sha256`
-and passes it as `base-image`, without registry credentials. A local `sha256:`
+The worker verifies that immutable controller-owned archive against
+`runtime.base_archive_sha256` and passes it to `build` as `base-image`, without
+registry credentials. Verification does not transfer the unused image into its
+separate Dagger session. A local `sha256:`
 image ID requires this archive. The installed module is capped at 64 MiB, base
 archives at the existing 24 GiB environment allowance, and preparation output
 at the usual 2 GiB combined limit. Controllers must reserve the staging space.
