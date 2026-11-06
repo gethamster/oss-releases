@@ -24,7 +24,7 @@ mod managed_worker;
 mod setup_only;
 
 #[derive(Parser)]
-#[command(version)]
+#[command(version, about = "Build and publish approved source revisions")]
 struct Cli {
     #[command(subcommand)]
     command: Command,
