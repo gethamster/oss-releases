@@ -24,6 +24,7 @@ mod managed_worker;
 mod setup_only;
 
 #[derive(Parser)]
+#[command(version)]
 struct Cli {
     #[command(subcommand)]
     command: Command,
