@@ -16,7 +16,7 @@ pub(super) async fn complete(
     Path((tenant, project, id)): Path<(String, String, String)>,
     Json(execution): Json<Execution>,
 ) -> Result<Json<Receipt>, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let token = headers
         .get("x-release-claim")
         .and_then(|h| h.to_str().ok())

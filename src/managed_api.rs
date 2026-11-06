@@ -52,6 +52,7 @@ struct Api {
     publication_scopes: Arc<BTreeSet<Scope>>,
     enrollment_tenants: Arc<BTreeSet<String>>,
     token: Arc<String>,
+    preparation_token: Option<Arc<String>>,
 }
 
 impl Api {
@@ -64,6 +65,48 @@ impl Api {
         }
         Ok(())
     }
+    fn is_preparation_service(&self, headers: &HeaderMap) -> bool {
+        self.preparation_token
+            .as_ref()
+            .is_some_and(|token| crate::authorized(headers, token))
+    }
+
+    fn authorize_preparation(
+        &self,
+        headers: &HeaderMap,
+        scope: &(String, String),
+    ) -> Result<(), StatusCode> {
+        if self.is_preparation_service(headers)
+            && [&scope.0, &scope.1].iter().all(|value| {
+                !value.is_empty() && value.len() <= 256 && !value.chars().any(char::is_control)
+            })
+        {
+            return Ok(());
+        }
+        self.authorize(headers, scope)
+    }
+
+    fn authorize_build(
+        &self,
+        headers: &HeaderMap,
+        scope: &(String, String),
+        id: &str,
+    ) -> Result<(), StatusCode> {
+        if self.authorize(headers, scope).is_ok() {
+            return Ok(());
+        }
+        self.authorize_preparation(headers, scope)?;
+        let store = Store::open(&self.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let build = store
+            .find_build(&scope.0, &scope.1, id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .ok_or(StatusCode::NOT_FOUND)?;
+        if build.configuration.preparation.is_none() {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        Ok(())
+    }
+
     fn allows(&self, scope: &(String, String)) -> bool {
         self.scopes.contains(&Scope {
             tenant_id: scope.0.clone(),
@@ -78,7 +121,13 @@ impl Api {
             .managed_project_scopes()
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .into_iter()
-            .filter(|scope| self.allows(scope))
+            .filter(|scope| {
+                self.allows(scope)
+                    || self.preparation_token.is_some()
+                        && store
+                            .has_preparation_scope(&scope.0, &scope.1)
+                            .unwrap_or(false)
+            })
             .map(|(tenant_id, project_id)| Scope {
                 tenant_id,
                 project_id,
@@ -189,10 +238,19 @@ async fn projects(
     State(api): State<Api>,
     headers: HeaderMap,
 ) -> Result<Json<Vec<Scope>>, StatusCode> {
-    if !crate::authorized(&headers, &api.token) {
+    if !crate::authorized(&headers, &api.token) && !api.is_preparation_service(&headers) {
         return Err(StatusCode::UNAUTHORIZED);
     }
-    api.configured_scopes().map(Json)
+    let mut scopes = api.configured_scopes()?;
+    if api.is_preparation_service(&headers) {
+        let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        scopes.retain(|s| {
+            store
+                .current_preparations(&s.tenant_id, &s.project_id)
+                .is_ok_and(|v| !v.is_empty())
+        });
+    }
+    Ok(Json(scopes))
 }
 
 async fn reconcile(
@@ -230,22 +288,21 @@ async fn builds(
     Path(scope): Path<(String, String)>,
     Query(page): Query<Page>,
 ) -> Result<Json<Vec<releases::managed::Build>>, StatusCode> {
-    api.authorize(&headers, &scope)?;
+    api.authorize_preparation(&headers, &scope)?;
     if !(1..=100).contains(&page.limit) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    if page.pending {
-        return store
-            .pending_builds(&scope.0, &scope.1, page.limit)
-            .map(Json)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR);
+    let mut builds = if page.pending {
+        store.pending_builds(&scope.0, &scope.1, page.limit)
+    } else {
+        store.recent_builds(&scope.0, &scope.1, page.limit)
     }
-    Ok(Json(
-        store
-            .recent_builds(&scope.0, &scope.1, page.limit)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    ))
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if api.is_preparation_service(&headers) {
+        builds.retain(|b| b.configuration.preparation.is_some());
+    }
+    Ok(Json(builds))
 }
 
 async fn build(
@@ -253,7 +310,7 @@ async fn build(
     headers: HeaderMap,
     Path((tenant, project, id)): Path<(String, String, String)>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let build = store
         .find_build(&tenant, &project, &id)
@@ -362,6 +419,10 @@ impl Serve {
             scopes: Arc::new(scopes),
             enrollment_tenants: Arc::new(enrollment_tenants),
             token: Arc::new(token),
+            preparation_token: std::env::var("RELEASES_PREPARATION_TOKEN")
+                .ok()
+                .filter(|t| t.len() >= 32)
+                .map(Arc::new),
         };
         let (stop, receiver) = tokio::sync::watch::channel(false);
         let observer = tokio::spawn(observer::run(api.clone(), receiver.clone()));
@@ -395,6 +456,41 @@ mod tests {
     use serde_json::json;
 
     #[test]
+    fn preparation_authority_does_not_enroll_application_releases() {
+        let root = tempfile::tempdir().unwrap();
+        let token = "p".repeat(40);
+        let api = Api {
+            database: root.path().join("releases.db"),
+            artifact_spool: None,
+            scopes: Arc::default(),
+            publication_scopes: Arc::default(),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("a".repeat(40)),
+            preparation_token: Some(Arc::new(token.clone())),
+        };
+        Store::open(&api.database).unwrap();
+        let mut headers = HeaderMap::new();
+        headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let scope = (
+            uuid::Uuid::new_v4().to_string(),
+            uuid::Uuid::new_v4().to_string(),
+        );
+        assert!(api.authorize_preparation(&headers, &scope).is_ok());
+        assert_eq!(
+            api.authorize(&headers, &scope),
+            Err(StatusCode::UNAUTHORIZED)
+        );
+        assert_eq!(
+            api.authorize_build(&headers, &scope, "missing"),
+            Err(StatusCode::NOT_FOUND)
+        );
+        assert!(
+            api.authorize_preparation(&headers, &("".into(), scope.1))
+                .is_err()
+        );
+    }
+
+    #[test]
     fn organization_enrollment_admits_only_its_project_ids() {
         let root = tempfile::tempdir().unwrap();
         let tenant = uuid::Uuid::new_v4().to_string();
@@ -405,6 +501,7 @@ mod tests {
             artifact_spool: None,
             scopes: Arc::default(),
             token: Arc::new("t".repeat(40)),
+            preparation_token: None,
             enrollment_tenants: Arc::new(BTreeSet::from([tenant.clone()])),
         };
         assert!(api.allows(&(tenant.clone(), project.clone())));
@@ -426,6 +523,7 @@ mod tests {
             }])),
             enrollment_tenants: Arc::default(),
             token: Arc::new("t".repeat(40)),
+            preparation_token: None,
         };
         Store::open(&api.database).unwrap();
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();

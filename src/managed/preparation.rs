@@ -387,6 +387,15 @@ impl Store {
         Ok(())
     }
 
+    pub fn has_preparation_scope(
+        &self,
+        tenant: &str,
+        project: &str,
+    ) -> Result<bool, Box<dyn Error>> {
+        Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM managed_builds WHERE tenant_id=?1 AND project_id=?2 AND json_type(record_json,'$.configuration.preparation')='object')",
+            params![tenant, project], |row| row.get(0))?)
+    }
+
     pub fn preparation_artifacts_retired(&self, build_id: &str) -> Result<bool, Box<dyn Error>> {
         Ok(self.conn.query_row(
             "SELECT EXISTS(SELECT 1 FROM managed_retired_preparations WHERE build_id=?1)",

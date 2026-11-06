@@ -37,7 +37,7 @@ pub(super) async fn download(
     headers: HeaderMap,
     Path((tenant, project, id)): Path<(String, String, String)>,
 ) -> Result<Response, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let (file, size, revision) = tokio::task::spawn_blocking(move || {
         let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let build = store
@@ -108,7 +108,7 @@ pub(super) async fn bundle(
     headers: HeaderMap,
     Path((tenant, project, id, name)): Path<(String, String, String, String)>,
 ) -> Result<Response, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let (file, revision) = tokio::task::spawn_blocking(move || {
         let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let build = store
@@ -131,10 +131,14 @@ pub(super) async fn bundle(
                 .cloned()
                 .ok_or(StatusCode::NOT_FOUND)?
         };
-        api.authorize(
-            &headers,
-            &(revision.tenant_id.clone(), revision.project_id.clone()),
-        )?;
+        if build.configuration.preparation.is_none() {
+            api.authorize(
+                &headers,
+                &(revision.tenant_id.clone(), revision.project_id.clone()),
+            )?;
+        } else if revision.tenant_id != tenant || revision.project_id != project {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let source = if let Some(preparation) = store
             .preparation_request(&build)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -228,6 +232,7 @@ mod tests {
         git(&["add", "."]);
         git(&["commit", "--quiet", "-m", "Approved"]);
         let api = Api {
+            preparation_token: None,
             publication_scopes: Arc::default(),
             database: root.path().join("releases.db"),
             artifact_spool: None,

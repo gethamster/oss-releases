@@ -17,7 +17,7 @@ pub(super) async fn download(
     headers: HeaderMap,
     Path((tenant, project, id, digest)): Path<(String, String, String, String)>,
 ) -> Result<Response, StatusCode> {
-    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let root = api
         .artifact_spool
         .clone()
