@@ -15,7 +15,9 @@ use std::{
 pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
 mod preparation;
+mod retention;
 pub use preparation::{Preparation, PreparationRequest, PreparationSource, PreparationStatus};
+pub use retention::RETAINED_SUCCESSFUL_BUILDS;
 mod artifact_inputs;
 mod secret_input;
 mod secrets;

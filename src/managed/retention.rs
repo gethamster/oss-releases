@@ -1,0 +1,218 @@
+//! Bounded retention for ordinary build outputs.
+//!
+//! Every successful build keeps its receipt forever, but its artifact bytes are
+//! only needed while something can still read them: the newest builds (latest
+//! outputs, followed component inputs, preview publication), builds another
+//! build or project names as an input, and builds whose publication or action
+//! is unfinished. Older builds are retired, which makes their artifact
+//! downloads answer 410, and bytes no live build references are deleted.
+use super::{ActionState, Build, Mode, Outcome, Project, Receipt, State};
+use crate::store::Store;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use std::collections::BTreeSet;
+use std::error::Error;
+
+/// Successful builds per project whose outputs are always retained.
+pub const RETAINED_SUCCESSFUL_BUILDS: usize = 5;
+
+impl Store {
+    /// Retire superseded successful builds of one project and delete the
+    /// artifact bytes that no retained build of that project still names.
+    /// Safe while the project is busy: running builds only read older outputs
+    /// through declared artifact inputs, which are never retired.
+    pub fn retire_superseded_builds(
+        &self,
+        tenant: &str,
+        project: &str,
+        spool: &super::ArtifactStore,
+    ) -> Result<usize, Box<dyn Error>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let configured: Option<Project> = tx
+            .query_row(
+                "SELECT record_json FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
+                params![tenant, project],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?
+            .map(|json| serde_json::from_str(&json))
+            .transpose()?;
+        let referenced = referenced_builds(&tx, tenant)?;
+        let unfinished = unfinished_builds(&tx, tenant, project)?;
+        let published = published_builds(&tx, tenant, project)?;
+        // Newest first, so the first RETAINED_SUCCESSFUL_BUILDS are kept.
+        let mut statement = tx.prepare(
+            "SELECT b.record_json, EXISTS(SELECT 1 FROM managed_retired_preparations p WHERE p.build_id=b.id)
+             FROM managed_builds b JOIN managed_build_results r ON r.build_id=b.id
+             WHERE b.tenant_id=?1 AND b.project_id=?2 ORDER BY b.rowid DESC",
+        )?;
+        let builds = statement
+            .query_map(params![tenant, project], |row| {
+                Ok((row.get::<_, String>(0)?, row.get::<_, bool>(1)?))
+            })?
+            .map(|row| {
+                let (json, retired) = row?;
+                Ok((serde_json::from_str::<Build>(&json)?, retired))
+            })
+            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        drop(statement);
+        let mut successful = 0;
+        let mut retired_now = 0;
+        for (build, retired) in builds {
+            // Preparations keep their own idle-only cache pruning.
+            if build.state != State::Succeeded || build.configuration.preparation.is_some() {
+                continue;
+            }
+            successful += 1;
+            if retired
+                || successful <= RETAINED_SUCCESSFUL_BUILDS
+                || referenced.contains(&build.id)
+                || unfinished.contains(&build.id)
+                || awaits_publication(configured.as_ref(), &build, &published)
+            {
+                continue;
+            }
+            tx.execute(
+                "INSERT INTO managed_retired_preparations(build_id) VALUES(?1) ON CONFLICT DO NOTHING",
+                [&build.id],
+            )?;
+            retired_now += 1;
+        }
+        let garbage = unreferenced_artifacts(&tx, tenant, project)?;
+        // Persist retirement before deleting bytes, so a crash can only leave
+        // extra files behind, never a live receipt whose bytes are gone.
+        tx.commit()?;
+        for artifact in &garbage {
+            spool.remove_cache_artifact(tenant, project, artifact)?;
+        }
+        Ok(retired_now)
+    }
+}
+
+/// Builds that any build or project configuration in the tenant takes as an input.
+fn referenced_builds(
+    tx: &Transaction<'_>,
+    tenant: &str,
+) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let mut referenced = BTreeSet::new();
+    let mut builds = tx.prepare("SELECT record_json FROM managed_builds WHERE tenant_id=?1")?;
+    for row in builds.query_map([tenant], |row| row.get::<_, String>(0))? {
+        let build: Build = serde_json::from_str(&row?)?;
+        referenced.extend(
+            build
+                .configuration
+                .artifact_inputs
+                .into_values()
+                .map(|input| input.build_id),
+        );
+    }
+    let mut projects = tx.prepare("SELECT record_json FROM managed_projects WHERE tenant_id=?1")?;
+    for row in projects.query_map([tenant], |row| row.get::<_, String>(0))? {
+        let project: Project = serde_json::from_str(&row?)?;
+        referenced.extend(
+            project
+                .artifact_inputs
+                .into_values()
+                .map(|input| input.build_id),
+        );
+    }
+    Ok(referenced)
+}
+
+/// Builds with a queued or running action, or a publication that has not succeeded.
+fn unfinished_builds(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let mut unfinished = BTreeSet::new();
+    let mut actions =
+        tx.prepare("SELECT record_json FROM managed_actions WHERE tenant_id=?1 AND project_id=?2")?;
+    for row in actions.query_map(params![tenant, project], |row| row.get::<_, String>(0))? {
+        let action: super::Action = serde_json::from_str(&row?)?;
+        if matches!(action.state, ActionState::Queued | ActionState::Running) {
+            unfinished.insert(action.build_id);
+        }
+    }
+    let mut publications = tx.prepare(
+        "SELECT json_extract(record_json,'$.build_id') FROM managed_publications
+         WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.state')!='succeeded'",
+    )?;
+    for row in publications.query_map(params![tenant, project], |row| row.get::<_, String>(0))? {
+        unfinished.insert(row?);
+    }
+    Ok(unfinished)
+}
+
+/// Builds with at least one successful publication.
+fn published_builds(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let mut statement = tx.prepare(
+        "SELECT json_extract(record_json,'$.build_id') FROM managed_publications
+         WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.state')='succeeded'",
+    )?;
+    let published = statement
+        .query_map(params![tenant, project], |row| row.get::<_, String>(0))?
+        .collect::<Result<BTreeSet<_>, _>>()?;
+    Ok(published)
+}
+
+/// The publication queue still selects an unpublished build of the current
+/// project revision, so its bytes must remain until it publishes.
+fn awaits_publication(
+    project: Option<&Project>,
+    build: &Build,
+    published: &BTreeSet<String>,
+) -> bool {
+    let Some(project) = project else { return false };
+    matches!(project.mode, Mode::Publish | Mode::Deploy)
+        && project.publication.is_none()
+        && build.configuration.revision == project.revision
+        && !published.contains(&build.id)
+}
+
+/// Artifacts of retired builds that no unretired result in the project names.
+fn unreferenced_artifacts(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+) -> Result<Vec<super::Artifact>, Box<dyn Error>> {
+    let mut statement = tx.prepare(
+        "SELECT b.record_json, r.record_json, EXISTS(SELECT 1 FROM managed_retired_preparations p WHERE p.build_id=b.id)
+         FROM managed_builds b JOIN managed_build_results r ON r.build_id=b.id
+         WHERE b.tenant_id=?1 AND b.project_id=?2",
+    )?;
+    let mut retained = BTreeSet::new();
+    let mut candidates = Vec::new();
+    for row in statement.query_map(params![tenant, project], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, bool>(2)?,
+        ))
+    })? {
+        let (build, receipt, retired) = row?;
+        let build: Build = serde_json::from_str(&build)?;
+        let receipt: Receipt = serde_json::from_str(&receipt)?;
+        // Logs stay downloadable evidence for every build.
+        retained.extend(receipt.logs.into_iter().map(|log| log.sha256));
+        if let Outcome::Succeeded { artifacts, .. } = receipt.outcome {
+            // Retired preparation caches are deleted only while the project is
+            // idle (prune_preparation_artifacts); this path never touches them.
+            if retired && build.configuration.preparation.is_none() {
+                candidates.extend(artifacts);
+            } else {
+                retained.extend(artifacts.into_iter().map(|artifact| artifact.sha256));
+            }
+        }
+    }
+    let mut seen = BTreeSet::new();
+    Ok(candidates
+        .into_iter()
+        .filter(|artifact| {
+            !retained.contains(&artifact.sha256) && seen.insert(artifact.sha256.clone())
+        })
+        .collect())
+}
