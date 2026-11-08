@@ -99,9 +99,12 @@ impl Store {
         let Some(config) = self.managed_project(tenant, project)? else {
             return Ok(None);
         };
+        // A retired build's bytes are gone, so its action could never finish;
+        // a newer build of the same revision supersedes it.
         if build.state != State::Succeeded
             || !config.accepts_build(&build)
             || action.phase.bindings(&build).is_none()
+            || self.preparation_artifacts_retired(&build.id)?
         {
             return Ok(None);
         }

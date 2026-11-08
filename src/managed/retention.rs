@@ -3,10 +3,10 @@
 //! Every successful build keeps its receipt forever, but its artifact bytes are
 //! only needed while something can still read them: the newest builds (latest
 //! outputs, followed component inputs, preview publication), builds another
-//! build or project names as an input, and builds whose publication or action
-//! is unfinished. Older builds are retired, which makes their artifact
+//! build or project names as an input, and builds whose publication or
+//! post-build action is unfinished or not yet created. Older builds are retired, which makes their artifact
 //! downloads answer 410, and bytes no live build references are deleted.
-use super::{ActionState, Build, Mode, Outcome, Project, Receipt, State};
+use super::{Action, ActionState, Build, Mode, Outcome, Phase, Project, Receipt, State};
 use crate::store::Store;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use std::collections::BTreeSet;
@@ -39,6 +39,7 @@ impl Store {
         let referenced = referenced_builds(&tx, tenant)?;
         let unfinished = unfinished_builds(&tx, tenant, project)?;
         let published = published_builds(&tx, tenant, project)?;
+        let succeeded_actions = succeeded_actions(&tx, tenant, project)?;
         // Newest first, so the first RETAINED_SUCCESSFUL_BUILDS are kept.
         let mut statement = tx.prepare(
             "SELECT b.record_json, EXISTS(SELECT 1 FROM managed_retired_preparations p WHERE p.build_id=b.id)
@@ -68,6 +69,7 @@ impl Store {
                 || referenced.contains(&build.id)
                 || unfinished.contains(&build.id)
                 || awaits_publication(configured.as_ref(), &build, &published)
+                || awaits_action(configured.as_ref(), &build, &succeeded_actions)
             {
                 continue;
             }
@@ -171,6 +173,37 @@ fn awaits_publication(
         && project.publication.is_none()
         && build.configuration.revision == project.revision
         && !published.contains(&build.id)
+}
+
+/// Identities of the project's post-build actions that have succeeded.
+fn succeeded_actions(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let mut statement = tx.prepare(
+        "SELECT id FROM managed_actions
+         WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.state')='succeeded'",
+    )?;
+    let succeeded = statement
+        .query_map(params![tenant, project], |row| row.get::<_, String>(0))?
+        .collect::<Result<_, _>>()?;
+    Ok(succeeded)
+}
+
+/// The action queue offers every successful build of the current revision a
+/// publication (and, when deploying, a deployment) action, oldest first, and
+/// creates each action only when the queue is next read. Until that action
+/// succeeds the build's bytes are still needed, whether or not it exists yet.
+fn awaits_action(project: Option<&Project>, build: &Build, succeeded: &BTreeSet<String>) -> bool {
+    let Some(project) = project else { return false };
+    let pending = |phase: Phase| {
+        phase.bindings(build).is_some() && !succeeded.contains(&Action::identity(&build.id, phase))
+    };
+    matches!(project.mode, Mode::Publish | Mode::Deploy)
+        && build.configuration.revision == project.revision
+        && (pending(Phase::Publication)
+            || (project.mode == Mode::Deploy && pending(Phase::Deployment)))
 }
 
 /// Artifacts of retired builds that no unretired result in the project names.
