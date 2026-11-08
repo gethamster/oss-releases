@@ -445,6 +445,10 @@ impl Serve {
         };
         let (stop, receiver) = tokio::sync::watch::channel(false);
         let observer = tokio::spawn(observer::run(api.clone(), receiver.clone()));
+        let tracks = tokio::spawn(system_tracks::refresh(
+            system_tracks.clone(),
+            receiver.clone(),
+        ));
         let publisher = tokio::spawn(publication::run(api.clone(), publications, receiver));
         let result = axum::serve(
             listener,
@@ -455,6 +459,7 @@ impl Serve {
         let _ = stop.send(true);
         observer.await?;
         publisher.await?;
+        tracks.await?;
         result.map_err(Into::into)
     }
 }
