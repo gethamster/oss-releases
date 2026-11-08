@@ -286,6 +286,8 @@ struct Page {
     limit: u32,
     #[serde(default)]
     pending: bool,
+    source_commit: Option<String>,
+    environment: Option<String>,
 }
 
 fn default_limit() -> u32 {
@@ -303,10 +305,23 @@ async fn builds(
         return Err(StatusCode::BAD_REQUEST);
     }
     let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let mut builds = if page.pending {
-        store.pending_builds(&scope.0, &scope.1, page.limit)
-    } else {
-        store.recent_builds(&scope.0, &scope.1, page.limit)
+    let mut builds = match (
+        page.source_commit.as_deref(),
+        page.environment.as_deref(),
+        page.pending,
+    ) {
+        (None, None, true) => store.pending_builds(&scope.0, &scope.1, page.limit),
+        (None, None, false) => store.recent_builds(&scope.0, &scope.1, page.limit),
+        (Some(commit), Some(environment), false)
+            if releases::git::valid_sha(commit)
+                && environment.len() <= 128
+                && environment
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"-_.".contains(&b)) =>
+        {
+            store.builds_for_source_commit(&scope.0, &scope.1, commit, environment, page.limit)
+        }
+        _ => return Err(StatusCode::BAD_REQUEST),
     }
     .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if api.is_preparation_service(&headers) {
@@ -673,6 +688,48 @@ mod tests {
             serde_json::from_str::<Vec<releases::managed::Build>>(&listed).unwrap(),
             vec![queued.clone()]
         );
+        let other_commit = releases::source::MergedRevision {
+            commit_sha: "d".repeat(40),
+            ..source.clone()
+        };
+        let newer = store.record_source(&other_commit).unwrap();
+        store
+            .enqueue_build("tenant", "project", &newer, queued.configuration.clone())
+            .unwrap();
+        store
+            .enqueue_build(
+                "tenant",
+                "project",
+                &source_id,
+                releases::managed::Configuration {
+                    environment: "production".into(),
+                    ..queued.configuration.clone()
+                },
+            )
+            .unwrap();
+        let other_project = releases::source::MergedRevision {
+            project_id: "other".into(),
+            ..source.clone()
+        };
+        let foreign = store.record_source(&other_project).unwrap();
+        store
+            .enqueue_build("tenant", "other", &foreign, queued.configuration.clone())
+            .unwrap();
+        let filtered = client
+            .get(format!(
+                "{builds_url}?limit=1&environment=&source_commit={}",
+                source.commit_sha
+            ))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<releases::managed::Build>>()
+            .await
+            .unwrap();
+        assert_eq!(filtered, vec![queued.clone()]);
         assert_eq!(
             client
                 .get(format!("{builds_url}?limit=101"))

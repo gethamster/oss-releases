@@ -245,6 +245,10 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         project_id TEXT NOT NULL,
         record_json TEXT NOT NULL
     );
+    CREATE INDEX IF NOT EXISTS managed_builds_source_environment ON managed_builds(
+        tenant_id, project_id, json_extract(record_json,'$.source.commit_sha'),
+        coalesce(json_extract(record_json,'$.configuration.environment'),'')
+    );
     CREATE TABLE IF NOT EXISTS managed_build_inputs (
         tenant_id TEXT NOT NULL,
         project_id TEXT NOT NULL,
@@ -321,6 +325,31 @@ impl Store {
         let rows = statement.query_map(params![tenant, project, limit], |row| {
             row.get::<_, String>(0)
         })?;
+        rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
+    }
+
+    /// Read builds of one exact commit and environment, including historical receipts.
+    pub fn builds_for_source_commit(
+        &self,
+        tenant: &str,
+        project: &str,
+        commit: &str,
+        environment: &str,
+        limit: u32,
+    ) -> Result<Vec<Build>, Box<dyn Error>> {
+        if !(1..=100).contains(&limit) {
+            return Err("build list limit must be between 1 and 100".into());
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT record_json FROM managed_builds WHERE tenant_id=?1 AND project_id=?2
+             AND json_extract(record_json,'$.source.commit_sha')=?3
+             AND coalesce(json_extract(record_json,'$.configuration.environment'),'')=?4
+             ORDER BY rowid DESC LIMIT ?5",
+        )?;
+        let rows = statement.query_map(
+            params![tenant, project, commit, environment, limit],
+            |row| row.get::<_, String>(0),
+        )?;
         rows.map(|row| Ok(serde_json::from_str(&row?)?)).collect()
     }
 

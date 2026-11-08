@@ -110,6 +110,10 @@ which returns recent builds in reverse submission order. `limit` defaults to
 oldest unfinished builds matching current enabled project settings. Completed
 history and superseded settings are excluded; a separate fenced claim still
 decides whether a controller can execute a returned build.
+To find builds for an older Source revision, pass `source_commit` with the full
+commit SHA and `environment` with the exact build environment. Pass an empty
+`environment` for the default environment. These filters apply together to
+build history before the page limit. They cannot be combined with `pending=true`.
 `GET .../builds/{id}` returns `build` and its
 optional durable `result`, including check evidence and artifact/log metadata.
 Its `publications` array contains the latest twenty destination attempts for
