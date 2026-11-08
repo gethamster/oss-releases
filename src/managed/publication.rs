@@ -101,12 +101,12 @@ impl S3Destination {
             .with_endpoint(endpoint.as_str())
             .with_bucket_name(&self.bucket)
             .with_region(&self.region)
-            .with_allow_http(local)
             .with_virtual_hosted_style_request(false)
             .with_conditional_put(S3ConditionalPut::ETagMatch)
             .with_client_options(
                 ClientOptions::new().with_timeout(std::time::Duration::from_secs(300)),
             )
+            .with_allow_http(local)
             .with_access_key_id(credential(&self.access_key_env)?)
             .with_secret_access_key(credential(&self.secret_key_env)?)
             .build()
