@@ -73,6 +73,9 @@ and artifact hashes, candidates, and promotion history. `GET
 Candidate IDs are lowercase SHA-256 digests. Both endpoints require the separate
 System bearer token and return `Cache-Control: no-store`. Responses omit unknown
 inspector fields and never include private configuration or command output.
+Releases refreshes the overview every 10 seconds and serves verified snapshots
+up to 15 seconds old. Candidate requests and requests without a fresh overview
+run the inspector directly.
 Disabled or busy inspection returns 503, an invalid candidate digest returns
 400, inspector failure returns 502, and a 30-second deadline returns 504. At most
 two inspectors run concurrently, with a 2 MiB output bound. These endpoints do

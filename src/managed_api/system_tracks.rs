@@ -14,10 +14,17 @@ use std::{
     sync::Arc,
     time::Duration,
 };
-use tokio::{io::AsyncReadExt, process::Command, sync::Semaphore};
+use tokio::{
+    io::AsyncReadExt,
+    process::Command,
+    sync::{RwLock, Semaphore, watch},
+    time::{Instant, MissedTickBehavior},
+};
 
 const OUTPUT_LIMIT: u64 = 2 * 1024 * 1024;
 const TIMEOUT: Duration = Duration::from_secs(30);
+const REFRESH_INTERVAL: Duration = Duration::from_secs(10);
+const MAX_SNAPSHOT_AGE: Duration = Duration::from_secs(15);
 
 #[cfg(unix)]
 struct ProcessGroup(Option<u32>);
@@ -48,6 +55,7 @@ pub(super) struct Inspector {
     token: String,
     permits: Semaphore,
     timeout: Duration,
+    overview: RwLock<Option<(Instant, Arc<Overview>)>>,
 }
 
 pub(super) fn configured(
@@ -97,6 +105,7 @@ fn load(
         token,
         permits: Semaphore::new(2),
         timeout: TIMEOUT,
+        overview: RwLock::new(None),
     })
 }
 
@@ -107,6 +116,22 @@ pub(super) fn router(connection: Connection) -> Router {
         .route("/v1/system/releases", get(overview))
         .route("/v1/system/releases/candidates/{digest}", get(candidate))
         .with_state(connection)
+}
+
+pub(super) async fn refresh(connection: Connection, mut stop: watch::Receiver<bool>) {
+    let Some(inspector) = connection else { return };
+    let mut interval = tokio::time::interval(REFRESH_INTERVAL);
+    interval.set_missed_tick_behavior(MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = interval.tick() => {}
+        }
+        tokio::select! {
+            _ = stop.changed() => return,
+            _ = inspector.refresh_overview() => {}
+        }
+    }
 }
 
 async fn overview(
@@ -136,11 +161,29 @@ async fn respond(
     if digest.as_deref().is_some_and(|value| !sha(value)) {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let result = inspector.inspect(digest.as_deref()).await?;
-    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result)).into_response())
+    let result = inspector.read(digest.as_deref()).await?;
+    Ok(([(header::CACHE_CONTROL, "no-store")], Json(result.as_ref())).into_response())
 }
 
 impl Inspector {
+    async fn refresh_overview(&self) {
+        let started = Instant::now();
+        match self.inspect(None).await {
+            Ok(overview) => *self.overview.write().await = Some((started, Arc::new(overview))),
+            Err(status) => eprintln!("System track snapshot refresh failed: {status}"),
+        }
+    }
+
+    async fn read(&self, digest: Option<&str>) -> Result<Arc<Overview>, StatusCode> {
+        if digest.is_none()
+            && let Some((started, overview)) = self.overview.read().await.as_ref()
+            && started.elapsed() < MAX_SNAPSHOT_AGE
+        {
+            return Ok(Arc::clone(overview));
+        }
+        self.inspect(digest).await.map(Arc::new)
+    }
+
     async fn inspect(&self, digest: Option<&str>) -> Result<Overview, StatusCode> {
         let _permit = self
             .permits
