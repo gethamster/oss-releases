@@ -61,6 +61,25 @@ async fn projection_is_bounded_and_discards_unrecognized_fields() {
 }
 
 #[tokio::test]
+async fn verified_overview_is_reused_only_while_fresh() {
+    let script = format!("printf '%s' '{}'", overview());
+    let (root, inspector) = fixture(&script);
+    inspector.refresh_overview().await;
+    std::fs::write(root.path().join("inspect.sh"), "exit 1").unwrap();
+
+    assert_eq!(inspector.read(None).await.unwrap().tracks.len(), 3);
+    assert!(matches!(
+        inspector.read(Some(&"d".repeat(64))).await,
+        Err(StatusCode::BAD_GATEWAY)
+    ));
+    inspector.overview.write().await.as_mut().unwrap().0 = Instant::now() - MAX_SNAPSHOT_AGE;
+    assert!(matches!(
+        inspector.read(None).await,
+        Err(StatusCode::BAD_GATEWAY)
+    ));
+}
+
+#[tokio::test]
 async fn inspector_failures_never_return_command_output() {
     for script in [
         "echo private-credential; exit 1".to_owned(),
