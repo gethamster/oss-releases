@@ -327,6 +327,22 @@ async fn builds(
     if api.is_preparation_service(&headers) {
         builds.retain(|b| b.configuration.preparation.is_some());
     }
+    // Finished builds recorded before finished_at existed still have it on the receipt.
+    for build in &mut builds {
+        if build.finished_at.is_none()
+            && matches!(
+                build.state,
+                releases::managed::State::Succeeded | releases::managed::State::Failed
+            )
+        {
+            if let Some(receipt) = store
+                .build_result(&scope.0, &scope.1, &build.id)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            {
+                build.finished_at = Some(receipt.completed_at);
+            }
+        }
+    }
     Ok(Json(builds))
 }
 

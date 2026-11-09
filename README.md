@@ -257,7 +257,9 @@ approval and merge policy.
 The command returns a durable queued-build record (or `null` when disabled or
 when the GitHub branch has no eligible merge).
 It records the actual branch commit, tree, recipe digest, configuration revision,
-platform, and required checks. Repeated calls reuse the same record; an unmerged
+platform, and required checks. `queued_at` is set when the record is created,
+`started_at` on the first claim, and `finished_at` when the build completes, as
+Unix seconds. Records stored before those fields omit them. Repeated calls reuse the same record; an unmerged
 thread branch is not observed. Reconciliation queues work; the controller and
 worker commands below execute it without access to the legacy promotion API.
 

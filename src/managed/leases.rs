@@ -113,6 +113,9 @@ impl Store {
             return Ok(None);
         }
         build.state = State::Running;
+        if build.started_at.is_none() {
+            build.started_at = Some(now);
+        }
         tx.execute(
             "UPDATE managed_builds SET record_json=?2 WHERE id=?1",
             params![id, serde_json::to_string(&build)?],

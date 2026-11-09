@@ -409,6 +409,8 @@ fn completion_requires_live_ownership_and_evidence_and_replays_without_changing_
         .claim_build("tenant", "project", &build.id, "current", 110, 30)
         .unwrap()
         .unwrap();
+    assert_eq!(stale.build.started_at, Some(100));
+    assert_eq!(claim.build.started_at, Some(100));
     let outcome = Outcome::Succeeded {
         checks: vec![Check {
             name: "test".into(),
@@ -487,6 +489,14 @@ fn completion_requires_live_ownership_and_evidence_and_replays_without_changing_
         )
         .unwrap();
     assert_eq!(receipt.worker, "current");
+    assert_eq!(receipt.completed_at, 111);
+    let recorded = store
+        .find_build("tenant", "project", &build.id)
+        .unwrap()
+        .unwrap();
+    assert!(recorded.queued_at.is_some());
+    assert_eq!(recorded.started_at, Some(100));
+    assert_eq!(recorded.finished_at, Some(111));
     assert!(
         !store
             .renew_build("tenant", "project", &build.id, &claim.token, 112, 30)
@@ -499,6 +509,14 @@ fn completion_requires_live_ownership_and_evidence_and_replays_without_changing_
             .finish_build("tenant", "project", &build.id, &claim.token, 200, outcome)
             .unwrap(),
         receipt
+    );
+    assert_eq!(
+        store
+            .find_build("tenant", "project", &build.id)
+            .unwrap()
+            .unwrap()
+            .finished_at,
+        Some(111)
     );
     assert_eq!(
         store.build_result("tenant", "project", &build.id).unwrap(),

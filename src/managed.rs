@@ -218,6 +218,13 @@ pub struct Build {
     pub source: MergedRevision,
     pub configuration: Configuration,
     pub state: State,
+    /// Unix seconds. Missing on builds stored before event times were recorded.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub queued_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub started_at: Option<i64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub finished_at: Option<i64>,
 }
 
 pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
@@ -439,6 +446,9 @@ impl Store {
             source,
             configuration,
             state: State::Queued,
+            queued_at: Some(chrono::Utc::now().timestamp()),
+            started_at: None,
+            finished_at: None,
         };
         self.conn.execute(
             "INSERT INTO managed_builds(id,tenant_id,project_id,record_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",

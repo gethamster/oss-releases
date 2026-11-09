@@ -225,6 +225,7 @@ impl Store {
             Outcome::Succeeded { .. } => State::Succeeded,
             Outcome::Failed { .. } => State::Failed,
         };
+        build.finished_at = Some(now);
         let receipt = Receipt {
             worker,
             completed_at: now,
