@@ -835,6 +835,65 @@ fn pending_builds_survive_long_history_and_configuration_changes() {
 }
 
 #[test]
+fn a_newer_pending_or_successful_build_of_the_branch_supersedes_queued_ones() {
+    let store = Store::open(":memory:").unwrap();
+    let project: releases::managed::Project = serde_json::from_value(serde_json::json!({
+        "source": {"provider":"our_git", "tenant_id":"tenant", "project_id":"project", "repository_id":"repo", "remote":"/unused", "branch":"main", "credential_env":null},
+        "mode":"build_only", "revision":1, "recipe":"ci/dagger.json", "platform":"linux/amd64", "required_checks":["test"]
+    })).unwrap();
+    store.configure_project(&project).unwrap();
+    let enqueue = |n: u32| {
+        let mut revision = source();
+        revision.commit_sha = format!("{n:040x}");
+        let id = store.record_source(&revision).unwrap();
+        store
+            .enqueue_build("tenant", "project", &id, configuration())
+            .unwrap()
+    };
+    let backlog: Vec<_> = (1..=3).map(enqueue).collect();
+    let pending = || -> Vec<String> {
+        store
+            .pending_builds("tenant", "project", 100)
+            .unwrap()
+            .into_iter()
+            .map(|build| build.id)
+            .collect()
+    };
+    // A backlog of queued commits builds only the branch head.
+    assert_eq!(pending(), vec![backlog[2].id.clone()]);
+    // A build already claimed by a worker stays visible so it can finish.
+    store
+        .claim_build("tenant", "project", &backlog[0].id, "worker", 1, 60)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        pending(),
+        vec![backlog[0].id.clone(), backlog[2].id.clone()]
+    );
+    // When the head fails, the newest earlier commit becomes buildable again.
+    let head = store
+        .claim_build("tenant", "project", &backlog[2].id, "worker", 1, 60)
+        .unwrap()
+        .unwrap();
+    store
+        .finish_build(
+            "tenant",
+            "project",
+            &backlog[2].id,
+            &head.token,
+            2,
+            Outcome::Failed {
+                code: "fixture".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        pending(),
+        vec![backlog[0].id.clone(), backlog[1].id.clone()]
+    );
+}
+
+#[test]
 fn build_variable_snapshots_are_immutable_and_part_of_execution_identity() {
     let store = Store::open(":memory:").unwrap();
     let source_id = store.record_source(&source()).unwrap();

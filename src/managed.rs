@@ -279,7 +279,10 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
 
 impl Store {
     /// Oldest unfinished builds still authorized by the current project settings.
-    /// Completed and superseded work cannot hide an older queued build.
+    /// Completed history cannot hide an older queued build, but a newer build of
+    /// the same branch that is still pending or has succeeded supersedes it, so a
+    /// backlog (for example after a worker outage) builds only the branch head.
+    /// A build a worker has claimed stays listed so that worker can finish it.
     pub fn pending_builds(
         &self,
         tenant: &str,
@@ -290,16 +293,22 @@ impl Store {
             return Err("build list limit must be between 1 and 100".into());
         }
         let mut statement = self.conn.prepare(
-            "SELECT b.record_json FROM managed_builds b
+            "SELECT b.rowid, b.record_json FROM managed_builds b
              WHERE b.tenant_id=?1 AND b.project_id=?2
                AND NOT EXISTS (SELECT 1 FROM managed_build_results r WHERE r.build_id=b.id)
              ORDER BY b.rowid ASC",
         )?;
-        let rows = statement.query_map(params![tenant, project], |row| row.get::<_, String>(0))?;
+        let rows = statement.query_map(params![tenant, project], |row| {
+            Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
+        })?;
         let mut builds = Vec::new();
         for row in rows {
-            let build: Build = serde_json::from_str(&row?)?;
-            if self.accepts_managed_build(&build)? {
+            let (rowid, record) = row?;
+            let build: Build = serde_json::from_str(&record)?;
+            if self.accepts_managed_build(&build)?
+                && (build.state == State::Running
+                    || !self.superseded_build(tenant, project, rowid, &build)?)
+            {
                 builds.push(build);
                 if builds.len() == limit as usize {
                     break;
@@ -307,6 +316,48 @@ impl Store {
             }
         }
         Ok(builds)
+    }
+
+    /// Whether a newer build of the same repository branch, still authorized by
+    /// the current settings, is pending or succeeded. Preparation builds are
+    /// keyed by their own request and are never superseded here.
+    fn superseded_build(
+        &self,
+        tenant: &str,
+        project: &str,
+        rowid: i64,
+        build: &Build,
+    ) -> Result<bool, Box<dyn Error>> {
+        if build.configuration.preparation.is_some() {
+            return Ok(false);
+        }
+        let mut statement = self.conn.prepare(
+            "SELECT b.record_json FROM managed_builds b
+             LEFT JOIN managed_build_results r ON r.build_id=b.id
+             WHERE b.tenant_id=?1 AND b.project_id=?2 AND b.rowid>?3
+               AND json_extract(b.record_json,'$.source.repository_id')=?4
+               AND json_extract(b.record_json,'$.source.branch_ref')=?5
+               AND json_extract(b.record_json,'$.configuration.preparation') IS NULL
+               AND (r.build_id IS NULL OR json_extract(r.record_json,'$.outcome.status')='succeeded')
+             ORDER BY b.rowid DESC",
+        )?;
+        let rows = statement.query_map(
+            params![
+                tenant,
+                project,
+                rowid,
+                build.source.repository_id,
+                build.source.branch_ref
+            ],
+            |row| row.get::<_, String>(0),
+        )?;
+        for row in rows {
+            let newer: Build = serde_json::from_str(&row?)?;
+            if self.accepts_managed_build(&newer)? {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// Read a bounded page of builds in reverse submission order for one project.
