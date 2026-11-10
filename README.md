@@ -610,6 +610,30 @@ method, matched route, response status, and duration through a bounded asynchron
 queue. It does not export request bodies, credentials, or acceptance keys.
 Export failures are reported on stderr and do not interrupt release operations.
 
+Managed build and action transitions also retain semantic observations in the
+Releases SQLite database. These include queue waits, execution attempts, terminal
+outcomes, and sanitized failure diagnostics even when the API returns HTTP 200.
+Set `PLATFORM_TELEMETRY_ORIGIN`, `PLATFORM_TELEMETRY_WRITE_KEY_FILE` (mode 0600),
+`PLATFORM_TELEMETRY_RELEASE`, and `PLATFORM_TELEMETRY_TRACK` to report closed
+minute windows centrally. `PLATFORM_TELEMETRY_CA_FILE` accepts a private CA bundle
+when required. Use a dedicated enrollment for the Releases service. Sealed
+windows remain unchanged until acknowledged, and retries reuse their data.
+Idle minutes still report availability. A window that outlives the receiver's
+24-hour acceptance period records `telemetry.report_expired` and releases later
+windows for delivery.
+
+Worker completion bodies may include `diagnostics` and `timings`. Diagnostics
+contain `code`, `error_type`, and a sanitized `message`, with optional
+`source_file`, `source_line`, and `cause`. Timings are nonnegative seconds for
+`source_transfer_seconds`, `execution_seconds`, `artifact_retention_seconds`,
+and `total_seconds`. Post-build controller work uses
+`POST /v1/managed/{tenant}/{project}/builds/{id}/observations` under the existing
+build authority. Its body contains a stable UUID `operation_id`, `phase`
+(`build`, `publication`, or `deployment`), positive `attempt`, `outcome`
+(`success` or `error`), and optional diagnostics and timings. Reusing an
+operation ID with different data is rejected. These observations do not alter
+the build or its publication state.
+
 ### Managed build secrets
 
 Managed project and build configuration can include `secrets`, a map from names

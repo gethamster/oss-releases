@@ -50,6 +50,8 @@ pub struct Receipt {
 struct Evidence {
     outcome: Outcome,
     logs: Vec<Artifact>,
+    diagnostics: Option<crate::telemetry::managed::Diagnostic>,
+    timings: crate::telemetry::managed::Timings,
 }
 
 fn digest(value: &str) -> bool {
@@ -129,6 +131,8 @@ impl Store {
             Evidence {
                 outcome,
                 logs: Vec::new(),
+                diagnostics: None,
+                timings: Default::default(),
             },
         )
     }
@@ -174,6 +178,8 @@ impl Store {
             Evidence {
                 outcome: execution.outcome,
                 logs: execution.logs,
+                diagnostics: execution.diagnostics,
+                timings: execution.timings,
             },
         )
     }
@@ -187,7 +193,12 @@ impl Store {
         now: i64,
         evidence: Evidence,
     ) -> Result<Receipt, Box<dyn Error>> {
-        let Evidence { outcome, logs } = evidence;
+        let Evidence {
+            outcome,
+            logs,
+            diagnostics,
+            timings,
+        } = evidence;
         if now < 0 {
             return Err("invalid build completion time".into());
         }
@@ -241,6 +252,14 @@ impl Store {
             params![id, serde_json::to_string(&build)?],
         )?;
         tx.execute("DELETE FROM managed_build_leases WHERE build_id=?1", [id])?;
+        crate::telemetry::managed::build_completed(
+            &tx,
+            &build,
+            &receipt.outcome,
+            diagnostics.as_ref(),
+            &timings,
+            now,
+        );
         tx.commit()?;
         Ok(receipt)
     }

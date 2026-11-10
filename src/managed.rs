@@ -228,6 +228,7 @@ pub struct Build {
 }
 
 pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
+    crate::telemetry::managed::schema(connection)?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS managed_preparations (
         tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, slot TEXT NOT NULL,
@@ -450,10 +451,13 @@ impl Store {
             started_at: None,
             finished_at: None,
         };
-        self.conn.execute(
+        let inserted = self.conn.execute(
             "INSERT INTO managed_builds(id,tenant_id,project_id,record_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",
             params![id,tenant,project,serde_json::to_string(&build)?],
         )?;
+        if inserted == 1 {
+            crate::telemetry::managed::queued(&self.conn, &build, "build");
+        }
         let recorded = self
             .find_build(tenant, project, &id)?
             .ok_or("managed build was not retained")?;

@@ -120,6 +120,7 @@ impl Store {
             "UPDATE managed_builds SET record_json=?2 WHERE id=?1",
             params![id, serde_json::to_string(&build)?],
         )?;
+        crate::telemetry::managed::admitted(&tx, &build, "build", &token, now);
         tx.commit()?;
         Ok(Some(Claim {
             build,

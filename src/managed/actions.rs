@@ -45,6 +45,10 @@ pub struct Action {
     pub state: ActionState,
     pub logs: Vec<Artifact>,
     pub failure_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<crate::telemetry::managed::Diagnostic>,
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub timings: crate::telemetry::managed::Timings,
 }
 #[derive(Clone, Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -143,6 +147,14 @@ impl Store {
         if !matches!(config.mode, Mode::Publish | Mode::Deploy) {
             return Ok(vec![]);
         }
+        let tx = if self.conn.is_autocommit() {
+            Some(Transaction::new_unchecked(
+                &self.conn,
+                TransactionBehavior::Immediate,
+            )?)
+        } else {
+            None
+        };
         let mut query=self.conn.prepare("SELECT record_json FROM managed_builds WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.state')='succeeded' AND json_extract(record_json,'$.configuration.revision')=?3 ORDER BY rowid")?;
         let builds = query
             .query_map(params![tenant, project, config.revision], |row| {
@@ -170,11 +182,16 @@ impl Store {
                     state: ActionState::Queued,
                     logs: vec![],
                     failure_code: None,
+                    diagnostics: None,
+                    timings: Default::default(),
                 };
                 if self.action_eligible(tenant, project, &action)?.is_none() {
                     continue;
                 }
-                self.conn.execute("INSERT INTO managed_actions(id,tenant_id,project_id,record_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",params![action.id,tenant,project,serde_json::to_string(&action)?])?;
+                let inserted = self.conn.execute("INSERT INTO managed_actions(id,tenant_id,project_id,record_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",params![action.id,tenant,project,serde_json::to_string(&action)?])?;
+                if inserted == 1 {
+                    crate::telemetry::managed::queued(&self.conn, &build, phase.name());
+                }
                 let current = self
                     .find_action(tenant, project, &action.id)?
                     .ok_or("action disappeared")?;
@@ -182,9 +199,15 @@ impl Store {
                     result.push(current);
                 }
                 if result.len() >= limit as usize {
+                    if let Some(tx) = tx {
+                        tx.commit()?;
+                    }
                     return Ok(result);
                 }
             }
+        }
+        if let Some(tx) = tx {
+            tx.commit()?;
         }
         Ok(result)
     }
@@ -236,6 +259,8 @@ impl Store {
         action.state = ActionState::Running;
         action.logs.clear();
         action.failure_code = None;
+        action.diagnostics = None;
+        action.timings.clear();
         let token = uuid::Uuid::new_v4().to_string();
         let expires_at = now.checked_add(seconds).ok_or("action lease overflow")?;
         tx.execute("INSERT INTO managed_action_leases(action_id,worker,token,expires_at) VALUES(?1,?2,?3,?4) ON CONFLICT(action_id) DO UPDATE SET worker=excluded.worker,token=excluded.token,expires_at=excluded.expires_at",params![id,worker,token,expires_at])?;
@@ -243,6 +268,7 @@ impl Store {
             "UPDATE managed_actions SET record_json=?2 WHERE id=?1",
             params![id, serde_json::to_string(&action)?],
         )?;
+        crate::telemetry::managed::admitted(&tx, &build, action.phase.name(), &token, now);
         tx.commit()?;
         Ok(Some(ActionClaim {
             action,
@@ -299,7 +325,14 @@ impl Store {
         let current = self
             .find_action(tenant, project, id)?
             .ok_or("action missing")?;
-        if current == *result
+        if current.id == result.id
+            && current.build_id == result.build_id
+            && current.phase == result.phase
+            && current.artifacts == result.artifacts
+            && current.attempt == result.attempt
+            && current.state == result.state
+            && current.logs == result.logs
+            && current.failure_code == result.failure_code
             && matches!(current.state, ActionState::Succeeded | ActionState::Failed)
         {
             return Ok(current);
@@ -311,6 +344,8 @@ impl Store {
             || result.artifacts != current.artifacts
             || result.attempt != current.attempt
             || !matches!(result.state, ActionState::Succeeded | ActionState::Failed)
+            || result.diagnostics.as_ref().is_some_and(|d| !d.valid())
+            || !crate::telemetry::managed::validate_timings(&result.timings)
             || result.logs.len() != 1
             || result.logs[0].size > 4 * 1024 * 1024
             || (result.state == ActionState::Succeeded) != result.failure_code.is_none()
@@ -321,6 +356,12 @@ impl Store {
         {
             return Err("invalid action result or stale lease".into());
         }
+        let mut sanitized = result.clone();
+        sanitized.diagnostics = sanitized
+            .diagnostics
+            .as_ref()
+            .map(crate::telemetry::managed::Diagnostic::sanitized);
+        let result = &sanitized;
         let json = serde_json::to_string(result)?;
         tx.execute(
             "INSERT INTO managed_action_attempts(action_id,attempt,record_json) VALUES(?1,?2,?3)",
@@ -331,6 +372,18 @@ impl Store {
             params![id, json],
         )?;
         tx.execute("DELETE FROM managed_action_leases WHERE action_id=?1", [id])?;
+        if let Some(build) = self.find_build(tenant, project, &result.build_id)? {
+            crate::telemetry::managed::completed(
+                &tx,
+                &build,
+                result.phase.name(),
+                &format!("complete-{}", result.attempt),
+                result.state == ActionState::Failed,
+                result.diagnostics.as_ref(),
+                &result.timings,
+                now,
+            );
+        }
         tx.commit()?;
         Ok(result.clone())
     }
