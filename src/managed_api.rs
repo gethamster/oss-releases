@@ -13,6 +13,7 @@ mod actions;
 mod artifacts;
 mod claims;
 mod completion;
+mod observations;
 mod observer;
 mod preparation;
 mod publication;
@@ -147,6 +148,10 @@ fn router(api: Api) -> Router {
         std::env::var("RELEASES_SOURCE_WEBHOOK_SECRET").ok(),
     );
     Router::new()
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/observations",
+            axum::routing::post(observations::record),
+        )
         .route(
             "/v1/managed/{tenant}/{project}/preparations",
             get(preparation::current)
@@ -334,13 +339,11 @@ async fn builds(
                 build.state,
                 releases::managed::State::Succeeded | releases::managed::State::Failed
             )
-        {
-            if let Some(receipt) = store
+            && let Some(receipt) = store
                 .build_result(&scope.0, &scope.1, &build.id)
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            {
-                build.finished_at = Some(receipt.completed_at);
-            }
+        {
+            build.finished_at = Some(receipt.completed_at);
         }
     }
     Ok(Json(builds))
@@ -456,6 +459,7 @@ impl Serve {
         let system_tracks =
             system_tracks::configured(self.system_tracks_config.as_deref(), &token)?;
         Store::open(&self.database)?;
+        releases::telemetry::start_managed(self.database.clone());
         let publications = publication::load(self.publications.as_deref(), &scopes)?;
         if !publications.is_empty() && self.artifact_spool.is_none() {
             return Err("automatic publication requires an artifact spool".into());
@@ -483,7 +487,9 @@ impl Serve {
         let publisher = tokio::spawn(publication::run(api.clone(), publications, receiver));
         let result = axum::serve(
             listener,
-            router(api).merge(system_tracks::router(system_tracks)),
+            router(api)
+                .merge(system_tracks::router(system_tracks))
+                .layer(axum::middleware::from_fn(releases::telemetry::observe)),
         )
         .with_graceful_shutdown(shutdown())
         .await;
@@ -908,6 +914,8 @@ mod tests {
         let mut log = artifact.clone();
         log.name = "logs/test.log".into();
         let execution = releases::managed::Execution {
+            diagnostics: None,
+            timings: Default::default(),
             build_id: queued.id.clone(),
             outcome: releases::managed::Outcome::Succeeded {
                 checks: vec![releases::managed::Check {

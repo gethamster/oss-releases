@@ -32,12 +32,21 @@ pub struct Execution {
     pub build_id: String,
     pub outcome: Outcome,
     pub logs: Vec<Artifact>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<crate::telemetry::managed::Diagnostic>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub timings: crate::telemetry::managed::Timings,
 }
 
 impl Execution {
     /// Check a worker response against its requested inputs and retained bytes.
     pub fn verify(&self, build: &Build, spool: &ArtifactStore) -> Result<(), Box<dyn Error>> {
         build.configuration.validate(&build.source)?;
+        if self.diagnostics.as_ref().is_some_and(|d| !d.valid())
+            || !crate::telemetry::managed::validate_timings(&self.timings)
+        {
+            return Err("invalid execution timings".into());
+        }
         if self.build_id != build.id {
             return Err("worker result belongs to another build".into());
         }
@@ -270,6 +279,8 @@ impl DaggerRunner {
             logs.push(log);
             if !passed {
                 return Ok(Execution {
+                    diagnostics: None,
+                    timings: Default::default(),
                     build_id: build.id.clone(),
                     outcome: Outcome::Failed {
                         code: "check_failed".into(),
@@ -294,6 +305,8 @@ impl DaggerRunner {
         logs.push(log);
         if !passed {
             return Ok(Execution {
+                diagnostics: None,
+                timings: Default::default(),
                 build_id: build.id.clone(),
                 outcome: Outcome::Failed {
                     code: "build_failed".into(),
@@ -341,6 +354,8 @@ impl DaggerRunner {
             artifacts.push(artifact);
         }
         Ok(Execution {
+            diagnostics: None,
+            timings: Default::default(),
             build_id: build.id.clone(),
             outcome: Outcome::Succeeded { checks, artifacts },
             logs,
