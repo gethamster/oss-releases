@@ -10,7 +10,6 @@ use std::{
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 /// Exact retained outputs and their immutable controller receipt.
 pub struct ArtifactInput {
     pub project_id: String,

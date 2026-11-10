@@ -4,7 +4,6 @@ use std::{collections::BTreeMap, error::Error};
 
 /// A frozen, opaque reference to one project secret version.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct SecretBinding {
     pub id: String,
     pub revision: u64,
@@ -12,7 +11,6 @@ pub struct SecretBinding {
 
 /// Values and references available to one explicitly authorized release phase.
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Bindings {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub variables: BTreeMap<String, String>,
@@ -74,11 +72,14 @@ mod tests {
         assert_ne!(first, serde_json::to_string(&secrets).unwrap());
         secrets.get_mut("BUILD_TOKEN").unwrap().revision = 0;
         assert!(validate(&BTreeMap::new(), &secrets).is_err());
-        assert!(
-            serde_json::from_str::<SecretBinding>(
-                r#"{"id":"opaque","revision":1,"value":"forbidden"}"#
-            )
-            .is_err()
+        // A request cannot carry a value; a stored binding that names a field
+        // from a newer binary is read without it.
+        let extra = serde_json::json!({"id":"opaque","revision":1,"value":"forbidden"});
+        assert!(crate::managed::strict::<SecretBinding>(extra.clone()).is_err());
+        let stored: SecretBinding = serde_json::from_value(extra).unwrap();
+        assert_eq!(
+            serde_json::to_string(&stored).unwrap(),
+            r#"{"id":"opaque","revision":1}"#
         );
     }
 }

@@ -5,8 +5,9 @@ use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, error::Error};
 
 /// Authorized project settings; recipe identity is resolved from merged source.
+/// A stored record, so unknown fields are tolerated when it is read back; the
+/// configure request and the operator file are parsed with `super::strict`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Project {
     pub source: Source,
     #[serde(default)]

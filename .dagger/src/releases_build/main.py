@@ -31,16 +31,19 @@ class ReleasesBuild:
             .with_env_variable("RUSTUP_HOME", "/usr/local/rustup")
             .with_env_variable("RUSTUP_TOOLCHAIN", "1.98.0")
             # The Ubuntu base has no CARGO_HOME; without it Cargo downloads into
-            # ~/.cargo and never uses the registry and git cache volumes below.
-            .with_env_variable("CARGO_HOME", "/usr/local/cargo")
+            # ~/.cargo and never uses the cache volume below. The toolchain stays
+            # on PATH in /usr/local/cargo/bin.
+            .with_env_variable("CARGO_HOME", "/cargo-home")
         )
         if platform == "linux/arm64":
             # Installed before the source is added so the layer stays cached.
             container = container.with_exec(["rustup", "target", "add", ARM_TARGET])
         container = (
             container
-            .with_mounted_cache("/usr/local/cargo/registry", dag.cache_volume("releases-cargo-registry"))
-            .with_mounted_cache("/usr/local/cargo/git", dag.cache_volume("releases-cargo-git"))
+            # One volume holds the whole Cargo home, so Cargo's package-cache lock
+            # (CARGO_HOME/.package-cache) is shared by every container that writes
+            # the registry: concurrent sessions fetch and unpack one at a time.
+            .with_mounted_cache("/cargo-home", dag.cache_volume("releases-cargo-home"))
             .with_mounted_cache("/target", dag.cache_volume("releases-cross-arm64" if platform == "linux/arm64" else "releases-target-linux-amd64"))
             .with_env_variable("CARGO_TARGET_DIR", "/target")
             .with_env_variable("CARGO_PROFILE_DEV_DEBUG", "0")
@@ -67,7 +70,8 @@ class ReleasesBuild:
         if platform == "linux/arm64":
             # Native ownership compares /proc/PID/exe with the verified application.
             # QEMU reports its own executable, so run that lifecycle test natively.
-            # The halves use separate target volumes, so they run concurrently.
+            # The halves use separate target volumes, so they compile concurrently;
+            # Cargo's lock on the shared Cargo home serialises their downloads.
             native, target = await asyncio.gather(
                 self.container("linux/amd64", source, variables).with_exec(command).stdout(),
                 self.container(platform, source, variables).with_exec(

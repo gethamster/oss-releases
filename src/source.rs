@@ -22,8 +22,9 @@ pub(crate) use store::schema;
 /// Maximum source archive and expanded tree size; transfers and extraction stream to disk.
 pub const MAX_SOURCE_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Stored inside project configuration, so unknown fields are tolerated; request
+/// bodies that carry it are parsed with `managed::strict`.
 #[derive(Clone, Debug, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
 pub struct Source {
     pub provider: Provider,
     pub tenant_id: String,
@@ -51,8 +52,8 @@ pub enum Provider {
 }
 
 /// Immutable input to a managed build, independent of the delivery agent.
+/// A stored record, also nested in stored builds: unknown fields are tolerated.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct MergedRevision {
     pub schema_version: u32,
     pub tenant_id: String,

@@ -48,6 +48,24 @@ pub use publication::{PublishedArtifact, S3Destination, S3Publisher};
 mod publication_store;
 pub use publication_store::{Publication, PublicationState};
 
+/// Parse a request body or operator file, rejecting every field its type does
+/// not know, at any depth. Project configuration, source identities and build
+/// inputs are also stored records, and stored records must stay readable by a
+/// binary one version older than their writer, so their types ignore unknown
+/// fields and strictness is applied here, where untrusted input enters.
+pub fn strict<T: serde::de::DeserializeOwned>(
+    value: serde_json::Value,
+) -> Result<T, Box<dyn Error>> {
+    let mut unknown = None;
+    let parsed = serde_ignored::deserialize(value, |path| {
+        unknown.get_or_insert_with(|| path.to_string());
+    })?;
+    match unknown {
+        Some(path) => Err(format!("unknown field {path}").into()),
+        None => Ok(parsed),
+    }
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum Mode {

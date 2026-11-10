@@ -134,7 +134,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         return args.run().await;
     }
     if let Command::ManagedReconcile { config, database } = &cli.command {
-        let project: releases::managed::Project = serde_json::from_slice(&std::fs::read(config)?)?;
+        let project: releases::managed::Project =
+            releases::managed::strict(serde_json::from_slice(&std::fs::read(config)?)?)?;
         let database = database.clone();
         let build = tokio::task::spawn_blocking(move || {
             Store::open(database)

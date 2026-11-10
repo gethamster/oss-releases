@@ -266,11 +266,13 @@ when the GitHub branch has no eligible merge).
 It records the actual branch commit, tree, recipe digest, configuration revision,
 platform, and required checks. `queued_at` is set when the record is created,
 `started_at` on the first claim, and `finished_at` when the build completes, as
-Unix seconds. Records stored before those fields omit them. A stored build
-record is read with unknown fields ignored at its top level and in its
-`configuration`, so an older binary can read a build written by a newer one.
-Its `source`, the nested input and binding types, request bodies, project
-configuration and operator configuration still reject unknown fields. Repeated calls reuse the same record; an unmerged
+Unix seconds. Records stored before those fields omit them. Stored build
+records, source revisions and project configuration are read with unknown
+fields ignored, including in their nested source, input and binding types, so
+an older binary can read records written by a newer one. The artifact entries
+of an artifact input, and stored results, leases, actions and publications,
+still reject unknown fields. Request bodies and operator configuration reject
+unknown fields at any depth. Repeated calls reuse the same record; an unmerged
 thread branch is not observed. Reconciliation queues work; the controller and
 worker commands below execute it without access to the legacy promotion API.
 

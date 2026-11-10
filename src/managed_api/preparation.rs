@@ -15,9 +15,11 @@ pub(super) async fn enqueue(
     State(api): State<Api>,
     headers: HeaderMap,
     Path(scope): Path<(String, String)>,
-    Json(input): Json<PreparationRequest>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<Json<Build>, StatusCode> {
     api.authorize_preparation(&headers, &scope)?;
+    let input: PreparationRequest =
+        releases::managed::strict(body).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     if input.source.tenant_id != scope.0
         || input.source.project_id != scope.1
         || input.source.credential_env.is_some()

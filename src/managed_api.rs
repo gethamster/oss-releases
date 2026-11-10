@@ -401,9 +401,11 @@ async fn configure(
     State(api): State<Api>,
     headers: HeaderMap,
     Path(scope): Path<(String, String)>,
-    Json(project): Json<Project>,
+    Json(body): Json<serde_json::Value>,
 ) -> Result<StatusCode, StatusCode> {
     api.authorize(&headers, &scope)?;
+    let project: Project =
+        releases::managed::strict(body).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
     if matches!(
         project.mode,
         releases::managed::Mode::Publish | releases::managed::Mode::Deploy
@@ -658,6 +660,13 @@ mod tests {
         secret["source"]["secret_value"] = "must-not-be-stored".into();
         assert_eq!(
             save(secret).await.unwrap().status(),
+            StatusCode::UNPROCESSABLE_ENTITY
+        );
+        // Stored settings tolerate fields from a newer binary; requests do not.
+        let mut unknown = project.clone();
+        unknown["added_later"] = true.into();
+        assert_eq!(
+            save(unknown).await.unwrap().status(),
             StatusCode::UNPROCESSABLE_ENTITY
         );
         project["mode"] = "build_only".into();

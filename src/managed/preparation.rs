@@ -14,7 +14,6 @@ use std::{
 };
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Preparation {
     pub workspace: String,
     pub ecosystem: String,
@@ -28,7 +27,6 @@ pub struct Preparation {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct GitDependency {
     pub input: String,
     pub remote: String,
