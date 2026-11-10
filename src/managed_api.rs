@@ -334,9 +334,12 @@ async fn builds(
     }
     // Finished builds recorded before finished_at existed still have it on the receipt.
     for build in &mut builds {
-        build.state = store
-            .reported_state(&scope.0, &scope.1, build)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        // Pending builds are outstanding by definition and keep their stored state.
+        if !page.pending {
+            build.state = store
+                .reported_state(&scope.0, &scope.1, build)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        }
         if build.finished_at.is_none()
             && matches!(
                 build.state,
