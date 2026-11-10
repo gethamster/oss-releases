@@ -470,7 +470,15 @@ mod tests {
         let source = json!({"schema_version":1,"tenant_id":"tenant","project_id":"project","repository_id":"repo","branch_ref":"refs/heads/main","commit_sha":"a".repeat(40),"tree_sha":"b".repeat(40),"added_later":1});
         let revision: crate::source::MergedRevision =
             serde_json::from_value(source.clone()).unwrap();
-        assert_eq!(revision.commit_sha, "a".repeat(40));
+        let id = store.record_source(&revision).unwrap();
+        store
+            .conn
+            .execute(
+                "UPDATE source_revisions SET record_json=?1",
+                params![source.to_string()],
+            )
+            .unwrap();
+        assert_eq!(store.record_source(&revision).unwrap(), id);
         let record = json!({"schema_version":1,"id":"c".repeat(64),"source_id":"d".repeat(64),"source":source,"configuration":{"mode":"publish","revision":1,"repository_id":"repo","branch":"main","recipe":"release.json","recipe_sha256":"e".repeat(64),"platform":"linux/amd64","required_checks":["test"],"added_later":true},"state":"succeeded","added_later":1});
         let build: Build = serde_json::from_value(record.clone()).unwrap();
         store
