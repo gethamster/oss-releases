@@ -315,6 +315,12 @@ with an existing result verifies retained bytes and does not rerun the recipe.
 This command must run inside an authorized sandbox; it is not itself an
 isolation boundary.
 
+The worker owns each local SDK session until its child exits. On a post-spawn
+failure or execution allowance expiry, it attempts to kill and reap the direct
+child before returning. On Unix, it also signals the task-owned process group.
+Cleanup errors do not replace the original failure. This does not prove that an
+external engine or an accepted deployment has stopped.
+
 Return `result.json` and the artifact spool to controller-owned storage, then:
 
 ```sh

@@ -8,7 +8,7 @@ use std::{
     fs,
     io::{Read, Seek, SeekFrom, Write},
     path::{Path, PathBuf},
-    process::{Command, Stdio},
+    process::{Child, Command, Stdio},
     time::{Duration, Instant},
 };
 
@@ -24,6 +24,71 @@ pub struct DaggerRunner {
     preparation_module: Option<tempfile::TempDir>,
     preparation_base_image: Option<PathBuf>,
     artifact_inputs: Option<tempfile::TempDir>,
+}
+
+struct OwnedSession {
+    child: Child,
+    running: bool,
+}
+
+impl OwnedSession {
+    fn new(child: Child) -> Self {
+        Self {
+            child,
+            running: true,
+        }
+    }
+
+    fn terminate(&mut self) {
+        if !self.running {
+            return;
+        }
+        #[cfg(unix)]
+        // SAFETY: the session child was placed in its own process group.
+        unsafe {
+            libc::kill(-(self.child.id() as i32), libc::SIGKILL);
+        }
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+        self.running = false;
+    }
+}
+
+impl Drop for OwnedSession {
+    fn drop(&mut self) {
+        self.terminate();
+    }
+}
+
+fn run_session(
+    command: &mut Command,
+    request: &[u8],
+    log: &fs::File,
+    deadline: Instant,
+) -> Result<std::process::ExitStatus, Box<dyn Error>> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::CommandExt;
+        command.process_group(0);
+    }
+    let mut session = OwnedSession::new(command.spawn()?);
+    session
+        .child
+        .stdin
+        .take()
+        .ok_or("SDK request pipe missing")?
+        .write_all(request)?;
+    loop {
+        if let Some(status) = session.child.try_wait()? {
+            session.running = false;
+            return Ok(status);
+        }
+        if Instant::now() >= deadline || log.metadata()?.len() > 4 * 1024 * 1024 {
+            session.terminate();
+            return Err("Dagger execution exceeded its time or log allowance".into());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -561,33 +626,7 @@ impl DaggerRunner {
             .stdin(Stdio::piped())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log.try_clone()?));
-        #[cfg(unix)]
-        {
-            use std::os::unix::process::CommandExt;
-            command.process_group(0);
-        }
-        let mut child = command.spawn()?;
-        child
-            .stdin
-            .take()
-            .ok_or("SDK request pipe missing")?
-            .write_all(&request)?;
-        let status = loop {
-            if let Some(status) = child.try_wait()? {
-                break status;
-            }
-            if Instant::now() >= deadline || log.metadata()?.len() > 4 * 1024 * 1024 {
-                #[cfg(unix)]
-                // SAFETY: this child was placed in its own process group above.
-                unsafe {
-                    libc::kill(-(child.id() as i32), libc::SIGKILL);
-                }
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err("Dagger execution exceeded its time or log allowance".into());
-            }
-            std::thread::sleep(Duration::from_millis(50));
-        };
+        let status = run_session(&mut command, &request, &log, deadline)?;
         if log.metadata()?.len() > 4 * 1024 * 1024 {
             return Err("Dagger log exceeds its allowance".into());
         }
@@ -665,6 +704,96 @@ fn preparation_transfer_inputs(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(unix)]
+    fn session_command(pid_file: &Path, script: &str) -> Command {
+        let mut command = Command::new("/bin/sh");
+        command
+            .args(["-c", script, "session-proof"])
+            .arg(pid_file)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        command
+    }
+
+    #[cfg(unix)]
+    fn assert_session_reaped(pid_file: &Path) {
+        let pid = fs::read_to_string(pid_file)
+            .unwrap()
+            .parse::<libc::pid_t>()
+            .unwrap();
+        let mut status = 0;
+        // SAFETY: the fixture records this test's direct child's PID.
+        let observed = unsafe { libc::waitpid(pid, &mut status, libc::WNOHANG) };
+        let error = std::io::Error::last_os_error();
+        if observed == 0 {
+            // SAFETY: an unreaped direct child still owns this PID and group.
+            unsafe {
+                libc::kill(-pid, libc::SIGKILL);
+                libc::waitpid(pid, &mut status, 0);
+            }
+        }
+        assert_eq!(observed, -1, "session was not reaped before returning");
+        assert_eq!(error.raw_os_error(), Some(libc::ECHILD));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn post_spawn_write_failure_reaps_the_live_session() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("pid");
+        let mut command = session_command(
+            &pid_file,
+            "printf '%s' \"$$\" > \"$1\"; exec 0<&-; exec sleep 60",
+        );
+        let log = tempfile::tempfile().unwrap();
+        let error = run_session(
+            &mut command,
+            &vec![0; 256 * 1024],
+            &log,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap_err();
+        assert_session_reaped(&pid_file);
+        assert_eq!(
+            error.downcast_ref::<std::io::Error>().unwrap().kind(),
+            std::io::ErrorKind::BrokenPipe
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn session_timeout_reuses_owned_group_cleanup() {
+        let root = tempfile::tempdir().unwrap();
+        let pid_file = root.path().join("pid");
+        let mut command = session_command(&pid_file, "printf '%s' \"$$\" > \"$1\"; exec sleep 60");
+        let log = tempfile::tempfile().unwrap();
+        run_session(
+            &mut command,
+            &[],
+            &log,
+            Instant::now() + Duration::from_millis(500),
+        )
+        .unwrap_err();
+        assert_session_reaped(&pid_file);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_session_preserves_its_exit_status() {
+        let root = tempfile::tempdir().unwrap();
+        let mut command = session_command(&root.path().join("unused"), "cat >/dev/null; exit 7");
+        let log = tempfile::tempfile().unwrap();
+        let status = run_session(
+            &mut command,
+            b"request",
+            &log,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert_eq!(status.code(), Some(7));
+    }
 
     #[test]
     fn only_owned_preparation_verify_omits_unused_transfers() {
