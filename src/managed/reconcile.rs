@@ -238,10 +238,15 @@ impl Project {
         )?;
         if let Some(fingerprint) = &fingerprint {
             use rusqlite::OptionalExtension;
+            // Reuse only the project's newest build. Inputs reverted to an earlier
+            // state need a new build, or followers keep the build between them.
             let retained: Option<String> = transaction.query_row(
                 "SELECT b.record_json FROM managed_build_inputs i JOIN managed_builds b ON b.id=i.build_id
                  WHERE i.tenant_id=?1 AND i.project_id=?2 AND i.fingerprint=?3
-                 AND json_extract(b.record_json,'$.state')!='failed'",
+                 AND json_extract(b.record_json,'$.state')!='failed'
+                 AND b.rowid=(SELECT MAX(n.rowid) FROM managed_builds n
+                              WHERE n.tenant_id=?1 AND n.project_id=?2
+                              AND json_extract(n.record_json,'$.state')!='failed')",
                 rusqlite::params![self.source.tenant_id, self.source.project_id, fingerprint],
                 |row| row.get(0),
             ).optional()?;

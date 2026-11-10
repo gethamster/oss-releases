@@ -199,14 +199,23 @@ mod tests {
         std::fs::write(source.join("component.txt"), "changed component").unwrap();
         git(&source, &["add", "."]);
         git(&source, &["commit", "--quiet", "-m", "component change"]);
-        assert_ne!(once(&api, &scope).await.unwrap().unwrap().id, selected.id);
+        let changed = once(&api, &scope).await.unwrap().unwrap();
+        assert_ne!(changed.id, selected.id);
+        git(&source, &["revert", "--no-edit", "HEAD"]);
+        let reverted = once(&api, &scope).await.unwrap().unwrap();
+        assert_ne!(reverted.id, selected.id);
+        assert_ne!(reverted.id, changed.id);
+        std::fs::write(source.join("README.md"), "more documentation").unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "--quiet", "-m", "more documentation"]);
+        assert_eq!(once(&api, &scope).await.unwrap().unwrap().id, reverted.id);
         project.mode = Mode::Disabled;
         project.revision = 2;
         store.configure_project(&project).unwrap();
         assert!(once(&api, &scope).await.unwrap().is_none());
         assert_eq!(
             store.recent_builds("tenant", "project", 20).unwrap().len(),
-            4
+            5
         );
     }
 }
