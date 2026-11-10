@@ -456,12 +456,15 @@ mod tests {
         })).unwrap();
         store.configure_project(&selected).unwrap();
         let source = json!({"schema_version":1,"tenant_id":"tenant","project_id":"project","repository_id":"repo","branch_ref":"refs/heads/main","commit_sha":"a".repeat(40),"tree_sha":"b".repeat(40)});
-        let build: Build = serde_json::from_value(json!({"schema_version":1,"id":"c".repeat(64),"source_id":"d".repeat(64),"source":source,"configuration":{"mode":"publish","revision":1,"repository_id":"repo","branch":"main","recipe":"release.json","recipe_sha256":"e".repeat(64),"platform":"linux/amd64","required_checks":["test"]},"state":"succeeded"})).unwrap();
+        // A newer binary may store fields this one does not know. The record is
+        // inserted as written so those fields reach the reader below.
+        let record = json!({"schema_version":1,"id":"c".repeat(64),"source_id":"d".repeat(64),"source":source,"configuration":{"mode":"publish","revision":1,"repository_id":"repo","branch":"main","recipe":"release.json","recipe_sha256":"e".repeat(64),"platform":"linux/amd64","required_checks":["test"],"added_later":true},"state":"succeeded","added_later":1});
+        let build: Build = serde_json::from_value(record.clone()).unwrap();
         store
             .conn
             .execute(
                 "INSERT INTO managed_builds VALUES(?1,'tenant','project',?2)",
-                params![build.id, serde_json::to_string(&build).unwrap()],
+                params![build.id, record.to_string()],
             )
             .unwrap();
         let config = Config {

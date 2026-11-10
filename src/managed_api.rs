@@ -334,6 +334,9 @@ async fn builds(
     }
     // Finished builds recorded before finished_at existed still have it on the receipt.
     for build in &mut builds {
+        build.state = store
+            .reported_state(&scope.0, &scope.1, build)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if build.finished_at.is_none()
             && matches!(
                 build.state,
@@ -356,10 +359,13 @@ async fn build(
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    let build = store
+    let mut build = store
         .find_build(&tenant, &project, &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
         .ok_or(StatusCode::NOT_FOUND)?;
+    build.state = store
+        .reported_state(&tenant, &project, &build)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let result = store
         .build_result(&tenant, &project, &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
@@ -756,7 +762,39 @@ mod tests {
             .json::<Vec<releases::managed::Build>>()
             .await
             .unwrap();
-        assert_eq!(filtered, vec![queued.clone()]);
+        // The newer commit of the branch is now the one to build; the list and
+        // detail say so, and the stored record stays queued for a later claim.
+        assert_eq!(
+            filtered,
+            vec![releases::managed::Build {
+                state: releases::managed::State::Superseded,
+                ..queued.clone()
+            }]
+        );
+        let pending = client
+            .get(format!("{builds_url}?pending=true"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .error_for_status()
+            .unwrap()
+            .json::<Vec<releases::managed::Build>>()
+            .await
+            .unwrap();
+        assert!(
+            pending
+                .iter()
+                .all(|build| build.id != queued.id
+                    && build.state == releases::managed::State::Queued)
+        );
+        assert_eq!(
+            store
+                .find_build("tenant", "project", &queued.id)
+                .unwrap()
+                .unwrap(),
+            queued
+        );
         assert_eq!(
             client
                 .get(format!("{builds_url}?limit=101"))
@@ -779,6 +817,7 @@ mod tests {
         let detail: serde_json::Value = serde_json::from_str(&detail).unwrap();
         assert_eq!(detail["publications"], serde_json::json!([]));
         assert_eq!(detail["build"]["id"], queued.id);
+        assert_eq!(detail["build"]["state"], "superseded");
         assert!(detail["result"].is_null());
         use sha2::Digest;
         let bytes = b"verified build-only artifact";

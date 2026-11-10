@@ -58,8 +58,9 @@ pub enum Mode {
     Deploy,
 }
 
+/// Stored inside each build record, so unknown fields are tolerated: a binary
+/// one version older must still read records written by a newer one.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Configuration {
     /// Installation-owned dependency job, independent of release settings.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -207,10 +208,15 @@ pub enum State {
     Running,
     Succeeded,
     Failed,
+    /// Reported by the build list and detail responses for a queued build that
+    /// `pending` no longer returns. Derived when read and never stored: the
+    /// record stays `queued`, and reads as `queued` again if it becomes buildable.
+    Superseded,
 }
 
+/// A stored record. Unknown fields are tolerated so that a binary one version
+/// older can still read builds written by a newer one.
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
-#[serde(deny_unknown_fields)]
 pub struct Build {
     pub schema_version: u32,
     pub id: String,
@@ -313,10 +319,7 @@ impl Store {
         for row in rows {
             let (rowid, record) = row?;
             let build: Build = serde_json::from_str(&record)?;
-            if self.accepts_managed_build(&build)?
-                && (build.state == State::Running
-                    || !self.superseded_build(tenant, project, rowid, &build)?)
-            {
+            if self.outstanding_build(tenant, project, rowid, &build)? {
                 builds.push(build);
                 if builds.len() == limit as usize {
                     break;
@@ -324,6 +327,42 @@ impl Store {
             }
         }
         Ok(builds)
+    }
+
+    /// Whether an unfinished build is still work for a controller.
+    fn outstanding_build(
+        &self,
+        tenant: &str,
+        project: &str,
+        rowid: i64,
+        build: &Build,
+    ) -> Result<bool, Box<dyn Error>> {
+        Ok(self.accepts_managed_build(build)?
+            && (build.state == State::Running
+                || !self.superseded_build(tenant, project, rowid, build)?))
+    }
+
+    /// The state the build list and detail responses report: a queued build
+    /// that `pending_builds` no longer returns is `superseded`, not `queued`.
+    pub fn reported_state(
+        &self,
+        tenant: &str,
+        project: &str,
+        build: &Build,
+    ) -> Result<State, Box<dyn Error>> {
+        if build.state != State::Queued {
+            return Ok(build.state.clone());
+        }
+        let rowid: i64 = self.conn.query_row(
+            "SELECT rowid FROM managed_builds WHERE id=?1 AND tenant_id=?2 AND project_id=?3",
+            params![build.id, tenant, project],
+            |row| row.get(0),
+        )?;
+        Ok(if self.outstanding_build(tenant, project, rowid, build)? {
+            State::Queued
+        } else {
+            State::Superseded
+        })
     }
 
     /// Whether a newer build of the same repository branch, still authorized by

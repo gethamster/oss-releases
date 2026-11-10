@@ -877,8 +877,19 @@ fn a_newer_pending_or_successful_build_of_the_branch_supersedes_queued_ones() {
             .map(|build| build.id)
             .collect()
     };
+    let reported = |build: &releases::managed::Build| {
+        let stored = store
+            .find_build("tenant", "project", &build.id)
+            .unwrap()
+            .unwrap();
+        store.reported_state("tenant", "project", &stored).unwrap()
+    };
     // A backlog of queued commits builds only the branch head.
     assert_eq!(pending(), vec![backlog[2].id.clone()]);
+    assert_eq!(
+        backlog.iter().map(reported).collect::<Vec<_>>(),
+        [State::Superseded, State::Superseded, State::Queued]
+    );
     // A build already claimed by a worker stays visible so it can finish.
     store
         .claim_build("tenant", "project", &backlog[0].id, "worker", 1, 60)
@@ -909,6 +920,15 @@ fn a_newer_pending_or_successful_build_of_the_branch_supersedes_queued_ones() {
         pending(),
         vec![backlog[0].id.clone(), backlog[1].id.clone()]
     );
+    assert_eq!(
+        backlog.iter().map(reported).collect::<Vec<_>>(),
+        [State::Running, State::Queued, State::Failed]
+    );
+    // Queued work for settings that are no longer current is superseded too.
+    let mut changed = project;
+    changed.revision = 2;
+    store.configure_project(&changed).unwrap();
+    assert_eq!(reported(&backlog[1]), State::Superseded);
 }
 
 #[test]

@@ -113,6 +113,13 @@ which returns recent builds in reverse submission order. `limit` defaults to
 oldest unfinished builds matching current enabled project settings. Completed
 history and superseded settings are excluded; a separate fenced claim still
 decides whether a controller can execute a returned build.
+Build `state` is `queued`, `running`, `succeeded`, `failed`, or `superseded`.
+The build list and `GET .../builds/{id}` report `superseded` for a queued build
+that `?pending=true` no longer returns: its settings are no longer current, or a
+newer build of the same branch is pending or succeeded. The state is derived
+when read. The stored record stays `queued`, so the build reads as `queued`
+again if every newer build of its branch fails. Clients must accept state
+values they do not know.
 To find builds for an older Source revision, pass `source_commit` with the full
 commit SHA and `environment` with the exact build environment. Pass an empty
 `environment` for the default environment. These filters apply together to
@@ -259,7 +266,10 @@ when the GitHub branch has no eligible merge).
 It records the actual branch commit, tree, recipe digest, configuration revision,
 platform, and required checks. `queued_at` is set when the record is created,
 `started_at` on the first claim, and `finished_at` when the build completes, as
-Unix seconds. Records stored before those fields omit them. Repeated calls reuse the same record; an unmerged
+Unix seconds. Records stored before those fields omit them. Stored build
+records are read with unknown fields ignored, so a binary one version older
+keeps working beside a newer one; request bodies and operator configuration
+still reject unknown fields. Repeated calls reuse the same record; an unmerged
 thread branch is not observed. Reconciliation queues work; the controller and
 worker commands below execute it without access to the legacy promotion API.
 

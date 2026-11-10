@@ -1,4 +1,5 @@
 """Build and verify the release service with a project-local Rust cache."""
+import asyncio
 import json
 from typing import Annotated
 
@@ -29,6 +30,15 @@ class ReleasesBuild:
             .with_env_variable("PATH", "/usr/local/cargo/bin:/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin")
             .with_env_variable("RUSTUP_HOME", "/usr/local/rustup")
             .with_env_variable("RUSTUP_TOOLCHAIN", "1.98.0")
+            # The Ubuntu base has no CARGO_HOME; without it Cargo downloads into
+            # ~/.cargo and never uses the registry and git cache volumes below.
+            .with_env_variable("CARGO_HOME", "/usr/local/cargo")
+        )
+        if platform == "linux/arm64":
+            # Installed before the source is added so the layer stays cached.
+            container = container.with_exec(["rustup", "target", "add", ARM_TARGET])
+        container = (
+            container
             .with_mounted_cache("/usr/local/cargo/registry", dag.cache_volume("releases-cargo-registry"))
             .with_mounted_cache("/usr/local/cargo/git", dag.cache_volume("releases-cargo-git"))
             .with_mounted_cache("/target", dag.cache_volume("releases-cross-arm64" if platform == "linux/arm64" else "releases-target-linux-amd64"))
@@ -39,7 +49,7 @@ class ReleasesBuild:
             .with_workdir("/source")
         )
         if platform == "linux/arm64":
-            container = (container.with_exec(["rustup", "target", "add", ARM_TARGET])
+            container = (container
                          .with_env_variable("CARGO_BUILD_TARGET", ARM_TARGET)
                          .with_env_variable("CARGO_TARGET_AARCH64_UNKNOWN_LINUX_GNU_LINKER", "aarch64-linux-gnu-gcc")
                          .with_env_variable("CC_aarch64_unknown_linux_gnu", "aarch64-linux-gnu-gcc")
@@ -57,10 +67,13 @@ class ReleasesBuild:
         if platform == "linux/arm64":
             # Native ownership compares /proc/PID/exe with the verified application.
             # QEMU reports its own executable, so run that lifecycle test natively.
-            native = await self.container("linux/amd64", source, variables).with_exec(command).stdout()
-            target = await self.container(platform, source, variables).with_exec(
-                command + ["--lib", "--bins", "--test", "atomic_git", "--test", "managed"]
-            ).stdout()
+            # The halves use separate target volumes, so they run concurrently.
+            native, target = await asyncio.gather(
+                self.container("linux/amd64", source, variables).with_exec(command).stdout(),
+                self.container(platform, source, variables).with_exec(
+                    command + ["--lib", "--bins", "--test", "atomic_git", "--test", "managed"]
+                ).stdout(),
+            )
             return native + target
         return await self.container(platform, source, variables).with_exec(command).stdout()
 
