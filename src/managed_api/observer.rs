@@ -25,6 +25,9 @@ pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> 
             store
                 .retire_superseded_builds(&scope.tenant_id, &scope.project_id, &spool)
                 .map_err(|_| ())?;
+            store
+                .prune_unreceipted_artifacts(&scope.tenant_id, &scope.project_id, &spool)
+                .map_err(|_| ())?;
         }
         let Some(project) = store
             .managed_project(&scope.tenant_id, &scope.project_id)

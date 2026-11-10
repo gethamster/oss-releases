@@ -102,6 +102,49 @@ impl ArtifactStore {
         Ok(path)
     }
 
+    pub(super) fn prune_unrooted(
+        &self,
+        tenant: &str,
+        project: &str,
+        roots: &std::collections::BTreeSet<String>,
+    ) -> Result<u64, Box<dyn Error>> {
+        if tenant.is_empty() || project.is_empty() {
+            return Err("invalid artifact identity or size".into());
+        }
+        let scope = hex::encode(Sha256::digest(serde_json::to_vec(&(tenant, project))?));
+        let directory = self.root.join(scope);
+        match fs::symlink_metadata(&directory) {
+            Ok(metadata) if metadata.is_dir() && !metadata.file_type().is_symlink() => {}
+            Ok(_) => return Ok(0),
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+            Err(error) => return Err(error.into()),
+        }
+        let mut reclaimed = 0u64;
+        for entry in fs::read_dir(&directory)? {
+            let entry = entry?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else { continue };
+            if name.len() != 64
+                || !name
+                    .bytes()
+                    .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+                || roots.contains(name)
+            {
+                continue;
+            }
+            let path = entry.path();
+            let metadata = fs::symlink_metadata(&path)?;
+            if !metadata.is_file() || metadata.file_type().is_symlink() {
+                continue;
+            }
+            fs::remove_file(&path)?;
+            reclaimed = reclaimed
+                .checked_add(metadata.len())
+                .ok_or("reclaimed size overflow")?;
+        }
+        Ok(reclaimed)
+    }
+
     /// Remove only an optional cache whose references the Store has retired.
     pub(super) fn remove_cache_artifact(
         &self,

@@ -16,6 +16,34 @@ use std::error::Error;
 pub const RETAINED_SUCCESSFUL_BUILDS: usize = 5;
 
 impl Store {
+    /// Reclaim only unreceipted canonical objects in a fully settled scope.
+    /// Busy or no-result scopes can starve collection forever; expiry is not abandonment.
+    pub fn prune_unreceipted_artifacts(
+        &self,
+        tenant: &str,
+        project: &str,
+        spool: &super::ArtifactStore,
+    ) -> Result<u64, Box<dyn Error>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let known: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_projects WHERE tenant_id=?1 AND project_id=?2)
+             OR EXISTS(SELECT 1 FROM managed_preparations WHERE tenant_id=?1 AND project_id=?2)
+             OR EXISTS(SELECT 1 FROM managed_builds b
+                JOIN managed_preparation_sources s ON s.build_id=b.id
+                JOIN managed_build_results r ON r.build_id=b.id
+                WHERE b.tenant_id=?1 AND b.project_id=?2)",
+            params![tenant, project],
+            |row| row.get(0),
+        )?;
+        if !known || !scope_settled(&tx, tenant, project)? {
+            return Ok(0);
+        }
+        let roots = semantic_roots(&tx, tenant, project)?;
+        let reclaimed = spool.prune_unrooted(tenant, project, &roots)?;
+        tx.commit()?;
+        Ok(reclaimed)
+    }
+
     /// Retire superseded successful builds of one project and delete the
     /// artifact bytes that no retained build of that project still names.
     /// Safe while the project is busy: running builds only read older outputs
@@ -248,4 +276,186 @@ fn unreferenced_artifacts(
             !retained.contains(&artifact.sha256) && seen.insert(artifact.sha256.clone())
         })
         .collect())
+}
+
+/// Stored rows, not queue eligibility or lease expiry, establish quiescence.
+pub(super) fn scope_settled(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+) -> Result<bool, Box<dyn Error>> {
+    let blocked: bool = tx.query_row(
+        "SELECT EXISTS(SELECT 1 FROM managed_builds b WHERE b.tenant_id=?1 AND b.project_id=?2
+         AND (NOT EXISTS(SELECT 1 FROM managed_build_results r WHERE r.build_id=b.id)
+         OR EXISTS(SELECT 1 FROM managed_build_leases l WHERE l.build_id=b.id)))
+         OR EXISTS(SELECT 1 FROM managed_action_leases l JOIN managed_actions a ON a.id=l.action_id
+         WHERE a.tenant_id=?1 AND a.project_id=?2)",
+        params![tenant, project],
+        |row| row.get(0),
+    )?;
+    if blocked {
+        return Ok(false);
+    }
+    let mut builds = tx.prepare(
+        "SELECT b.record_json,r.record_json FROM managed_builds b JOIN managed_build_results r ON r.build_id=b.id
+         WHERE b.tenant_id=?1 AND b.project_id=?2",
+    )?;
+    for row in builds.query_map(params![tenant, project], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, String>(1)?))
+    })? {
+        let (build, receipt) = row?;
+        let build: Build = serde_json::from_str(&build)?;
+        let receipt: Receipt = serde_json::from_str(&receipt)?;
+        if !matches!(
+            (&build.state, &receipt.outcome),
+            (State::Succeeded, Outcome::Succeeded { .. }) | (State::Failed, Outcome::Failed { .. })
+        ) {
+            return Ok(false);
+        }
+    }
+    let mut actions = tx.prepare(
+        "SELECT a.id,a.record_json,t.record_json FROM managed_actions a
+         LEFT JOIN managed_action_attempts t ON t.action_id=a.id
+         AND t.attempt=json_extract(a.record_json,'$.attempt')
+         WHERE a.tenant_id=?1 AND a.project_id=?2",
+    )?;
+    for row in actions.query_map(params![tenant, project], |row| {
+        Ok((
+            row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
+            row.get::<_, Option<String>>(2)?,
+        ))
+    })? {
+        let (id, json, attempt) = row?;
+        let action: Action = serde_json::from_str(&json)?;
+        let Some(attempt) = attempt else {
+            return Ok(false);
+        };
+        let attempt: Action = serde_json::from_str(&attempt)?;
+        if action.id != id
+            || action.attempt == 0
+            || !matches!(action.state, ActionState::Succeeded | ActionState::Failed)
+            || action != attempt
+        {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Conservatively root all immutable receipt and action history, including retired outputs.
+pub(super) fn semantic_roots(
+    tx: &Transaction<'_>,
+    tenant: &str,
+    project: &str,
+) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    let mut roots = BTreeSet::new();
+    let mut receipts = tx.prepare(
+        "SELECT r.record_json FROM managed_builds b JOIN managed_build_results r ON r.build_id=b.id
+         WHERE b.tenant_id=?1 AND b.project_id=?2",
+    )?;
+    for row in receipts.query_map(params![tenant, project], |row| row.get::<_, String>(0))? {
+        let receipt: Receipt = serde_json::from_str(&row?)?;
+        roots.extend(receipt.logs.into_iter().map(|artifact| artifact.sha256));
+        if let Outcome::Succeeded { artifacts, .. } = receipt.outcome {
+            roots.extend(artifacts.into_iter().map(|artifact| artifact.sha256));
+        }
+    }
+    let mut builds = tx.prepare("SELECT record_json FROM managed_builds WHERE tenant_id=?1")?;
+    for row in builds.query_map([tenant], |row| row.get::<_, String>(0))? {
+        let build: Build = serde_json::from_str(&row?)?;
+        for input in build.configuration.artifact_inputs.into_values() {
+            if input.project_id == project {
+                roots.extend(input.artifacts.into_iter().map(|artifact| artifact.sha256));
+            }
+        }
+    }
+    let mut projects = tx.prepare("SELECT record_json FROM managed_projects WHERE tenant_id=?1")?;
+    for row in projects.query_map([tenant], |row| row.get::<_, String>(0))? {
+        let owner: Project = serde_json::from_str(&row?)?;
+        for input in owner.artifact_inputs.into_values() {
+            if input.project_id == project {
+                roots.extend(input.artifacts.into_iter().map(|artifact| artifact.sha256));
+            }
+        }
+    }
+    let mut actions = tx.prepare(
+        "SELECT record_json FROM managed_actions WHERE tenant_id=?1 AND project_id=?2
+         UNION ALL SELECT t.record_json FROM managed_action_attempts t JOIN managed_actions a ON a.id=t.action_id
+         WHERE a.tenant_id=?1 AND a.project_id=?2",
+    )?;
+    for row in actions.query_map(params![tenant, project], |row| row.get::<_, String>(0))? {
+        let action: Action = serde_json::from_str(&row?)?;
+        roots.extend(action.logs.into_iter().map(|artifact| artifact.sha256));
+        roots.extend(action.artifacts.into_iter().map(|artifact| artifact.sha256));
+    }
+    if roots.iter().any(|digest| {
+        digest.len() != 64
+            || !digest
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+    }) {
+        return Err("malformed artifact root digest".into());
+    }
+    Ok(roots)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::managed::{Artifact, ArtifactStore};
+    use sha2::{Digest, Sha256};
+
+    fn project() -> Project {
+        serde_json::from_value(serde_json::json!({
+            "source": {"provider":"our_git","tenant_id":"tenant","project_id":"project",
+                "repository_id":"repo","remote":"/unused","branch":"main"},
+            "mode":"build_only","revision":1,"recipe":"ci/dagger.json",
+            "platform":"linux/amd64","required_checks":[]
+        }))
+        .unwrap()
+    }
+
+    fn artifact(bytes: &[u8]) -> Artifact {
+        Artifact {
+            name: "output".into(),
+            sha256: hex::encode(Sha256::digest(bytes)),
+            size: bytes.len() as u64,
+        }
+    }
+
+    #[test]
+    fn writer_transaction_blocks_collection_until_release() {
+        let root = tempfile::tempdir().unwrap();
+        let database = root.path().join("release.db");
+        let writer = Store::open(&database).unwrap();
+        writer.configure_project(&project()).unwrap();
+        let spool = ArtifactStore::open(root.path().join("artifacts"), 4096).unwrap();
+        let bytes = b"guarded orphan";
+        let output = artifact(bytes);
+        let path = spool
+            .retain("tenant", "project", &output, &bytes[..])
+            .unwrap();
+        let collector = Store::open(&database).unwrap();
+        collector
+            .conn
+            .busy_timeout(std::time::Duration::ZERO)
+            .unwrap();
+        let tx = Transaction::new_unchecked(&writer.conn, TransactionBehavior::Immediate).unwrap();
+        let blocked = collector
+            .prune_unreceipted_artifacts("tenant", "project", &spool)
+            .unwrap_err();
+        assert!(matches!(blocked.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(error, _))
+                if error.code == rusqlite::ErrorCode::DatabaseBusy));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        tx.commit().unwrap();
+        assert_eq!(
+            collector
+                .prune_unreceipted_artifacts("tenant", "project", &spool)
+                .unwrap(),
+            output.size
+        );
+        assert!(!path.exists());
+    }
 }

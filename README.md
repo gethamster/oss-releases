@@ -426,6 +426,29 @@ New references and downloads of retired caches are refused. The observer retries
 retirement after interruptions. System authorizes thread restoration against its
 current source binding before accessing these private service endpoints.
 
+The observer also collects unreceipted canonical artifacts, but only in a known,
+fully settled project scope. Known means a configured project, a current
+preparation binding, or a historical preparation build with its source and result.
+Unknown scopes remain untouched. Every build must have a terminal receipt, no
+build or action lease can remain, and each current action must match its terminal
+stored attempt. Expiry, revocation, or supersession alone does not permit deletion.
+Missing or malformed evidence prevents the scan. Unfinished history can block
+this collection indefinitely.
+
+This scan preserves every receipt output and log, including retired outputs,
+historical and current Build/Project artifact inputs, and every action attempt's
+outputs and logs. Receipt-backed readers need no extra guard. Only unrooted
+canonical regular files in the service-owned tenant/project spool qualify.
+Temporary files, foreign scopes, noncanonical entries, directories, and symlinks
+remain untouched. One SQLite IMMEDIATE transaction covers ownership, settlement,
+the root snapshot, and every unlink. Admission and root writes use the same
+authoritative database. This assumes a service-owned spool, not arbitrary writers
+or another database sharing its files. Interrupted scans retry through the observer.
+
+This collector does not change ordinary receipt-owned retirement or repair its
+separate commit-to-unlink same-digest reuse race. Removed path bytes do not prove
+physical disk reclamation.
+
 ### Managed artifact publication
 
 Publish a completed managed build separately from execution:
