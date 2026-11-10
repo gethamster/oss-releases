@@ -372,6 +372,17 @@ async fn build(
     let result = store
         .build_result(&tenant, &project, &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Report the same build record as the list: older finished builds take
+    // finished_at from their receipt.
+    if build.finished_at.is_none()
+        && matches!(
+            build.state,
+            releases::managed::State::Succeeded | releases::managed::State::Failed
+        )
+        && let Some(receipt) = &result
+    {
+        build.finished_at = Some(receipt.completed_at);
+    }
     let publications = store
         .build_publications(&tenant, &project, &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
