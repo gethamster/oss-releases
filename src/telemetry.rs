@@ -58,7 +58,25 @@ fn exporter() -> Option<mpsc::Sender<Export>> {
                             .json(&export.body)
                             .send()
                             .await;
-                        let accepted = result.is_ok_and(|response| response.status().is_success());
+                        let accepted = match result {
+                            Ok(response) if response.status().is_success() => {
+                                response.json::<Value>().await.is_ok_and(|body| {
+                                    body.is_object()
+                                        && body
+                                            .pointer("/partialSuccess/rejectedSpans")
+                                            .or_else(|| {
+                                                body.pointer("/partial_success/rejected_spans")
+                                            })
+                                            .is_none_or(|rejected| {
+                                                rejected
+                                                    .as_u64()
+                                                    .or_else(|| rejected.as_str()?.parse().ok())
+                                                    == Some(0)
+                                            })
+                                })
+                            }
+                            _ => false,
+                        };
                         if !accepted {
                             eprintln!("Releases telemetry export unavailable");
                         }
