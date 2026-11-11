@@ -292,6 +292,14 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         build_id TEXT NOT NULL REFERENCES managed_builds(id),
         PRIMARY KEY(tenant_id,project_id,fingerprint)
     );
+    CREATE TABLE IF NOT EXISTS managed_deployment_targets (
+        tenant_id TEXT NOT NULL,
+        project_id TEXT NOT NULL,
+        revision INTEGER NOT NULL,
+        observation TEXT NOT NULL,
+        build_id TEXT REFERENCES managed_builds(id),
+        PRIMARY KEY(tenant_id,project_id)
+    );
     CREATE TABLE IF NOT EXISTS managed_build_leases (
         build_id TEXT PRIMARY KEY REFERENCES managed_builds(id),
         worker TEXT NOT NULL,
