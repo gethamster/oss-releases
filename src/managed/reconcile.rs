@@ -179,6 +179,11 @@ impl Project {
         if self.mode == Mode::Disabled {
             return Ok(None);
         }
+        let observation = if self.mode == Mode::Deploy {
+            Some(store.begin_deployment_observation(self)?)
+        } else {
+            None
+        };
         let snapshot = self.source.observe()?;
         if !self.source.permits_revision(store, &snapshot.revision)? {
             return Ok(None);
@@ -236,6 +241,11 @@ impl Project {
             &store.conn,
             rusqlite::TransactionBehavior::Immediate,
         )?;
+        if let Some(observation) = &observation
+            && !store.deployment_observation_current(self, observation)?
+        {
+            return Ok(None);
+        }
         if let Some(fingerprint) = &fingerprint {
             use rusqlite::OptionalExtension;
             // Reuse only the project's newest build. Inputs reverted to an earlier
@@ -251,7 +261,10 @@ impl Project {
                 |row| row.get(0),
             ).optional()?;
             if let Some(retained) = retained {
-                let build = serde_json::from_str(&retained)?;
+                let build: Build = serde_json::from_str(&retained)?;
+                if let Some(observation) = &observation {
+                    store.select_deployment_build(self, observation, &build.id)?;
+                }
                 transaction.commit()?;
                 return Ok(Some(build));
             }
@@ -269,7 +282,121 @@ impl Project {
                 rusqlite::params![self.source.tenant_id,self.source.project_id,fingerprint,build.id],
             )?;
         }
+        if let Some(observation) = &observation {
+            store.select_deployment_build(self, observation, &build.id)?;
+        }
         transaction.commit()?;
         Ok(Some(build))
+    }
+}
+
+impl Store {
+    fn begin_deployment_observation(&self, project: &Project) -> Result<String, Box<dyn Error>> {
+        let observation = uuid::Uuid::new_v4().to_string();
+        let source = &project.source;
+        // Fence before network I/O. A slower observation cannot replace the
+        // selection made by a later reconciliation or configuration revision.
+        let changed = self.conn.execute(
+            "INSERT INTO managed_deployment_targets(tenant_id,project_id,revision,observation,build_id)
+             SELECT tenant_id,project_id,revision,?4,NULL FROM managed_projects
+             WHERE tenant_id=?1 AND project_id=?2 AND revision=?3
+             ON CONFLICT(tenant_id,project_id) DO UPDATE SET
+             build_id=CASE WHEN managed_deployment_targets.revision=excluded.revision
+                           THEN managed_deployment_targets.build_id END,
+             revision=excluded.revision,observation=excluded.observation",
+            rusqlite::params![source.tenant_id, source.project_id, project.revision, observation],
+        )?;
+        if changed != 1 {
+            return Err("project configuration changed before source observation".into());
+        }
+        Ok(observation)
+    }
+
+    fn deployment_observation_current(
+        &self,
+        project: &Project,
+        observation: &str,
+    ) -> Result<bool, Box<dyn Error>> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_deployment_targets t
+             JOIN managed_projects p USING(tenant_id,project_id)
+             WHERE t.tenant_id=?1 AND t.project_id=?2 AND t.revision=?3
+             AND p.revision=t.revision AND t.observation=?4)",
+            rusqlite::params![
+                project.source.tenant_id,
+                project.source.project_id,
+                project.revision,
+                observation
+            ],
+            |row| row.get(0),
+        )?)
+    }
+
+    fn select_deployment_build(
+        &self,
+        project: &Project,
+        observation: &str,
+        build: &str,
+    ) -> Result<(), Box<dyn Error>> {
+        self.conn.execute(
+            "UPDATE managed_deployment_targets SET build_id=?5
+             WHERE tenant_id=?1 AND project_id=?2 AND revision=?3 AND observation=?4",
+            rusqlite::params![
+                project.source.tenant_id,
+                project.source.project_id,
+                project.revision,
+                observation,
+                build
+            ],
+        )?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn newer_observation_and_configuration_fence_stale_selection() {
+        let store = Store::open(":memory:").unwrap();
+        let mut project: Project = serde_json::from_value(serde_json::json!({
+            "source": {"provider":"our_git","tenant_id":"tenant","project_id":"project",
+                "repository_id":"repo","remote":"/unused","branch":"main"},
+            "mode":"deploy","revision":1,"recipe":"recipe.json","platform":"linux/amd64",
+            "required_checks":[],"publication":{},"deployment":{}
+        }))
+        .unwrap();
+        store.configure_project(&project).unwrap();
+        let first = store.begin_deployment_observation(&project).unwrap();
+        let second = store.begin_deployment_observation(&project).unwrap();
+        assert!(
+            !store
+                .deployment_observation_current(&project, &first)
+                .unwrap()
+        );
+        assert!(
+            store
+                .deployment_observation_current(&project, &second)
+                .unwrap()
+        );
+        project.revision = 2;
+        store.configure_project(&project).unwrap();
+        assert!(
+            !store
+                .deployment_observation_current(&project, &second)
+                .unwrap()
+        );
+        let previous = Project {
+            revision: 1,
+            ..project.clone()
+        };
+        assert!(store.begin_deployment_observation(&previous).is_err());
+        let current = store.begin_deployment_observation(&project).unwrap();
+        assert!(
+            store
+                .deployment_observation_current(&project, &current)
+                .unwrap()
+        );
     }
 }

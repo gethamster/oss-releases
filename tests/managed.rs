@@ -1011,6 +1011,14 @@ fn post_build_steps_keep_identity_fence_retries_and_gate_deployment() {
     let build = store
         .enqueue_build("tenant", "project", &source_id, config)
         .unwrap();
+    // This fixture supplies the selection normally recorded by Project::reconcile.
+    rusqlite::Connection::open(&path)
+        .unwrap()
+        .execute(
+            "INSERT INTO managed_deployment_targets(tenant_id,project_id,revision,observation,build_id) VALUES('tenant','project',1,'fixture',?1)",
+            [&build.id],
+        )
+        .unwrap();
     assert!(
         store
             .pending_actions("tenant", "project", 10)

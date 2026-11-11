@@ -132,6 +132,19 @@ impl Store {
         };
         Ok(ready.then_some(build))
     }
+    fn deployment_selected(&self, build: &Build) -> Result<bool, Box<dyn Error>> {
+        Ok(self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_deployment_targets
+             WHERE tenant_id=?1 AND project_id=?2 AND revision=?3 AND build_id=?4)",
+            params![
+                build.source.tenant_id,
+                build.source.project_id,
+                build.configuration.revision,
+                build.id
+            ],
+            |row| row.get(0),
+        )?)
+    }
     /// Queued or running post-build steps for the project's current revision,
     /// creating any that became eligible. Controllers poll this continuously, so
     /// a poll that finds every eligible action already stored reads under a
@@ -216,6 +229,9 @@ impl Store {
                 if self.action_eligible(tenant, project, &action)?.is_none() {
                     continue;
                 }
+                if phase == Phase::Deployment && !self.deployment_selected(&build)? {
+                    continue;
+                }
                 let current = if insert {
                     let inserted = self.conn.execute("INSERT INTO managed_actions(id,tenant_id,project_id,record_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",params![action.id,tenant,project,serde_json::to_string(&action)?])?;
                     if inserted == 1 {
@@ -261,6 +277,18 @@ impl Store {
         if action.state == ActionState::Succeeded {
             return Ok(None);
         }
+        if action.phase == Phase::Deployment
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM managed_action_leases l
+                 JOIN managed_actions a ON a.id=l.action_id
+                 WHERE a.tenant_id=?1 AND a.project_id=?2 AND a.id!=?3
+                 AND json_extract(a.record_json,'$.phase')='deployment' AND l.expires_at>?4)",
+                params![tenant, project, id, now],
+                |row| row.get::<_, bool>(0),
+            )?
+        {
+            return Ok(None);
+        }
         let prior: Option<(String, String, i64)> = tx
             .query_row(
                 "SELECT worker,token,expires_at FROM managed_action_leases WHERE action_id=?1",
@@ -277,6 +305,11 @@ impl Store {
                 token,
                 expires_at,
             }));
+        }
+        // A live deployment must settle under its existing lease even after
+        // source advances. Only a new lease requires the selected build.
+        if action.phase == Phase::Deployment && !self.deployment_selected(&build)? {
+            return Ok(None);
         }
         if action.state != ActionState::Running {
             action.attempt = action
@@ -332,12 +365,14 @@ impl Store {
         now: i64,
         seconds: i64,
     ) -> Result<(), Box<dyn Error>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         if !(1..=3600).contains(&seconds)
             || !self.has_live_action_claim(tenant, project, id, token, now)?
         {
             return Err("action lease is not active".into());
         }
         self.conn.execute("UPDATE managed_action_leases SET expires_at=MAX(expires_at,?3) WHERE action_id=?1 AND token=?2",params![id,token,now.checked_add(seconds).ok_or("action lease overflow")?])?;
+        tx.commit()?;
         Ok(())
     }
     pub fn complete_action(
