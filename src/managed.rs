@@ -281,6 +281,10 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         tenant_id, project_id, json_extract(record_json,'$.source.commit_sha'),
         coalesce(json_extract(record_json,'$.configuration.environment'),'')
     );
+    CREATE INDEX IF NOT EXISTS managed_builds_revision_state ON managed_builds(
+        tenant_id, project_id, json_extract(record_json,'$.configuration.revision'),
+        json_extract(record_json,'$.state')
+    );
     CREATE TABLE IF NOT EXISTS managed_build_inputs (
         tenant_id TEXT NOT NULL,
         project_id TEXT NOT NULL,
@@ -304,6 +308,9 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         tenant_id TEXT NOT NULL,
         project_id TEXT NOT NULL,
         record_json TEXT NOT NULL
+    );
+    CREATE INDEX IF NOT EXISTS managed_publications_build ON managed_publications(
+        tenant_id, project_id, json_extract(record_json,'$.build_id')
     );",
     )?;
     Ok(())

@@ -19,8 +19,20 @@ pub(super) struct RenewInput {
 fn duration() -> u32 {
     3600
 }
-fn internal(_: impl std::fmt::Display) -> StatusCode {
-    StatusCode::INTERNAL_SERVER_ERROR
+/// Maps a store or task failure to 500 and logs it once with its route. Errors
+/// here come from SQLite, the filesystem, or record decoding; the text is
+/// bounded and never includes request headers or claim tokens.
+fn internal<E: std::fmt::Display>(route: &'static str) -> impl FnOnce(E) -> StatusCode {
+    move |error| {
+        let message: String = error
+            .to_string()
+            .chars()
+            .filter(|c| !c.is_control())
+            .take(300)
+            .collect();
+        eprintln!("Releases {route} failed: {message}");
+        StatusCode::INTERNAL_SERVER_ERROR
+    }
 }
 fn token(headers: &HeaderMap) -> Result<String, StatusCode> {
     headers
@@ -38,13 +50,13 @@ pub(super) async fn pending(
     api.authorize(&headers, &(tenant.clone(), project.clone()))?;
     tokio::task::spawn_blocking(move || {
         Store::open(api.database)
-            .map_err(internal)?
+            .map_err(internal("actions.pending"))?
             .pending_actions(&tenant, &project, 1)
             .map(Json)
-            .map_err(internal)
+            .map_err(internal("actions.pending"))
     })
     .await
-    .map_err(internal)?
+    .map_err(internal("actions.pending"))?
 }
 pub(super) async fn detail(
     State(api): State<Api>,
@@ -52,14 +64,14 @@ pub(super) async fn detail(
     Path((tenant, project, id)): Path<(String, String, String)>,
 ) -> Result<Json<serde_json::Value>, StatusCode> {
     api.authorize(&headers, &(tenant.clone(), project.clone()))?;
-    let store = Store::open(api.database).map_err(internal)?;
+    let store = Store::open(api.database).map_err(internal("actions.detail"))?;
     let action = store
         .find_action(&tenant, &project, &id)
-        .map_err(internal)?
+        .map_err(internal("actions.detail"))?
         .ok_or(StatusCode::NOT_FOUND)?;
     let build = store
         .find_build(&tenant, &project, &action.build_id)
-        .map_err(internal)?
+        .map_err(internal("actions.detail"))?
         .ok_or(StatusCode::NOT_FOUND)?;
     Ok(Json(serde_json::json!({"action":action,"build":build})))
 }
@@ -78,7 +90,7 @@ pub(super) async fn claim(
     }
     let result = tokio::task::spawn_blocking(move || {
         Store::open(api.database)
-            .map_err(internal)?
+            .map_err(internal("actions.claim"))?
             .claim_action(
                 &tenant,
                 &project,
@@ -87,10 +99,10 @@ pub(super) async fn claim(
                 chrono::Utc::now().timestamp(),
                 input.lease_seconds.into(),
             )
-            .map_err(internal)
+            .map_err(internal("actions.claim"))
     })
     .await
-    .map_err(internal)??;
+    .map_err(internal("actions.claim"))??;
     Ok(([("cache-control", "no-store")], Json(result)))
 }
 pub(super) async fn renew(
@@ -101,7 +113,7 @@ pub(super) async fn renew(
 ) -> Result<StatusCode, StatusCode> {
     api.authorize(&headers, &(tenant.clone(), project.clone()))?;
     Store::open(api.database)
-        .map_err(internal)?
+        .map_err(internal("actions.renew"))?
         .renew_action(
             &tenant,
             &project,
@@ -121,7 +133,7 @@ pub(super) async fn secrets(
     api.authorize(&headers, &(tenant.clone(), project.clone()))?;
     let token = token(&headers)?;
     let values = tokio::task::spawn_blocking(move || {
-        let store = Store::open(api.database).map_err(internal)?;
+        let store = Store::open(api.database).map_err(internal("actions.secrets"))?;
         if !store
             .has_live_action_claim(
                 &tenant,
@@ -130,17 +142,17 @@ pub(super) async fn secrets(
                 &token,
                 chrono::Utc::now().timestamp(),
             )
-            .map_err(internal)?
+            .map_err(internal("actions.secrets"))?
         {
             return Err(StatusCode::FORBIDDEN);
         }
         let action = store
             .find_action(&tenant, &project, &id)
-            .map_err(internal)?
+            .map_err(internal("actions.secrets"))?
             .ok_or(StatusCode::NOT_FOUND)?;
         let build = store
             .find_build(&tenant, &project, &action.build_id)
-            .map_err(internal)?
+            .map_err(internal("actions.secrets"))?
             .ok_or(StatusCode::NOT_FOUND)?;
         let bindings = action.phase.bindings(&build).ok_or(StatusCode::FORBIDDEN)?;
         if bindings.secrets.is_empty() {
@@ -150,7 +162,7 @@ pub(super) async fn secrets(
         super::secrets::request(&build, &api.token, Some(&action))
     })
     .await
-    .map_err(internal)??;
+    .map_err(internal("actions.secrets"))??;
     Ok(([("cache-control", "no-store")], Json(values)))
 }
 pub(super) async fn upload(
@@ -161,7 +173,7 @@ pub(super) async fn upload(
 ) -> Result<StatusCode, StatusCode> {
     api.authorize(&headers, &(tenant.clone(), project.clone()))?;
     let token = token(&headers)?;
-    let store = Store::open(api.database).map_err(internal)?;
+    let store = Store::open(api.database).map_err(internal("actions.upload"))?;
     if !store
         .has_live_action_claim(
             &tenant,
@@ -170,7 +182,7 @@ pub(super) async fn upload(
             &token,
             chrono::Utc::now().timestamp(),
         )
-        .map_err(internal)?
+        .map_err(internal("actions.upload"))?
     {
         return Err(StatusCode::FORBIDDEN);
     }
@@ -178,7 +190,7 @@ pub(super) async fn upload(
         api.artifact_spool.ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
         256 * 1024 * 1024,
     )
-    .map_err(internal)?;
+    .map_err(internal("actions.upload"))?;
     let artifact = Artifact {
         name: "action.log".into(),
         sha256: digest,
@@ -197,12 +209,12 @@ pub(super) async fn complete(
 ) -> Result<Json<Action>, StatusCode> {
     api.authorize(&headers, &(tenant.clone(), project.clone()))?;
     let token = token(&headers)?;
-    let store = Store::open(api.database).map_err(internal)?;
+    let store = Store::open(api.database).map_err(internal("actions.complete"))?;
     let spool = ArtifactStore::open(
         api.artifact_spool.ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
         256 * 1024 * 1024,
     )
-    .map_err(internal)?;
+    .map_err(internal("actions.complete"))?;
     for log in &result.logs {
         spool
             .verify(&tenant, &project, log)

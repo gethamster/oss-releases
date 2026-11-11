@@ -132,6 +132,12 @@ impl Store {
         };
         Ok(ready.then_some(build))
     }
+    /// Queued or running post-build steps for the project's current revision,
+    /// creating any that became eligible. Controllers poll this continuously, so
+    /// a poll that finds every eligible action already stored reads under a
+    /// deferred transaction and never takes the write lock. Only a poll that
+    /// must insert reruns the scan under an immediate transaction, where the
+    /// fresh read and `ON CONFLICT DO NOTHING` keep each action created once.
     pub fn pending_actions(
         &self,
         tenant: &str,
@@ -141,20 +147,42 @@ impl Store {
         if !(1..=100).contains(&limit) {
             return Err("invalid action page limit".into());
         }
+        if !self.conn.is_autocommit() {
+            return Ok(self
+                .scan_actions(tenant, project, limit, true)?
+                .unwrap_or_default());
+        }
+        {
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Deferred)?;
+            if let Some(result) = self.scan_actions(tenant, project, limit, false)? {
+                tx.commit()?;
+                return Ok(result);
+            }
+            // Release the read snapshot before asking for the write lock: WAL
+            // cannot upgrade a stale snapshot and would fail without waiting.
+            tx.rollback()?;
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let result = self
+            .scan_actions(tenant, project, limit, true)?
+            .unwrap_or_default();
+        tx.commit()?;
+        Ok(result)
+    }
+    /// Returns `None` when `insert` is false and an eligible action is missing.
+    fn scan_actions(
+        &self,
+        tenant: &str,
+        project: &str,
+        limit: u32,
+        insert: bool,
+    ) -> Result<Option<Vec<Action>>, Box<dyn Error>> {
         let Some(config) = self.managed_project(tenant, project)? else {
-            return Ok(vec![]);
+            return Ok(Some(vec![]));
         };
         if !matches!(config.mode, Mode::Publish | Mode::Deploy) {
-            return Ok(vec![]);
+            return Ok(Some(vec![]));
         }
-        let tx = if self.conn.is_autocommit() {
-            Some(Transaction::new_unchecked(
-                &self.conn,
-                TransactionBehavior::Immediate,
-            )?)
-        } else {
-            None
-        };
         let mut query=self.conn.prepare("SELECT record_json FROM managed_builds WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.state')='succeeded' AND json_extract(record_json,'$.configuration.revision')=?3 ORDER BY rowid")?;
         let builds = query
             .query_map(params![tenant, project, config.revision], |row| {
@@ -188,28 +216,28 @@ impl Store {
                 if self.action_eligible(tenant, project, &action)?.is_none() {
                     continue;
                 }
-                let inserted = self.conn.execute("INSERT INTO managed_actions(id,tenant_id,project_id,record_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",params![action.id,tenant,project,serde_json::to_string(&action)?])?;
-                if inserted == 1 {
-                    crate::telemetry::managed::queued(&self.conn, &build, phase.name());
-                }
-                let current = self
-                    .find_action(tenant, project, &action.id)?
-                    .ok_or("action disappeared")?;
+                let current = if insert {
+                    let inserted = self.conn.execute("INSERT INTO managed_actions(id,tenant_id,project_id,record_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",params![action.id,tenant,project,serde_json::to_string(&action)?])?;
+                    if inserted == 1 {
+                        crate::telemetry::managed::queued(&self.conn, &build, phase.name());
+                    }
+                    self.find_action(tenant, project, &action.id)?
+                        .ok_or("action disappeared")?
+                } else {
+                    match self.find_action(tenant, project, &action.id)? {
+                        Some(current) => current,
+                        None => return Ok(None),
+                    }
+                };
                 if current.state != ActionState::Succeeded {
                     result.push(current);
                 }
                 if result.len() >= limit as usize {
-                    if let Some(tx) = tx {
-                        tx.commit()?;
-                    }
-                    return Ok(result);
+                    return Ok(Some(result));
                 }
             }
         }
-        if let Some(tx) = tx {
-            tx.commit()?;
-        }
-        Ok(result)
+        Ok(Some(result))
     }
     pub fn claim_action(
         &self,

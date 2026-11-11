@@ -1241,3 +1241,113 @@ fn artifact_inputs_require_success_exact_bytes_and_the_same_tenant() {
     inputs.get_mut("component").unwrap().artifacts[0].size += 1;
     assert!(store.validate_artifact_inputs("tenant", &inputs).is_err());
 }
+
+#[test]
+fn concurrent_action_polls_create_each_action_once_and_idle_polls_skip_the_write_lock() {
+    use releases::managed::{Bindings, Phase, Project};
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("actions.db");
+    let store = Store::open(&path).unwrap();
+    let mut config = configuration();
+    config.mode = Mode::Publish;
+    config.publication = Some(Bindings::default());
+    let project:Project=serde_json::from_value(serde_json::json!({"source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":"/unused","branch":"main"},"mode":"publish","revision":1,"recipe":config.recipe,"platform":config.platform,"required_checks":config.required_checks,"publication":{}})).unwrap();
+    store.configure_project(&project).unwrap();
+    let source_id = store.record_source(&source()).unwrap();
+    let build = store
+        .enqueue_build("tenant", "project", &source_id, config)
+        .unwrap();
+    let claim = store
+        .claim_build("tenant", "project", &build.id, "builder", 1, 60)
+        .unwrap()
+        .unwrap();
+    store
+        .finish_build(
+            "tenant",
+            "project",
+            &build.id,
+            &claim.token,
+            2,
+            Outcome::Succeeded {
+                checks: vec![Check {
+                    name: "test".into(),
+                    passed: true,
+                    evidence_sha256: "d".repeat(64),
+                }],
+                artifacts: vec![],
+            },
+        )
+        .unwrap();
+    drop(store);
+
+    let pollers = 8;
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(pollers));
+    let polls = (0..pollers)
+        .map(|_| {
+            let barrier = barrier.clone();
+            let path = path.clone();
+            std::thread::spawn(move || {
+                let store = Store::open(&path).unwrap();
+                barrier.wait();
+                (0..5)
+                    .map(|_| {
+                        store
+                            .pending_actions("tenant", "project", 10)
+                            .unwrap()
+                            .into_iter()
+                            .map(|action| (action.id, action.phase, action.attempt))
+                            .collect::<Vec<_>>()
+                    })
+                    .collect::<Vec<_>>()
+            })
+        })
+        .collect::<Vec<_>>();
+    let expected = vec![(
+        releases::managed::Action::identity(&build.id, Phase::Publication),
+        Phase::Publication,
+        0,
+    )];
+    for poll in polls {
+        for result in poll.join().unwrap() {
+            assert_eq!(result, expected);
+        }
+    }
+
+    let raw = rusqlite::Connection::open(&path).unwrap();
+    let count = |sql: &str| -> i64 { raw.query_row(sql, [], |row| row.get(0)).unwrap() };
+    assert_eq!(count("SELECT count(*) FROM managed_actions"), 1);
+    assert_eq!(
+        count("SELECT count(*) FROM managed_telemetry WHERE operation='publication.queued'"),
+        1
+    );
+    let plan: String = raw
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT record_json FROM managed_builds WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.state')='succeeded' AND json_extract(record_json,'$.configuration.revision')=?3 ORDER BY rowid",
+            rusqlite::params!["tenant", "project", 1],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("managed_builds_revision_state"), "{plan}");
+    let plan: String = raw
+        .query_row(
+            "EXPLAIN QUERY PLAN SELECT record_json FROM managed_publications WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.build_id')=?3 ORDER BY rowid DESC LIMIT 20",
+            rusqlite::params!["tenant", "project", build.id],
+            |row| row.get(3),
+        )
+        .unwrap();
+    assert!(plan.contains("managed_publications_build"), "{plan}");
+
+    // Another writer holds the lock; an idle poll still answers at once.
+    raw.execute_batch("BEGIN IMMEDIATE").unwrap();
+    let started = std::time::Instant::now();
+    let store = Store::open(&path).unwrap();
+    assert_eq!(
+        store
+            .pending_actions("tenant", "project", 10)
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(started.elapsed() < std::time::Duration::from_secs(2));
+    raw.execute_batch("ROLLBACK").unwrap();
+}
