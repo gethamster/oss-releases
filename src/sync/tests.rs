@@ -93,6 +93,36 @@ impl Fixture {
     }
 }
 #[test]
+fn retained_repository_fetches_each_commit_once() {
+    let f = Fixture::new();
+    let (dir, scratch) = workspace(&f.store(), &f.project).unwrap();
+    assert!(
+        scratch.is_none(),
+        "a database on disk retains its repository"
+    );
+    fetch(&dir, &f.project.git_remote, &[&f.second], None).unwrap();
+
+    // A later cycle opens the same repository and needs no remote at all.
+    let (again, _) = workspace(&f.store(), &f.project).unwrap();
+    assert_eq!(again, dir);
+    fetch(
+        &again,
+        "/nonexistent/remote.git",
+        &[&f.second, &f.second],
+        None,
+    )
+    .unwrap();
+    git(
+        &again,
+        &["merge-base", "--is-ancestor", &f.first, &f.second],
+        None,
+    )
+    .unwrap();
+    // An unknown commit still reaches the remote.
+    assert!(fetch(&again, "/nonexistent/remote.git", &[&"0".repeat(40)], None).is_err());
+}
+
+#[test]
 fn configured_main_import_is_forward_only_and_repeatable() {
     let f = Fixture::new();
     let upstream = "refs/heads/upstreams/github/base/main";
@@ -106,7 +136,7 @@ fn configured_main_import_is_forward_only_and_repeatable() {
         None,
     )
     .unwrap();
-    fast_forward_imported_main(&f.project, None).unwrap();
+    fast_forward_imported_main(&f.store(), &f.project, None).unwrap();
     assert_eq!(
         heads(&f.work, &f.project.git_remote, None, &["refs/heads/main"]).unwrap()[0].1,
         f.second
@@ -137,8 +167,8 @@ fn configured_main_import_is_forward_only_and_repeatable() {
         None,
     )
     .unwrap();
-    fast_forward_imported_main(&f.project, None).unwrap();
-    fast_forward_imported_main(&f.project, None).unwrap();
+    fast_forward_imported_main(&f.store(), &f.project, None).unwrap();
+    fast_forward_imported_main(&f.store(), &f.project, None).unwrap();
     assert_eq!(
         heads(&f.work, &f.project.git_remote, None, &["refs/heads/main"]).unwrap()[0].1,
         third

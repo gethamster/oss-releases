@@ -290,7 +290,10 @@ fn git(dir: &Path, args: &[&str], token: Option<&str>) -> Result<String> {
     c.stdout(Stdio::from(output.try_clone()?))
         .stderr(Stdio::from(diagnostics.try_clone()?));
     let mut child = c.spawn()?;
-    let deadline = Instant::now() + Duration::from_secs(30);
+    // The first fetch into a retained repository transfers full history once;
+    // every other remote request stays short.
+    let transfer = args.first() == Some(&"fetch");
+    let deadline = Instant::now() + Duration::from_secs(if transfer { 300 } else { 30 });
     loop {
         if let Some(status) = child.try_wait()? {
             if !status.success() {
@@ -332,6 +335,54 @@ fn git(dir: &Path, args: &[&str], token: Option<&str>) -> Result<String> {
         }
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A project's synchronization repository. It persists beside the database so
+/// a later cycle reuses fetched history; an in-memory store gets a scratch one.
+fn workspace(
+    store: &Store,
+    p: &ProjectConfig,
+) -> Result<(std::path::PathBuf, Option<tempfile::TempDir>)> {
+    use sha2::{Digest, Sha256};
+    let (path, scratch) = match store.cache_dir("sync") {
+        Some(root) => {
+            let key = Sha256::digest(format!("{}\0{}", p.tenant_id, p.project_id));
+            (root.join(hex::encode(key)), None)
+        }
+        None => {
+            let scratch = tempfile::tempdir()?;
+            (scratch.path().to_owned(), Some(scratch))
+        }
+    };
+    std::fs::create_dir_all(&path)?;
+    git(&path, &["init", "--quiet"], None)?;
+    Ok((path, scratch))
+}
+
+/// Fetch only commits this repository has not retained. The retained ref marks
+/// a completed fetch and gives later fetches history to negotiate from.
+// ponytail: one ref per fetched commit, never pruned; expire old refs if their
+// count ever slows Git.
+fn fetch(dir: &Path, remote: &str, commits: &[&str], token: Option<&str>) -> Result<()> {
+    let retained = |commit: &str| format!("refs/retained/{commit}");
+    let missing: Vec<&str> = commits
+        .iter()
+        .copied()
+        .filter(|commit| {
+            let object = format!("{}^{{commit}}", retained(commit));
+            git(dir, &["rev-parse", "--verify", "--quiet", &object], None).is_err()
+        })
+        .collect();
+    if missing.is_empty() {
+        return Ok(());
+    }
+    let mut args = vec!["fetch", "--no-tags", remote];
+    args.extend(&missing);
+    git(dir, &args, token)?;
+    for commit in missing {
+        git(dir, &["update-ref", &retained(commit), commit], None)?;
+    }
+    Ok(())
 }
 
 fn heads(
@@ -446,9 +497,8 @@ fn import_refs(
     for batch in missing.chunks(64) {
         let hashes: std::collections::BTreeSet<_> =
             batch.iter().map(|(sha, _)| sha.as_str()).collect();
-        let mut fetch = vec!["fetch", "--no-tags", remote];
-        fetch.extend(hashes);
-        git(dir, &fetch, github_token)?;
+        let hashes: Vec<_> = hashes.into_iter().collect();
+        fetch(dir, remote, &hashes, github_token)?;
         let specs: Vec<_> = batch
             .iter()
             .map(|(sha, archived)| format!("{sha}:{archived}"))
@@ -466,7 +516,7 @@ fn import_refs(
         .iter()
         .find(|(r, _)| r == &format!("refs/heads/{}", g.base_branch))
     {
-        git(dir, &["fetch", "--no-tags", remote, sha], github_token)?;
+        fetch(dir, remote, &[sha], github_token)?;
         let base = format!("refs/heads/upstreams/github/base/{}", g.base_branch);
         let old = heads(
             dir,
@@ -530,11 +580,14 @@ fn import_refs(
     result?;
     Ok(())
 }
-fn fast_forward_imported_main(p: &ProjectConfig, writer: Option<&str>) -> Result<()> {
+fn fast_forward_imported_main(
+    store: &Store,
+    p: &ProjectConfig,
+    writer: Option<&str>,
+) -> Result<()> {
     let github = p.github.as_ref().ok_or("missing GitHub config")?;
-    let directory = tempfile::tempdir()?;
-    let dir = directory.path();
-    git(dir, &["init", "--quiet"], None)?;
+    let (directory, _scratch) = workspace(store, p)?;
+    let dir = directory.as_path();
     let main = format!("refs/heads/{}", p.main_branch);
     let imported = format!("refs/heads/upstreams/github/base/{}", github.base_branch);
     let refs = heads(
@@ -554,9 +607,10 @@ fn fast_forward_imported_main(p: &ProjectConfig, writer: Option<&str>) -> Result
     if current.1 == target.1 {
         return Ok(());
     }
-    git(
+    fetch(
         dir,
-        &["fetch", "--no-tags", &p.git_remote, &current.1, &target.1],
+        &p.git_remote,
+        &[&current.1, &target.1],
         p.git_bearer_token_env.as_deref(),
     )?;
     if git(
@@ -601,9 +655,10 @@ fn publish_remote(
     let g = p.github.as_ref().ok_or("missing GitHub config")?;
     let branch = format!("refs/heads/{}", g.base_branch);
     let tag = format!("refs/tags/releases/{}", job.release_id);
-    git(
+    fetch(
         dir,
-        &["fetch", "--no-tags", &p.git_remote, &job.commit_sha],
+        &p.git_remote,
+        &[&job.commit_sha],
         p.git_bearer_token_env.as_deref(),
     )?;
     let refs = heads(dir, remote, github_token, &[&branch, &tag])?;
@@ -625,7 +680,7 @@ fn publish_remote(
         return Ok((false, tag_done, true));
     }
     if let Some(head) = head {
-        git(dir, &["fetch", "--no-tags", remote, head], github_token)?;
+        fetch(dir, remote, &[head], github_token)?;
         if head == &job.commit_sha
             || git(
                 dir,
@@ -688,16 +743,15 @@ where
         }
         let lease = renew(store, p, &owner)?;
         let result = (|| -> Result<()> {
-            let dir = tempfile::tempdir()?;
-            git(dir.path(), &["init", "--quiet"], None)?;
-            let imported = importer(store, p, dir.path());
+            let (dir, _scratch) = workspace(store, p)?;
+            let imported = importer(store, p, &dir);
             for job in status(store, &p.tenant_id, &p.project_id)?.publications {
                 let now = chrono::Utc::now().timestamp();
                 let due:bool=store.conn.query_row("SELECT next_at<=?4 FROM github_publications WHERE tenant=?1 AND project=?2 AND id=?3",params![p.tenant_id,p.project_id,job.release_id,now],|r|r.get(0))?;
                 if !due || job.state == "published" || (job.attempts >= 8 && job.state != "held") {
                     continue;
                 }
-                let (state, branch, tag, reason) = match publisher(p, dir.path(), &job) {
+                let (state, branch, tag, reason) = match publisher(p, &dir, &job) {
                     Ok((b, t, h)) => (
                         if h { "held" } else { "published" },
                         b,
@@ -727,7 +781,7 @@ where
                 let tag_ref = format!("refs/tags/releases/{}", job.release_id);
                 let tag = tag
                     || heads(
-                        dir.path(),
+                        &dir,
                         &remote(p),
                         if remote(p).starts_with("https://github.com/") {
                             Some(&g.credential_env)

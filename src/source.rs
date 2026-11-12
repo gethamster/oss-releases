@@ -14,6 +14,7 @@ use std::{
 use tempfile::TempDir;
 mod archive;
 mod bundle;
+mod cache;
 mod credentials;
 mod github;
 mod store;
@@ -244,6 +245,28 @@ impl Source {
         self.snapshot(None, false)
     }
 
+    /// Observe the branch through a retained local copy under `cache`, so an
+    /// unchanged branch transfers no objects. The remote still names the tip on
+    /// every call; a cache fault falls back to reading the remote directly.
+    pub fn observe_retained(&self, cache: Option<&Path>) -> Result<Snapshot, Box<dyn Error>> {
+        let Some(root) = cache else {
+            return self.observe();
+        };
+        let reference = format!("refs/heads/{}", self.branch);
+        let retained = cache::refresh(self, root).and_then(|directory| {
+            let origin = directory.to_str().ok_or("source cache path is not UTF-8")?;
+            self.materialize(origin, cache::HEAD, reference, false, false)
+                .inspect_err(|_| {
+                    // A damaged copy must not fail every later observation.
+                    let _ = std::fs::remove_dir_all(&directory);
+                })
+        });
+        retained.or_else(|_| {
+            eprintln!("source cache unavailable; reading the source remote directly");
+            self.observe()
+        })
+    }
+
     /// Materialize a previously retained merged revision, even after the branch
     /// advances. Callers obtain this identity from the trusted build record.
     pub fn checkout(&self, revision: &MergedRevision) -> Result<Snapshot, Box<dyn Error>> {
@@ -313,13 +336,26 @@ impl Source {
     }
 
     fn snapshot(&self, target: Option<&str>, complete: bool) -> Result<Snapshot, Box<dyn Error>> {
-        self.validate()?;
         let reference = format!("refs/heads/{}", self.branch);
+        let want = target.unwrap_or(&reference).to_owned();
+        self.materialize(&self.remote, &want, reference, complete, true)
+    }
+
+    /// Check out `want` from `origin` and record it as the tip of `reference`.
+    fn materialize(
+        &self,
+        origin: &str,
+        want: &str,
+        reference: String,
+        complete: bool,
+        authenticate: bool,
+    ) -> Result<Snapshot, Box<dyn Error>> {
+        self.validate()?;
         let directory = tempfile::tempdir()?;
         git(directory.path(), &["init", "--quiet"], self, false)?;
         git(
             directory.path(),
-            &["remote", "add", "origin", &self.remote],
+            &["remote", "add", "origin", origin],
             self,
             false,
         )?;
@@ -327,8 +363,8 @@ impl Source {
         if !complete {
             fetch.push("--depth=1");
         }
-        fetch.extend(["origin", target.unwrap_or(&reference)]);
-        git(directory.path(), &fetch, self, true)?;
+        fetch.extend(["origin", want]);
+        git(directory.path(), &fetch, self, authenticate)?;
         let commit_sha = git(
             directory.path(),
             &["rev-parse", "FETCH_HEAD^{commit}"],

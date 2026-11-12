@@ -136,7 +136,12 @@ fn enqueue_source_approved(store: &Store, config: &Config) -> Result<()> {
         ).optional()?;
         let revision: crate::source::MergedRevision = match retained {
             Some(value) => serde_json::from_str(&value)?,
-            None => selected.source.observe()?.revision,
+            None => {
+                selected
+                    .source
+                    .observe_retained(store.cache_dir("sources").as_deref())?
+                    .revision
+            }
         };
         let id = store.record_source(&revision)?;
         if !selected.source.permits_revision(store, &revision)? {
@@ -163,7 +168,7 @@ fn tick_mirror(store: &Store, mirror: &ManagedMirror) -> Result<()> {
     if mirror.github.enabled
         && let Some(writer) = &mirror.github_main_credential_env
     {
-        fast_forward_imported_main(&config.projects[0], Some(writer))?;
+        fast_forward_imported_main(store, &config.projects[0], Some(writer))?;
     }
     Ok(())
 }

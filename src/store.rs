@@ -22,6 +22,16 @@ fn scoped_release_id(tenant: &str, project: &str, key: &str) -> String {
 }
 
 impl Store {
+    /// Directory for retained Git objects that survive between reconciliations.
+    /// `RELEASES_CACHE_DIR` moves it off the database volume; an in-memory store has none.
+    pub(crate) fn cache_dir(&self, name: &str) -> Option<std::path::PathBuf> {
+        if let Some(root) = std::env::var_os("RELEASES_CACHE_DIR").filter(|root| !root.is_empty()) {
+            return Some(Path::new(&root).join(name));
+        }
+        let database = self.conn.path().filter(|path| !path.is_empty())?;
+        Some(Path::new(database).parent()?.join("cache").join(name))
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Box<dyn Error>> {
         let conn = Connection::open(path)?;
         conn.execute_batch(

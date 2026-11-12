@@ -225,6 +225,12 @@ Keep credentials in the authorized process environment, never in the URL or
 configuration file. The source reader consumes `credential_env`; it does not
 pass that credential to builds.
 
+Reconciliation and GitHub synchronization keep fetched Git objects in a `cache`
+directory beside the database, so an unchanged branch transfers no objects on
+later cycles. The cache holds one shallow snapshot per source branch and the
+synchronized history per mirrored project. Set `RELEASES_CACHE_DIR` to keep it
+on another volume. The cache is safe to delete; the next cycle fetches again.
+
 Studio-created configuration uses `"credential_broker": "studio"` instead of
 `credential_env`. Set `RELEASES_SOURCE_BROKER_URL` to Studio's private
 `/internal/managed-releases` URL. The control service sends its

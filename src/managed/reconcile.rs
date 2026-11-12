@@ -58,7 +58,7 @@ impl Project {
                         .managed_project(&input.tenant_id, &input.project_id)?
                         .ok_or("source input project is not enrolled")?
                         .source
-                        .observe()?
+                        .observe_retained(store.cache_dir("sources").as_deref())?
                         .revision
                 };
                 if selected.repository_id != input.repository_id
@@ -184,7 +184,9 @@ impl Project {
         } else {
             None
         };
-        let snapshot = self.source.observe()?;
+        let snapshot = self
+            .source
+            .observe_retained(store.cache_dir("sources").as_deref())?;
         if !self.source.permits_revision(store, &snapshot.revision)? {
             return Ok(None);
         }
