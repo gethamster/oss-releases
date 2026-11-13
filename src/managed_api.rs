@@ -156,7 +156,8 @@ fn router(api: Api) -> Router {
             "/v1/managed/{tenant}/{project}/preparations",
             get(preparation::current)
                 .post(preparation::enqueue)
-                .delete(preparation::remove),
+                .delete(preparation::remove)
+                .layer(DefaultBodyLimit::max(preparation::MAX_REQUEST_BYTES)),
         )
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/source-bundles/{name}",
@@ -480,7 +481,19 @@ impl Serve {
         }
         let system_tracks =
             system_tracks::configured(self.system_tracks_config.as_deref(), &token)?;
-        Store::open(&self.database)?;
+        // Rows stored before slots removed their own superseded builds, and
+        // projects with no slot left. A failure here must not stop the service.
+        match Store::open(&self.database)?
+            .discard_unnamed_preparations(chrono::Utc::now().timestamp())
+        {
+            Ok(0) => {}
+            Ok(removed) => eprintln!(
+                "removed {removed} dependency preparation builds that have no result and no slot"
+            ),
+            Err(error) => {
+                eprintln!("dependency preparation builds without a slot were not removed: {error}")
+            }
+        }
         releases::telemetry::start_managed(self.database.clone());
         let publications = publication::load(self.publications.as_deref(), &scopes)?;
         if !publications.is_empty() && self.artifact_spool.is_none() {

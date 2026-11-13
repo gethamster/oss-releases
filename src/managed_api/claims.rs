@@ -36,12 +36,21 @@ pub(super) async fn claim(
     Path((tenant, project, id)): Path<(String, String, String)>,
     Json(input): Json<ClaimInput>,
 ) -> Result<Response, StatusCode> {
-    api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
+    let stored = match api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id) {
+        // The preparation service listed this build and its slot was then replaced
+        // or retired, which removes a build that has no result. Like any build
+        // that cannot be claimed, the answer is no claim, not an error.
+        Err(StatusCode::NOT_FOUND) => false,
+        authorized => authorized.map(|()| true)?,
+    };
     if !(1..=3600).contains(&input.lease_seconds) {
         return Err(StatusCode::BAD_REQUEST);
     }
     let operation = Uuid::parse_str(&input.operation_id).map_err(|_| StatusCode::BAD_REQUEST)?;
     let result = tokio::task::spawn_blocking(move || {
+        if !stored {
+            return Ok(None);
+        }
         let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         store
             .claim_build(

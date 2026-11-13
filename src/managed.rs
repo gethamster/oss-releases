@@ -14,9 +14,15 @@ use std::{
 /// Source archives and diagnostic logs retain their smaller independent bounds.
 pub const MAX_ARTIFACT_BYTES: u64 = 2 * 1024 * 1024 * 1024;
 
+/// Most stored build bytes in one page of pending builds. A controller reads
+/// at most 8 MiB of a response, and one preparation build can be 256 KiB.
+pub const PENDING_PAGE_BYTES: usize = 6 * 1024 * 1024;
+
 mod preparation;
 mod retention;
-pub use preparation::{Preparation, PreparationRequest, PreparationSource, PreparationStatus};
+pub use preparation::{
+    MAX_PREPARATION_BYTES, Preparation, PreparationRequest, PreparationSource, PreparationStatus,
+};
 pub use retention::RETAINED_SUCCESSFUL_BUILDS;
 mod artifact_inputs;
 mod secret_input;
@@ -330,6 +336,8 @@ impl Store {
     /// the same branch that is still pending or has succeeded supersedes it, so a
     /// backlog (for example after a worker outage) builds only the branch head.
     /// A build a worker has claimed stays listed so that worker can finish it.
+    /// The page also ends before it exceeds [`PENDING_PAGE_BYTES`]; it always
+    /// holds the oldest build, so a controller that polls again reaches the rest.
     pub fn pending_builds(
         &self,
         tenant: &str,
@@ -349,10 +357,15 @@ impl Store {
             Ok((row.get::<_, i64>(0)?, row.get::<_, String>(1)?))
         })?;
         let mut builds = Vec::new();
+        let mut bytes = 0;
         for row in rows {
             let (rowid, record) = row?;
             let build: Build = serde_json::from_str(&record)?;
             if self.outstanding_build(tenant, project, rowid, &build)? {
+                bytes += record.len();
+                if bytes > PENDING_PAGE_BYTES && !builds.is_empty() {
+                    break;
+                }
                 builds.push(build);
                 if builds.len() == limit as usize {
                     break;

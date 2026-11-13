@@ -112,7 +112,9 @@ which returns recent builds in reverse submission order. `limit` defaults to
 20 and must be between 1 and 100. Controllers use `?pending=true` to obtain the
 oldest unfinished builds matching current enabled project settings. Completed
 history and superseded settings are excluded; a separate fenced claim still
-decides whether a controller can execute a returned build.
+decides whether a controller can execute a returned build. A pending page also
+ends before 6 MiB of build records, and always holds the oldest build, so a page
+shorter than `limit` does not mean that nothing else waits.
 Build `state` is `queued`, `running`, `succeeded`, `failed`, or `superseded`.
 The build list and `GET .../builds/{id}` report `superseded` for a queued build
 that `?pending=true` no longer returns: its settings are no longer current, or a
@@ -396,15 +398,25 @@ supersedes that workspace/platform's queued job. `retry: true` replaces only a
 failed attempt. Optional `source_inputs` map names to exact `source`/`revision`
 pairs in the same project, fetched through the authorized source broker.
 
+A serialized `preparation` is at most 256 KiB, which is about 1,900 dependency
+input files in `selection.inputs`, and the request body is at most 512 KiB. The
+status of a request that is not taken says whether the same request can be taken
+later. It can never be taken as sent with 400 (the scope or the credential
+binding is wrong), 413 (the body is too large) or 422 (a field is unknown, or the
+request is not valid; this is decided before any source is read). It can be taken
+later with 502 (a source or its credential was not reachable, or the branch tip
+has moved), 503 (the store is busy) or 500 (the store failed).
+
 `GET` on the same path returns current `{build,result,receipt_sha256}` entries.
 `DELETE` removes current bindings, optionally restricted by `repository_id` in
 the query. Add all of `workspace`, `ecosystem`, and `platform` to retire just one
 repository slot; partial slot selectors are rejected. Discovery includes preparation scopes even with application Releases
 disabled. Existing pending-build, claim, source, bundle, completion and artifact
 endpoints serve preparation jobs. Superseded jobs cannot be claimed or selected.
-An interrupted superseded job can retain `running` in historical build records
-after its lease expires; this is not an active or retryable job and does not block
-current preparation or cleanup. Current preparation status uses the current bindings.
+A superseded job that has no result is removed when its slot is replaced or
+retired, and when the service starts; a worker that holds a live claim can still
+complete it, and a job with a result is always retained. Current preparation
+status uses the current bindings.
 
 The controller supplies `managed-execute --preparation-module /private/module.tar`.
 This uncompressed tar contains the installed System Dagger module at its root.

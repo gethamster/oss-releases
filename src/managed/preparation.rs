@@ -33,6 +33,16 @@ pub struct GitDependency {
     pub commit: String,
 }
 
+/// Largest serialized [`Preparation`] that Releases takes.
+///
+/// Almost all of a preparation is `selection.inputs`: one path and one SHA-256
+/// for each dependency input file, about 134 bytes each. A Rust workspace of
+/// 500 such files is 67 KiB, so this allows about 1,900. The bound that follows
+/// from it is the worker's Dagger session request (1 MiB), which carries the
+/// preparation as one string argument. The page of pending builds is bounded
+/// in bytes on its own, see [`Store::pending_builds`].
+pub const MAX_PREPARATION_BYTES: usize = 256 * 1024;
+
 fn digest(value: &str) -> bool {
     value.len() == 64
         && value
@@ -72,9 +82,11 @@ impl Preparation {
                 != Some(self.base_image.as_str())
             || !self.selection.is_object()
             || !self.runtime.is_object()
-            || serde_json::to_vec(self)?.len() > 48 * 1024
         {
             return Err("invalid dependency preparation inputs".into());
+        }
+        if serde_json::to_vec(self)?.len() > MAX_PREPARATION_BYTES {
+            return Err("dependency preparation inputs exceed 256 KiB".into());
         }
         Ok(())
     }
@@ -110,22 +122,45 @@ impl PreparationRequest {
         ))?)))
     }
 
-    /// Verify authorized source bytes before accepting the initial branch revision.
-    /// This deliberately creates no application-release merge approval.
-    pub fn verify_source(&self) -> Result<(), Box<dyn Error>> {
-        self.preparation.validate()?;
-        self.source.validate()?;
-        if self.source.observe()?.revision != self.revision {
-            return Err("preparation source is no longer the selected branch tip".into());
-        }
-        super::validate_source_inputs(
-            &self.source.tenant_id,
-            &self
+    fn configuration(&self, revision: u64) -> Configuration {
+        Configuration {
+            preparation: Some(self.preparation.clone()),
+            mode: Mode::BuildOnly,
+            revision,
+            repository_id: self.source.repository_id.clone(),
+            branch: self.source.branch.clone(),
+            recipe: "dependency-preparation".into(),
+            recipe_sha256: self.preparation.implementation_sha256.clone(),
+            platform: self.platform.clone(),
+            required_checks: vec!["dependencies".into()],
+            environment: String::new(),
+            variables: BTreeMap::new(),
+            source_inputs: self
                 .source_inputs
                 .iter()
                 .map(|(n, s)| (n.clone(), s.revision.clone()))
                 .collect(),
-        )?;
+            artifact_inputs: BTreeMap::new(),
+            secrets: BTreeMap::new(),
+            publication: None,
+            deployment: None,
+        }
+    }
+
+    /// Everything that can be decided from the request alone, without reading a
+    /// source or the store. A request that fails here can never be taken as
+    /// sent, so callers report it as the caller's error, not as a source fault.
+    pub fn validate(&self) -> Result<(), Box<dyn Error>> {
+        self.source.validate()?;
+        if self.source.tenant_id != self.revision.tenant_id
+            || self.source.project_id != self.revision.project_id
+        {
+            return Err("preparation source identity mismatch".into());
+        }
+        // The build this request would queue. This checks the preparation itself,
+        // the platform, the repository and branch binding and the source input
+        // names here, and not first inside the store.
+        self.configuration(1).validate(&self.revision)?;
         for git in &self.preparation.git_dependencies {
             let input = self
                 .source_inputs
@@ -136,11 +171,33 @@ impl PreparationRequest {
             }
         }
         for dependency in self.source_inputs.values() {
+            dependency.source.validate()?;
             if dependency.source.tenant_id != self.source.tenant_id
                 || dependency.source.project_id != self.source.project_id
             {
                 return Err("preparation dependency belongs to another project".into());
             }
+            if dependency.revision.project_id != dependency.source.project_id
+                || dependency.revision.repository_id != dependency.source.repository_id
+                || dependency.revision.branch_ref
+                    != format!("refs/heads/{}", dependency.source.branch)
+            {
+                return Err("preparation dependency identity mismatch".into());
+            }
+        }
+        Ok(())
+    }
+
+    /// Verify authorized source bytes before accepting the initial branch revision.
+    /// This deliberately creates no application-release merge approval.
+    /// An error from a valid request is a source read that did not succeed now:
+    /// the remote or its credential was not reachable, or the branch has moved.
+    pub fn verify_source(&self) -> Result<(), Box<dyn Error>> {
+        self.validate()?;
+        if self.source.observe()?.revision != self.revision {
+            return Err("preparation source is no longer the selected branch tip".into());
+        }
+        for dependency in self.source_inputs.values() {
             dependency.source.checkout(&dependency.revision)?;
         }
         Ok(())
@@ -161,16 +218,7 @@ impl Store {
         &self,
         request: &PreparationRequest,
     ) -> Result<Build, Box<dyn Error>> {
-        request.preparation.validate()?;
-        request.source.validate()?;
-        request.revision.validate()?;
-        if request.source.tenant_id != request.revision.tenant_id
-            || request.source.project_id != request.revision.project_id
-            || request.source.repository_id != request.revision.repository_id
-            || format!("refs/heads/{}", request.source.branch) != request.revision.branch_ref
-        {
-            return Err("preparation source identity mismatch".into());
-        }
+        request.validate()?;
         let tenant = &request.source.tenant_id;
         let project = &request.source.project_id;
         let slot = request.slot()?;
@@ -200,28 +248,7 @@ impl Store {
                 .ok_or("preparation revision overflow")?;
         }
         let source_id = self.record_source(&request.revision)?;
-        let configuration = Configuration {
-            preparation: Some(request.preparation.clone()),
-            mode: Mode::BuildOnly,
-            revision,
-            repository_id: request.source.repository_id.clone(),
-            branch: request.source.branch.clone(),
-            recipe: "dependency-preparation".into(),
-            recipe_sha256: request.preparation.implementation_sha256.clone(),
-            platform: request.platform.clone(),
-            required_checks: vec!["dependencies".into()],
-            environment: String::new(),
-            variables: BTreeMap::new(),
-            source_inputs: request
-                .source_inputs
-                .iter()
-                .map(|(n, s)| (n.clone(), s.revision.clone()))
-                .collect(),
-            artifact_inputs: BTreeMap::new(),
-            secrets: BTreeMap::new(),
-            publication: None,
-            deployment: None,
-        };
+        let configuration = request.configuration(revision);
         let build = self.enqueue_build(tenant, project, &source_id, configuration)?;
         let json = serde_json::to_string(request)?;
         tx.execute(
@@ -232,6 +259,11 @@ impl Store {
         tx.execute("INSERT INTO managed_preparations(tenant_id,project_id,slot,build_id,request_json) VALUES(?1,?2,?3,?4,?5)
             ON CONFLICT(tenant_id,project_id,slot) DO UPDATE SET build_id=excluded.build_id,request_json=excluded.request_json",
             params![tenant,project,slot,build.id,json])?;
+        // The build this slot named before can no longer be claimed.
+        self.discard_unnamed_preparations_in(
+            Some((tenant, project)),
+            chrono::Utc::now().timestamp(),
+        )?;
         tx.commit()?;
         Ok(build)
     }
@@ -350,17 +382,24 @@ pub(super) fn extract_module(
 
 impl Store {
     /// Unlink only current dependency bindings; retain immutable build evidence.
+    /// A build that has no result is not evidence: it leaves with its binding.
     pub fn remove_preparations(
         &self,
         tenant: &str,
         project: &str,
         repository: Option<&str>,
     ) -> Result<(), Box<dyn Error>> {
-        self.conn.execute(
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
             "DELETE FROM managed_preparations WHERE tenant_id=?1 AND project_id=?2
             AND (?3 IS NULL OR json_extract(request_json,'$.source.repository_id')=?3)",
             params![tenant, project, repository],
         )?;
+        self.discard_unnamed_preparations_in(
+            Some((tenant, project)),
+            chrono::Utc::now().timestamp(),
+        )?;
+        tx.commit()?;
         Ok(())
     }
 
@@ -374,7 +413,8 @@ impl Store {
         ecosystem: &str,
         platform: &str,
     ) -> Result<(), Box<dyn Error>> {
-        self.conn.execute(
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        tx.execute(
             "DELETE FROM managed_preparations WHERE tenant_id=?1 AND project_id=?2
             AND json_extract(request_json,'$.source.repository_id')=?3
             AND json_extract(request_json,'$.preparation.workspace')=?4
@@ -382,7 +422,72 @@ impl Store {
             AND json_extract(request_json,'$.platform')=?6",
             params![tenant, project, repository, workspace, ecosystem, platform],
         )?;
+        self.discard_unnamed_preparations_in(
+            Some((tenant, project)),
+            chrono::Utc::now().timestamp(),
+        )?;
+        tx.commit()?;
         Ok(())
+    }
+
+    /// Remove, in every project, the preparation builds that can never get a
+    /// receipt. Replacing or retiring a slot already does this for its project;
+    /// this also reaches rows stored before that, and projects with no slot left.
+    /// Returns the number of builds removed.
+    pub fn discard_unnamed_preparations(&self, now: i64) -> Result<usize, Box<dyn Error>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let removed = self.discard_unnamed_preparations_in(None, now)?;
+        tx.commit()?;
+        Ok(removed)
+    }
+
+    /// A preparation build can never get a receipt when it has none, no slot
+    /// names it (so no worker can claim it) and no worker holds a live lease on
+    /// it (so none can complete it). Such a build is not evidence, and until it
+    /// is removed every poll for pending work reads it. A build with a result is
+    /// always kept. The caller holds the write transaction.
+    fn discard_unnamed_preparations_in(
+        &self,
+        scope: Option<(&str, &str)>,
+        now: i64,
+    ) -> Result<usize, Box<dyn Error>> {
+        // The scoped form names the project first, so that SQLite finds its builds
+        // through the index on (tenant_id, project_id) and reads no other project.
+        let sql = format!(
+            "SELECT b.id FROM managed_builds b WHERE {}
+             NOT EXISTS(SELECT 1 FROM managed_build_results r WHERE r.build_id=b.id)
+             AND NOT EXISTS(SELECT 1 FROM managed_preparations p WHERE p.tenant_id=b.tenant_id
+                AND p.project_id=b.project_id AND p.build_id=b.id)
+             AND NOT EXISTS(SELECT 1 FROM managed_build_leases l WHERE l.build_id=b.id AND l.expires_at>?1)
+             AND json_type(b.record_json,'$.configuration.preparation')='object'",
+            if scope.is_some() {
+                "b.tenant_id=?2 AND b.project_id=?3 AND"
+            } else {
+                ""
+            }
+        );
+        let mut statement = self.conn.prepare(&sql)?;
+        let ids = match scope {
+            Some((tenant, project)) => statement
+                .query_map(params![now, tenant, project], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?,
+            None => statement
+                .query_map([now], |row| row.get::<_, String>(0))?
+                .collect::<Result<Vec<_>, _>>()?,
+        };
+        drop(statement);
+        for id in &ids {
+            // An expired lease goes first: it refers to the build.
+            self.conn
+                .execute("DELETE FROM managed_build_leases WHERE build_id=?1", [id])?;
+            self.conn.execute(
+                "DELETE FROM managed_preparation_sources WHERE build_id=?1",
+                [id],
+            )?;
+            self.conn
+                .execute("DELETE FROM managed_builds WHERE id=?1", [id])?;
+        }
+        Ok(ids.len())
     }
 
     pub fn has_preparation_scope(
