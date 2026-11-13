@@ -780,7 +780,8 @@ bounded chunks. Source and registry credentials are not part of the input.
 
 `releases managed-sync --config /private/source-mirrors.json --database
 /private/releases.db` runs the existing fenced GitHub importer and publication
-outbox for independently managed Our Git projects. Add `--once` for one pass.
+outbox for independently managed Our Git projects. It repeats 60 seconds after
+each pass ends. Add `--once` for one pass.
 The file lists `{ "tenant_id", "project_id", "source_credential_env", "github" }` entries, where `github`
 is the existing repository/base-branch/credential-environment configuration.
 Each project must already have an operator-configured Our Git source, using

@@ -6,6 +6,11 @@ use releases::{
 };
 use std::{error::Error, path::PathBuf, time::Duration};
 
+/// Pause between synchronization cycles. Each cycle lists refs on the source
+/// host and on GitHub for every mirror, so a short pause multiplies remote
+/// requests without publishing sooner than a person would notice.
+const CYCLE_PAUSE: Duration = Duration::from_secs(60);
+
 #[derive(Args, Clone)]
 pub struct Sync {
     #[arg(long)]
@@ -31,7 +36,7 @@ impl Sync {
             if result.is_err() {
                 eprintln!("some source mirrors need reconciliation; continuing other repositories");
             }
-            std::thread::sleep(Duration::from_secs(10));
+            std::thread::sleep(CYCLE_PAUSE);
         }
     }
 }
