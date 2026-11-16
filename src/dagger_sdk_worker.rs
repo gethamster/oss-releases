@@ -217,23 +217,24 @@ async fn import_directory(client: &Query, path: &Path) -> Result<Directory, Box<
     // when its file request queue and HTTP/2 send window fill together. Send one
     // archive through the standard host API, then unpack it on the engine.
     let transfer = tempfile::tempdir()?;
-    let file = fs::File::create(transfer.path().join("source.tar"))?;
-    let mut archive = tar::Builder::new(file);
+    let file = fs::File::create(transfer.path().join("source.tar.gz"))?;
+    let compressed = flate2::write::GzEncoder::new(file, flate2::Compression::fast());
+    let mut archive = tar::Builder::new(compressed);
     archive.follow_symlinks(false);
     archive.append_dir_all(".", path)?;
-    archive.finish()?;
+    archive.into_inner()?.finish()?;
     let archive = client
         .host()
         .directory(transfer.path().to_string_lossy())
-        .file("source.tar");
+        .file("source.tar.gz");
     let directory = client
         .container()
         .from("ubuntu@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11")
-        .with_file("/source.tar", archive)
+        .with_file("/source.tar.gz", archive)
         .with_exec(vec![
             "sh",
             "-ec",
-            "mkdir /source && tar -xf /source.tar -C /source",
+            "mkdir /source && tar -xzf /source.tar.gz -C /source",
         ])
         .directory("/source");
     let id = directory.id().await?;
