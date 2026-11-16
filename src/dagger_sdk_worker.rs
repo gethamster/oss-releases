@@ -1,6 +1,6 @@
 //! One bounded Rust SDK session inside the already isolated release worker.
 use dagger_sdk::{
-    Config, Query, Selection,
+    Config, Directory, DirectoryAsModuleOpts, Query, Selection,
     core::{cli_session::CliSession, graphql_client::DefaultGraphQLClient},
     logging::StdLogger,
 };
@@ -8,9 +8,9 @@ use serde::Deserialize;
 use std::{
     collections::BTreeMap,
     error::Error,
-    fmt,
+    fmt, fs,
     io::Read,
-    path::PathBuf,
+    path::{Path, PathBuf},
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -106,6 +106,13 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         result = invoke(&client, request) => result,
         result = watch_session(&health, HEALTH_INTERVAL, HEALTH_TIMEOUT) => result,
     };
+    let result = result.map_err(|error| {
+        if transport_error(error.as_ref()) {
+            Box::new(SessionUnavailable) as Box<dyn Error>
+        } else {
+            error
+        }
+    });
     eprintln!(
         "{}",
         serde_json::json!({"phase":"dagger", "function":function, "elapsed_ms":started.elapsed().as_millis(), "succeeded":result.is_ok()})
@@ -116,6 +123,17 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         closed?;
     }
     Ok(())
+}
+
+fn transport_error(error: &(dyn Error + 'static)) -> bool {
+    use dagger_sdk::{core::graphql_client::GraphQLError, errors::DaggerError};
+    matches!(
+        error.downcast_ref::<GraphQLError>(),
+        Some(GraphQLError::HttpError(_))
+    ) || matches!(
+        error.downcast_ref::<DaggerError>(),
+        Some(DaggerError::Query(GraphQLError::HttpError(_)))
+    )
 }
 
 async fn watch_session(
@@ -150,9 +168,16 @@ async fn invoke(client: &Query, request: Request) -> Result<(), Box<dyn Error>> 
 }
 
 async fn prepare(client: &Query, request: &Request) -> Result<Selection, Box<dyn Error>> {
-    let module = client
-        .module_source(request.module.to_string_lossy())
-        .as_module();
+    let workdir = std::env::current_dir()?;
+    let module = if let Ok(relative) = request.module.strip_prefix(&workdir) {
+        import_directory(client, &workdir)
+            .await?
+            .as_module_opts(DirectoryAsModuleOpts {
+                source_root_path: Some(relative.to_str().ok_or("module path is not UTF-8")?),
+            })
+    } else {
+        import_directory(client, &request.module).await?.as_module()
+    };
     let name = module.name().await?;
     // The pinned SDK models Void as String, but the engine correctly returns
     // null for this side effect. Keep the SDK query and accept its JSON result.
@@ -169,7 +194,7 @@ async fn prepare(client: &Query, request: &Request) -> Result<Selection, Box<dyn
         selection = selection.arg(&camel(name), value);
     }
     for (name, path) in &request.directories {
-        let directory = client.host().directory(path.to_string_lossy()).id().await?;
+        let directory = import_directory(client, path).await?.id().await?;
         selection = selection.arg(&camel(name), directory);
     }
     for (name, path) in &request.files {
@@ -186,10 +211,53 @@ async fn prepare(client: &Query, request: &Request) -> Result<Selection, Box<dyn
     Ok(selection)
 }
 
+async fn import_directory(client: &Query, path: &Path) -> Result<Directory, Box<dyn Error>> {
+    // Dagger's multi-file diffcopy can deadlock across a high-latency connection
+    // when its file request queue and HTTP/2 send window fill together. Send one
+    // archive through the standard host API, then unpack it on the engine.
+    let transfer = tempfile::tempdir()?;
+    let file = fs::File::create(transfer.path().join("source.tar"))?;
+    let mut archive = tar::Builder::new(file);
+    archive.follow_symlinks(false);
+    archive.append_dir_all(".", path)?;
+    archive.finish()?;
+    let archive = client
+        .host()
+        .directory(transfer.path().to_string_lossy())
+        .file("source.tar");
+    let directory = client
+        .container()
+        .from("ubuntu@sha256:076e7bf82319619f28dd0aa9c02ab34b055ad37100395b4f49a2ffba04fb5e11")
+        .with_file("/source.tar", archive)
+        .with_exec(vec![
+            "sh",
+            "-ec",
+            "mkdir /source && tar -xf /source.tar -C /source",
+        ])
+        .directory("/source");
+    let id = directory.id().await?;
+    Ok(client.load_directory_from_id(id))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use dagger_sdk::core::connect_params::ConnectParams;
+
+    #[test]
+    fn transport_failures_retry_and_build_failures_remain_failed() {
+        use dagger_sdk::{core::graphql_client::GraphQLError, errors::DaggerError};
+        assert!(transport_error(&GraphQLError::HttpError(
+            "connection closed".into()
+        )));
+        assert!(transport_error(&DaggerError::Query(
+            GraphQLError::HttpError("connection closed".into())
+        )));
+        assert!(!transport_error(&GraphQLError::DomainError {
+            message: "compile failed".into(),
+            fields: vec![],
+        }));
+    }
 
     async fn client(router: axum::Router) -> (Query, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
