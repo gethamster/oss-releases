@@ -284,6 +284,28 @@ unknown fields at any depth. Repeated calls reuse the same record; an unmerged
 thread branch is not observed. Reconciliation queues work; the controller and
 worker commands below execute it without access to the legacy promotion API.
 
+### Managed execution providers
+
+`GET /v1/managed/{tenant}/{project}/execution` returns the broker's ordered
+`connections` list and retains the first connection at the top level. Each
+connection provides a `binding`, stable `capacity_key`, `concurrency` (1–32,
+default 1), supported `platforms`, and its configured execution endpoints.
+`null` means installation execution; an empty list means configured providers
+are unavailable. Controllers try compatible ready connections in order and
+send the chosen binding in `x-release-execution` on the existing claim request.
+
+Releases authorizes that binding against the current project connections and
+stored build platform. Build and action leases consume the same provider slots
+across projects. Aliases for one host use the lowest slot limit in the project
+connection list; operators keep that limit consistent across projects. A full
+provider returns a null claim so the controller can try
+the next one. Post-build actions use the executor platform, independently of
+the retained artifact platform. Repeating a live operation recovers its original
+assignment and token even after connection settings change. Expired work can
+move to another provider, and the old token remains fenced. Build and action
+details expose nonsecret `execution` identity and its `expires_at` lease time;
+the assignment remains visible after completion without changing build identity.
+
 ### Managed worker handoff
 
 The trusted controller claims a build using current project configuration:

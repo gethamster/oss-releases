@@ -428,8 +428,11 @@ async fn build(
     let actions = store
         .build_actions(&tenant, &project, &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let execution = store
+        .execution_assignment("build", &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     Ok(Json(
-        serde_json::json!({"build":build,"result":result,"publications":publications,"actions":actions}),
+        serde_json::json!({"build":build,"result":result,"publications":publications,"actions":actions,"execution":execution}),
     ))
 }
 

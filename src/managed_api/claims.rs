@@ -51,16 +51,41 @@ pub(super) async fn claim(
         if !stored {
             return Ok(None);
         }
-        super::execution::authorize_claim(&api, &headers, &tenant, &project)?;
-        let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let worker = format!("dispatch:{operation}");
+        let now = chrono::Utc::now().timestamp();
+        if let Some(claim) = store
+            .recover_build_claim(&tenant, &project, &id, &worker, now)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        {
+            return if super::execution::matches_assignment(&headers, claim.execution.as_ref()) {
+                Ok(Some(claim))
+            } else {
+                Err(StatusCode::CONFLICT)
+            };
+        }
+        let Some(build) = store
+            .find_build(&tenant, &project, &id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        else {
+            return Ok(None);
+        };
+        let execution = super::execution::authorize_claim(
+            &api,
+            &headers,
+            &tenant,
+            &project,
+            &build.configuration.platform,
+        )?;
         store
-            .claim_build(
+            .claim_build_with_execution(
                 &tenant,
                 &project,
                 &id,
-                &format!("dispatch:{operation}"),
+                &worker,
                 chrono::Utc::now().timestamp(),
                 i64::from(input.lease_seconds),
+                execution.as_ref(),
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     })
@@ -105,5 +130,97 @@ pub(super) async fn renew(
         Ok(StatusCode::NO_CONTENT)
     } else {
         Err(StatusCode::CONFLICT)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::{collections::BTreeSet, sync::Arc};
+
+    #[tokio::test]
+    async fn replay_recovers_the_original_assignment_without_resolving_connections() {
+        let root = tempfile::tempdir().unwrap();
+        let api = Api {
+            database: root.path().join("releases.db"),
+            artifact_spool: None,
+            scopes: Arc::new(BTreeSet::from([super::super::Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            publication_scopes: Arc::default(),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("isolated-claim-test".into()),
+            preparation_token: None,
+        };
+        let store = Store::open(&api.database).unwrap();
+        let source = releases::source::MergedRevision {
+            schema_version: 1,
+            tenant_id: "tenant".into(),
+            project_id: "project".into(),
+            repository_id: "repo".into(),
+            branch_ref: "refs/heads/main".into(),
+            commit_sha: "a".repeat(40),
+            tree_sha: "b".repeat(40),
+        };
+        let config=serde_json::from_value(serde_json::json!({"mode":"build_only","revision":1,"repository_id":"repo","branch":"main","recipe":"recipe.json","recipe_sha256":"c".repeat(64),"platform":"linux/amd64","required_checks":[]})).unwrap();
+        let source_id = store.record_source(&source).unwrap();
+        let build = store
+            .enqueue_build("tenant", "project", &source_id, config)
+            .unwrap();
+        let operation = Uuid::new_v4();
+        let expected = store
+            .claim_build_with_execution(
+                "tenant",
+                "project",
+                &build.id,
+                &format!("dispatch:{operation}"),
+                chrono::Utc::now().timestamp(),
+                60,
+                Some(&releases::managed::ExecutionCapacity {
+                    binding: "removed-provider".into(),
+                    capacity_key: "host".into(),
+                    concurrency: 1,
+                }),
+            )
+            .unwrap()
+            .unwrap();
+        drop(store);
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "authorization",
+            "Bearer isolated-claim-test".parse().unwrap(),
+        );
+        headers.insert("x-release-execution", "removed-provider".parse().unwrap());
+        let response = claim(
+            State(api.clone()),
+            headers.clone(),
+            Path(("tenant".into(), "project".into(), build.id.clone())),
+            Json(ClaimInput {
+                operation_id: operation.to_string(),
+                lease_seconds: 3600,
+            }),
+        )
+        .await
+        .unwrap();
+        let bytes = axum::body::to_bytes(response.into_body(), 65536)
+            .await
+            .unwrap();
+        let actual: releases::managed::Claim = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(actual.token, expected.token);
+        assert_eq!(actual.execution, expected.execution);
+        assert_eq!(actual.expires_at, expected.expires_at);
+        headers.insert("x-release-execution", "different-provider".parse().unwrap());
+        let result = claim(
+            State(api),
+            headers,
+            Path(("tenant".into(), "project".into(), build.id)),
+            Json(ClaimInput {
+                operation_id: operation.to_string(),
+                lease_seconds: 60,
+            }),
+        )
+        .await;
+        assert_eq!(result.unwrap_err(), StatusCode::CONFLICT);
     }
 }

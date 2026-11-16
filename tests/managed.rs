@@ -1359,3 +1359,285 @@ fn concurrent_action_polls_create_each_action_once_and_idle_polls_skip_the_write
     assert!(started.elapsed() < std::time::Duration::from_secs(2));
     raw.execute_batch("ROLLBACK").unwrap();
 }
+
+#[test]
+fn execution_capacity_is_atomic_across_projects_and_recovers_without_double_counting() {
+    use releases::managed::ExecutionCapacity;
+    let root = tempfile::tempdir().unwrap();
+    let path = root.path().join("capacity.db");
+    let store = Store::open(&path).unwrap();
+    let builds: Vec<_> = (0..8)
+        .map(|index| {
+            let mut source = source();
+            source.project_id = format!("project-{index}");
+            let source_id = store.record_source(&source).unwrap();
+            store
+                .enqueue_build("tenant", &source.project_id, &source_id, configuration())
+                .unwrap()
+        })
+        .collect();
+    let barrier = std::sync::Arc::new(std::sync::Barrier::new(builds.len()));
+    let workers: Vec<_> = builds
+        .iter()
+        .cloned()
+        .map(|build| {
+            let path = path.clone();
+            let barrier = barrier.clone();
+            std::thread::spawn(move || {
+                let store = Store::open(path).unwrap();
+                let execution = ExecutionCapacity {
+                    binding: format!("{}-alias", build.source.project_id),
+                    capacity_key: "shared-linux".into(),
+                    concurrency: 2,
+                };
+                barrier.wait();
+                store
+                    .claim_build_with_execution(
+                        "tenant",
+                        &build.source.project_id,
+                        &build.id,
+                        "operation",
+                        100,
+                        30,
+                        Some(&execution),
+                    )
+                    .unwrap()
+            })
+        })
+        .collect();
+    let claims: Vec<_> = workers
+        .into_iter()
+        .filter_map(|worker| worker.join().unwrap())
+        .collect();
+    assert_eq!(
+        claims.len(),
+        2,
+        "aliases and projects share the same two slots"
+    );
+    let claim = &claims[0];
+    let assignment = claim.execution.as_ref().unwrap();
+    let recovered = store
+        .recover_build_claim(
+            "tenant",
+            &claim.build.source.project_id,
+            &claim.build.id,
+            "operation",
+            101,
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.token, claim.token);
+    assert_eq!(recovered.expires_at, 130);
+    assert_eq!(recovered.execution.as_ref(), Some(assignment));
+    assert!(
+        store
+            .recover_build_claim(
+                "other",
+                &claim.build.source.project_id,
+                &claim.build.id,
+                "operation",
+                101
+            )
+            .unwrap()
+            .is_none()
+    );
+    let unclaimed = builds
+        .iter()
+        .find(|build| !claims.iter().any(|claim| claim.build.id == build.id))
+        .unwrap();
+    let same = ExecutionCapacity {
+        binding: "another-alias".into(),
+        capacity_key: "shared-linux".into(),
+        concurrency: 2,
+    };
+    assert!(
+        store
+            .claim_build_with_execution(
+                "tenant",
+                &unclaimed.source.project_id,
+                &unclaimed.id,
+                "other",
+                101,
+                30,
+                Some(&same)
+            )
+            .unwrap()
+            .is_none()
+    );
+    let fallback = ExecutionCapacity {
+        binding: "mac".into(),
+        capacity_key: "mac-host".into(),
+        concurrency: 1,
+    };
+    let moved = store
+        .claim_build_with_execution(
+            "tenant",
+            &claim.build.source.project_id,
+            &claim.build.id,
+            "replacement",
+            130,
+            30,
+            Some(&fallback),
+        )
+        .unwrap()
+        .unwrap();
+    assert_ne!(moved.token, claim.token);
+    assert_eq!(moved.execution.unwrap().binding, "mac");
+    assert!(
+        !store
+            .renew_build(
+                "tenant",
+                &claim.build.source.project_id,
+                &claim.build.id,
+                &claim.token,
+                131,
+                30
+            )
+            .unwrap()
+    );
+    assert!(
+        store
+            .claim_build_with_execution(
+                "tenant",
+                &unclaimed.source.project_id,
+                &unclaimed.id,
+                "other",
+                130,
+                30,
+                Some(&same)
+            )
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn build_and_action_share_capacity_and_completion_releases_it() {
+    use releases::managed::{Bindings, ExecutionCapacity, Project};
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("capacity.db")).unwrap();
+    let mut config = configuration();
+    config.mode = Mode::Publish;
+    config.publication = Some(Bindings::default());
+    let project:Project=serde_json::from_value(serde_json::json!({"source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":"/unused","branch":"main"},"mode":"publish","revision":1,"recipe":config.recipe,"platform":config.platform,"required_checks":config.required_checks,"publication":{}})).unwrap();
+    store.configure_project(&project).unwrap();
+    let source_id = store.record_source(&source()).unwrap();
+    let build = store
+        .enqueue_build("tenant", "project", &source_id, config)
+        .unwrap();
+    let execution = ExecutionCapacity {
+        binding: "linux".into(),
+        capacity_key: "shared".into(),
+        concurrency: 1,
+    };
+    let claim = store
+        .claim_build_with_execution(
+            "tenant",
+            "project",
+            &build.id,
+            "build",
+            1,
+            60,
+            Some(&execution),
+        )
+        .unwrap()
+        .unwrap();
+    store
+        .finish_build(
+            "tenant",
+            "project",
+            &build.id,
+            &claim.token,
+            2,
+            Outcome::Succeeded {
+                checks: vec![Check {
+                    name: "test".into(),
+                    passed: true,
+                    evidence_sha256: "d".repeat(64),
+                }],
+                artifacts: vec![],
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .execution_assignment("build", &build.id)
+            .unwrap()
+            .unwrap()
+            .binding,
+        "linux"
+    );
+    let action = store
+        .pending_actions("tenant", "project", 10)
+        .unwrap()
+        .remove(0);
+    let mut another = source();
+    another.project_id = "other".into();
+    let another_source = store.record_source(&another).unwrap();
+    let another_build = store
+        .enqueue_build("tenant", "other", &another_source, configuration())
+        .unwrap();
+    let busy = store
+        .claim_build_with_execution(
+            "tenant",
+            "other",
+            &another_build.id,
+            "other",
+            3,
+            60,
+            Some(&execution),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .claim_action_with_execution(
+                "tenant",
+                "project",
+                &action.id,
+                "publish",
+                3,
+                60,
+                Some(&execution)
+            )
+            .unwrap()
+            .is_none()
+    );
+    let action_claim = store
+        .claim_action_with_execution(
+            "tenant",
+            "project",
+            &action.id,
+            "publish",
+            63,
+            60,
+            Some(&execution),
+        )
+        .unwrap()
+        .unwrap();
+    let recovered = store
+        .recover_action_claim("tenant", "project", &action.id, "publish", 64)
+        .unwrap()
+        .unwrap();
+    assert_eq!(recovered.token, action_claim.token);
+    assert_eq!(recovered.expires_at, 123);
+    assert!(
+        store
+            .claim_build_with_execution(
+                "tenant",
+                "other",
+                &another_build.id,
+                "new",
+                64,
+                60,
+                Some(&execution)
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        !store
+            .renew_build("tenant", "other", &another_build.id, &busy.token, 64, 30)
+            .unwrap()
+    );
+}

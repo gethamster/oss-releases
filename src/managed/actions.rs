@@ -57,6 +57,8 @@ pub struct ActionClaim {
     pub build: Build,
     pub token: String,
     pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<super::ExecutionAssignment>,
 }
 impl Action {
     pub fn identity(build: &str, phase: Phase) -> String {
@@ -264,6 +266,20 @@ impl Store {
         now: i64,
         seconds: i64,
     ) -> Result<Option<ActionClaim>, Box<dyn Error>> {
+        self.claim_action_with_execution(tenant, project, id, worker, now, seconds, None)
+    }
+    /// Claim an action within the selected provider's shared capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_action_with_execution(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        worker: &str,
+        now: i64,
+        seconds: i64,
+        execution: Option<&super::ExecutionCapacity>,
+    ) -> Result<Option<ActionClaim>, Box<dyn Error>> {
         if worker.is_empty() || worker.len() > 256 || now < 0 || !(1..=3600).contains(&seconds) {
             return Err("invalid action claim".into());
         }
@@ -289,6 +305,7 @@ impl Store {
         {
             return Ok(None);
         }
+        let assignment = self.execution_assignment("action", id)?;
         let prior: Option<(String, String, i64)> = tx
             .query_row(
                 "SELECT worker,token,expires_at FROM managed_action_leases WHERE action_id=?1",
@@ -299,16 +316,22 @@ impl Store {
         if let Some((owner, token, expires_at)) = prior
             && expires_at > now
         {
-            return Ok((owner == worker).then_some(ActionClaim {
+            return Ok((owner == worker
+                && super::allocation::matches_capacity(assignment.as_ref(), execution))
+            .then_some(ActionClaim {
                 action,
                 build,
                 token,
                 expires_at,
+                execution: assignment,
             }));
         }
         // A live deployment must settle under its existing lease even after
         // source advances. Only a new lease requires the selected build.
         if action.phase == Phase::Deployment && !self.deployment_selected(&build)? {
+            return Ok(None);
+        }
+        if !super::allocation::reserve(&tx, "action", id, execution, now)? {
             return Ok(None);
         }
         if action.state != ActionState::Running {
@@ -336,6 +359,7 @@ impl Store {
             build,
             token,
             expires_at,
+            execution: execution.map(|selected| selected.assignment(expires_at)),
         }))
     }
     pub fn has_live_action_claim(

@@ -477,6 +477,10 @@ impl Store {
         };
         drop(statement);
         for id in &ids {
+            self.conn.execute(
+                "DELETE FROM managed_execution_assignments WHERE kind='build' AND job_id=?1",
+                [id],
+            )?;
             // An expired lease goes first: it refers to the build.
             self.conn
                 .execute("DELETE FROM managed_build_leases WHERE build_id=?1", [id])?;

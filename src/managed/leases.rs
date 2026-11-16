@@ -11,6 +11,8 @@ pub struct Claim {
     pub build: Build,
     pub token: String,
     pub expires_at: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub execution: Option<super::ExecutionAssignment>,
 }
 
 fn expiry(now: i64, seconds: i64) -> Result<i64, Box<dyn Error>> {
@@ -53,6 +55,21 @@ impl Store {
         now: i64,
         seconds: i64,
     ) -> Result<Option<Claim>, Box<dyn Error>> {
+        self.claim_build_with_execution(tenant, project, id, worker, now, seconds, None)
+    }
+
+    /// Claim work within the selected provider's shared capacity.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_build_with_execution(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        worker: &str,
+        now: i64,
+        seconds: i64,
+        execution: Option<&super::ExecutionCapacity>,
+    ) -> Result<Option<Claim>, Box<dyn Error>> {
         let expires_at = expiry(now, seconds)?;
         if worker.is_empty() || worker.len() > 256 || worker.chars().any(char::is_control) {
             return Err("invalid managed build worker".into());
@@ -86,6 +103,7 @@ impl Store {
                 }
             }
         }
+        let assignment = self.execution_assignment("build", id)?;
         let prior: Option<(String, String, i64)> = tx
             .query_row(
                 "SELECT worker,token,expires_at FROM managed_build_leases WHERE build_id=?1",
@@ -96,11 +114,17 @@ impl Store {
         if let Some((owner, token, expires_at)) = prior
             && expires_at > now
         {
-            return Ok((owner == worker).then_some(Claim {
+            return Ok((owner == worker
+                && super::allocation::matches_capacity(assignment.as_ref(), execution))
+            .then_some(Claim {
                 build,
                 token,
                 expires_at,
+                execution: assignment,
             }));
+        }
+        if !super::allocation::reserve(&tx, "build", id, execution, now)? {
+            return Ok(None);
         }
         let token = uuid::Uuid::new_v4().to_string();
         let changed = tx.execute(
@@ -126,6 +150,7 @@ impl Store {
             build,
             token,
             expires_at,
+            execution: execution.map(|selected| selected.assignment(expires_at)),
         }))
     }
 

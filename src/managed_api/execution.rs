@@ -56,9 +56,112 @@ pub(super) fn authorize_claim(
     headers: &HeaderMap,
     tenant: &str,
     project: &str,
-) -> Result<(), StatusCode> {
+    platform: &str,
+) -> Result<Option<releases::managed::ExecutionCapacity>, StatusCode> {
     let selected = resolve(tenant, project, broker_token(api, headers))?;
-    check_binding(headers, &selected)
+    selected_capacity(headers, &selected, platform)
+}
+
+pub(super) fn matches_assignment(
+    headers: &HeaderMap,
+    assignment: Option<&releases::managed::ExecutionAssignment>,
+) -> bool {
+    let supplied = headers
+        .get("x-release-execution")
+        .and_then(|v| v.to_str().ok());
+    supplied == assignment.map(|a| a.binding.as_str())
+}
+
+fn selected_capacity(
+    headers: &HeaderMap,
+    selected: &serde_json::Value,
+    platform: &str,
+) -> Result<Option<releases::managed::ExecutionCapacity>, StatusCode> {
+    let supplied = headers
+        .get("x-release-execution")
+        .and_then(|v| v.to_str().ok());
+    if selected.is_null() && supplied.is_none() {
+        return Ok(None);
+    }
+    let candidates: Vec<&serde_json::Value> = match selected.get("connections") {
+        Some(value) => value
+            .as_array()
+            .ok_or(StatusCode::BAD_GATEWAY)?
+            .iter()
+            .collect(),
+        None => vec![selected],
+    };
+    let candidate = candidates
+        .iter()
+        .copied()
+        .find(|candidate| {
+            candidate
+                .get("binding")
+                .and_then(|v| v.as_str())
+                .is_some_and(|binding| Some(binding) == supplied)
+        })
+        .ok_or(StatusCode::CONFLICT)?;
+    if !compatible(candidate, platform) {
+        return Err(StatusCode::CONFLICT);
+    }
+    let binding = candidate["binding"]
+        .as_str()
+        .ok_or(StatusCode::BAD_GATEWAY)?;
+    let key = candidate
+        .get("capacity_key")
+        .and_then(|v| v.as_str())
+        .unwrap_or(binding);
+    let concurrency = match candidate.get("concurrency") {
+        None => 1,
+        Some(value) => value
+            .as_u64()
+            .filter(|value| (1..=32).contains(value))
+            .ok_or(StatusCode::BAD_GATEWAY)? as u32,
+    };
+    let concurrency = candidates
+        .iter()
+        .filter(|other| other.get("capacity_key").and_then(|value| value.as_str()) == Some(key))
+        .try_fold(concurrency, |limit, other| {
+            let slots = other
+                .get("concurrency")
+                .map_or(Some(1), |value| value.as_u64())
+                .filter(|value| (1..=32).contains(value))
+                .ok_or(StatusCode::BAD_GATEWAY)?;
+            Ok::<_, StatusCode>(limit.min(slots as u32))
+        })?;
+    if [binding, key]
+        .iter()
+        .any(|value| value.is_empty() || value.len() > 1024 || value.chars().any(char::is_control))
+    {
+        return Err(StatusCode::BAD_GATEWAY);
+    }
+    Ok(Some(releases::managed::ExecutionCapacity {
+        binding: binding.into(),
+        capacity_key: key.into(),
+        concurrency,
+    }))
+}
+
+fn compatible(candidate: &serde_json::Value, platform: &str) -> bool {
+    let platform_supported = candidate.get("platforms").map_or(
+        platform == "linux/amd64" || platform == "darwin/arm64",
+        |platforms| {
+            platforms
+                .as_array()
+                .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(platform)))
+        },
+    );
+    let endpoint = if platform.starts_with("darwin/") {
+        "native"
+    } else {
+        "dagger"
+    };
+    platform_supported
+        && candidate
+            .get(endpoint)
+            .and_then(|value| value.get("port"))
+            .and_then(|port| port.as_u64())
+            .is_some_and(|port| (1..=65535).contains(&port))
 }
 
 fn broker_token<'a>(api: &'a Api, headers: &HeaderMap) -> &'a str {
@@ -68,17 +171,6 @@ fn broker_token<'a>(api: &'a Api, headers: &HeaderMap) -> &'a str {
             .expect("verified preparation token")
     } else {
         &api.token
-    }
-}
-
-fn check_binding(headers: &HeaderMap, selected: &serde_json::Value) -> Result<(), StatusCode> {
-    let supplied = headers
-        .get("x-release-execution")
-        .and_then(|v| v.to_str().ok());
-    match selected.get("binding").and_then(|v| v.as_str()) {
-        Some(binding) if supplied == Some(binding) => Ok(()),
-        None if selected.is_null() && supplied.is_none() => Ok(()),
-        _ => Err(StatusCode::CONFLICT),
     }
 }
 
@@ -99,30 +191,34 @@ pub(super) async fn connection(
 mod tests {
     use super::*;
     #[test]
-    fn legacy_claim_cannot_take_selected_external_work() {
+    fn selection_requires_membership_and_compatible_runtime() {
         let mut headers = HeaderMap::new();
-        let connection = serde_json::json!({"binding":"selected:1:network:2"});
-        assert!(check_binding(&headers, &serde_json::Value::Null).is_ok());
-        assert_eq!(
-            check_binding(&headers, &connection),
-            Err(StatusCode::CONFLICT)
+        let connection = serde_json::json!({"connections":[
+            {"binding":"linux","capacity_key":"host","platforms":["linux/amd64"],"dagger":{"port":2345}},
+            {"binding":"mac","capacity_key":"mac","platforms":["darwin/arm64"],"native":{"port":22}}
+        ]});
+        assert!(
+            selected_capacity(&headers, &serde_json::Value::Null, "linux/amd64")
+                .unwrap()
+                .is_none()
         );
-        headers.insert(
-            "x-release-execution",
-            "selected:1:network:1".parse().unwrap(),
-        );
-        assert_eq!(
-            check_binding(&headers, &connection),
-            Err(StatusCode::CONFLICT)
-        );
-        headers.insert(
-            "x-release-execution",
-            "selected:1:network:2".parse().unwrap(),
-        );
-        assert!(check_binding(&headers, &connection).is_ok());
-        assert_eq!(
-            check_binding(&headers, &serde_json::Value::Null),
-            Err(StatusCode::CONFLICT)
+        assert!(selected_capacity(&headers, &connection, "linux/amd64").is_err());
+        headers.insert("x-release-execution", "linux".parse().unwrap());
+        let capacity = selected_capacity(&headers, &connection, "linux/amd64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(capacity.capacity_key, "host");
+        assert_eq!(capacity.concurrency, 1);
+        assert!(selected_capacity(&headers, &connection, "darwin/arm64").is_err());
+        headers.insert("x-release-execution", "mac".parse().unwrap());
+        assert!(selected_capacity(&headers, &connection, "darwin/arm64").is_ok());
+        assert!(
+            selected_capacity(
+                &headers,
+                &serde_json::json!({"connections":[]}),
+                "darwin/arm64"
+            )
+            .is_err()
         );
     }
 }

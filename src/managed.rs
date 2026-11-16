@@ -34,6 +34,8 @@ pub use secrets::{Bindings, SecretBinding};
 pub use transfer::{BuildTransfer, GitSource, RemoteArtifact, Upload};
 mod actions;
 pub use actions::{Action, ActionClaim, ActionState, Phase};
+mod allocation;
+pub use allocation::{ExecutionAssignment, ExecutionCapacity};
 mod leases;
 pub use leases::Claim;
 mod results;
@@ -314,6 +316,11 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         token TEXT NOT NULL,
         expires_at INTEGER NOT NULL
     );
+    CREATE TABLE IF NOT EXISTS managed_execution_assignments (
+        kind TEXT NOT NULL, job_id TEXT NOT NULL, binding TEXT NOT NULL, capacity_key TEXT NOT NULL,
+        PRIMARY KEY(kind,job_id)
+    );
+    CREATE INDEX IF NOT EXISTS managed_execution_capacity ON managed_execution_assignments(capacity_key);
     CREATE TABLE IF NOT EXISTS managed_build_results (
         build_id TEXT PRIMARY KEY REFERENCES managed_builds(id),
         token TEXT NOT NULL,

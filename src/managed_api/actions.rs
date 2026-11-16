@@ -73,7 +73,12 @@ pub(super) async fn detail(
         .find_build(&tenant, &project, &action.build_id)
         .map_err(internal("actions.detail"))?
         .ok_or(StatusCode::NOT_FOUND)?;
-    Ok(Json(serde_json::json!({"action":action,"build":build})))
+    let execution = store
+        .execution_assignment("action", &id)
+        .map_err(internal("actions.detail"))?;
+    Ok(Json(
+        serde_json::json!({"action":action,"build":build,"execution":execution}),
+    ))
 }
 pub(super) async fn claim(
     State(api): State<Api>,
@@ -89,16 +94,29 @@ pub(super) async fn claim(
         return Err(StatusCode::BAD_REQUEST);
     }
     let result = tokio::task::spawn_blocking(move || {
-        super::execution::authorize_claim(&api, &headers, &tenant, &project)?;
-        Store::open(api.database)
+        let store = Store::open(&api.database).map_err(internal("actions.claim"))?;
+        let now = chrono::Utc::now().timestamp();
+        if let Some(claim) = store
+            .recover_action_claim(&tenant, &project, &id, &worker, now)
             .map_err(internal("actions.claim"))?
-            .claim_action(
+        {
+            return if super::execution::matches_assignment(&headers, claim.execution.as_ref()) {
+                Ok(Some(claim))
+            } else {
+                Err(StatusCode::CONFLICT)
+            };
+        }
+        let execution =
+            super::execution::authorize_claim(&api, &headers, &tenant, &project, "linux/amd64")?;
+        store
+            .claim_action_with_execution(
                 &tenant,
                 &project,
                 &id,
                 &worker,
                 chrono::Utc::now().timestamp(),
                 input.lease_seconds.into(),
+                execution.as_ref(),
             )
             .map_err(internal("actions.claim"))
     })
