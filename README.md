@@ -842,6 +842,22 @@ controller keeps the source snapshot and result spool on the Releases host.
 command-line contract; it does not launch a Dagger SDK session. Native execution
 accepts secret-free build/check jobs only.
 
+Set `RELEASES_BUILD_TRANSFER_URL` to the reachable Releases HTTPS origin and
+`RELEASES_BUILD_STORAGE` to a private `S3Destination` configuration to enable
+direct transfer for external Dagger builds. The controller obtains a build-scoped
+capability from `POST .../builds/{id}/transfer` under its current claim and passes
+it through worker stdin. Dagger checks out the frozen Git commit through the
+read-only Releases Git endpoint, verifies its tree, and creates any required
+source bundles on the engine. Repository credentials remain in Releases.
+
+Dagger uploads outputs directly to object storage using object-specific signed
+PUT URLs. Releases verifies their sizes and SHA-256 digests before retaining
+them and accepting completion. Transient upload failures retry the same managed
+operation and reuse Dagger's completed build work. Capabilities expire with the
+claim. Storage credentials remain in Releases. Publication and deployment
+actions obtain their input artifacts through signed GET URLs, preserving the
+existing artifact identities and action leases.
+
 `RELEASES_BUILD_CONNECTIONS=true` enables resolution of project build connections
 through the configured Studio source broker. `GET .../execution` returns the
 private connection to an authorized controller with `Cache-Control: no-store`.

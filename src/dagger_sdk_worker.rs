@@ -194,7 +194,14 @@ async fn prepare(client: &Query, request: &Request) -> Result<Selection, Box<dyn
     let workdir = std::env::current_dir()?;
     let module_path = request.module.canonicalize()?;
     let module = if let Some(transfer) = &request.transfer {
-        let source = git_directory(client, &transfer.sources["source"]).await?;
+        let source = git_directory(
+            client,
+            transfer
+                .sources
+                .get("source")
+                .ok_or("build source is missing")?,
+        )
+        .await?;
         let relative = module_path
             .strip_prefix(&workdir)?
             .to_str()
@@ -343,7 +350,7 @@ async fn upload_artifacts(
     directory: Directory,
     transfer: &releases::managed::BuildTransfer,
 ) -> Result<Vec<releases::managed::Artifact>, Box<dyn Error>> {
-    const SCRIPT: &str = r#"import hashlib,json,os,pathlib,urllib.request
+    const SCRIPT: &str = r#"import hashlib,json,os,pathlib,time,urllib.error,urllib.request
 root=pathlib.Path('/output')
 artifacts=[]
 for path in sorted(root.rglob('*')):
@@ -354,21 +361,41 @@ for path in sorted(root.rglob('*')):
 if len(artifacts)>1024 or sum(a['size'] for a in artifacts)>2147483648: raise ValueError('artifact limit exceeded')
 base=os.environ['TRANSFER_ENDPOINT']
 headers={'Authorization':'Bearer '+os.environ['TRANSFER_TOKEN'],'Content-Type':'application/json'}
-for artifact in artifacts:
- request=urllib.request.Request(base+'/upload',data=json.dumps(artifact).encode(),headers=headers,method='POST')
- with urllib.request.urlopen(request,timeout=60) as response: upload=json.load(response)
+def request_json(path, artifact):
+ request=urllib.request.Request(base+path,data=json.dumps(artifact).encode(),headers=headers,method='POST')
+ with urllib.request.urlopen(request,timeout=300) as response:
+  body=response.read()
+  return json.loads(body) if body else None
+def retry(operation):
+ for attempt in range(3):
+  try:
+   return operation()
+  except (OSError, urllib.error.URLError) as error:
+   if isinstance(error,urllib.error.HTTPError) and error.code < 500 and error.code not in (401,408,409,429): raise
+   if attempt == 2: raise RuntimeError('remote artifact transfer unavailable') from None
+   time.sleep(2 ** attempt)
+def put(artifact, url):
  with (root/artifact['name']).open('rb') as stream:
-  request=urllib.request.Request(upload['url'],data=stream,headers={'Content-Length':str(artifact['size'])},method='PUT')
+  request=urllib.request.Request(url,data=stream,headers={'Content-Length':str(artifact['size'])},method='PUT')
   with urllib.request.urlopen(request,timeout=300) as response: response.read()
- request=urllib.request.Request(base+'/retain',data=json.dumps(artifact).encode(),headers=headers,method='POST')
- with urllib.request.urlopen(request,timeout=300) as response: response.read()
+for artifact in artifacts:
+ upload=retry(lambda: request_json('/upload',artifact))
+ retry(lambda: put(artifact,upload['url']))
+ retry(lambda: request_json('/retain',artifact))
 print(json.dumps(artifacts))
 "#;
     let value = client.container().from("docker.io/library/python:3.12-alpine@sha256:5789aa194f757888f41fa3d48e14b6feaa1b57c0af0b56fcb1372d6474d3bff0")
         .with_directory("/output", directory)
         .with_env_variable("TRANSFER_ENDPOINT", &transfer.endpoint)
         .with_secret_variable("TRANSFER_TOKEN", client.set_secret("build-transfer", &transfer.token))
-        .with_exec(vec!["python3", "-c", SCRIPT]).stdout().await?;
+        .with_exec(vec!["python3", "-c", SCRIPT]).stdout().await
+        .map_err(|error| -> Box<dyn Error> {
+            if error.to_string().contains("remote artifact transfer unavailable") {
+                Box::new(SessionUnavailable)
+            } else {
+                Box::new(error)
+            }
+        })?;
     Ok(serde_json::from_str(&value)?)
 }
 
