@@ -88,6 +88,7 @@ impl Snapshot {
         if tree != revision.tree_sha {
             return Err("worker source archive differs from the approved tree".into());
         }
+        fs::remove_dir_all(directory.path().join(".git"))?;
         Ok(Self {
             directory,
             revision,

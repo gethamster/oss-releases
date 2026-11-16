@@ -224,11 +224,7 @@ fn snapshots_only_the_selected_merged_branch_without_changing_it() {
         std::fs::read_to_string(imported.path().join("app.txt")).unwrap(),
         "merged"
     );
-    assert!(
-        !std::fs::read_to_string(imported.path().join(".git/config"))
-            .unwrap()
-            .contains("remote")
-    );
+    assert!(!imported.path().join(".git").exists());
     let mut bad_archive = tar::Builder::new(Vec::new());
     let mut header = tar::Header::new_gnu();
     header.set_size(7);

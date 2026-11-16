@@ -5,7 +5,14 @@ use dagger_sdk::{
     logging::StdLogger,
 };
 use serde::Deserialize;
-use std::{collections::BTreeMap, error::Error, io::Read, path::PathBuf, sync::Arc, time::Instant};
+use std::{
+    collections::BTreeMap,
+    error::Error,
+    io::Read,
+    path::PathBuf,
+    sync::Arc,
+    time::{Duration, Instant},
+};
 
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -66,9 +73,9 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         "{}",
         serde_json::json!({"phase":"dagger", "function":function, "elapsed_ms":started.elapsed().as_millis(), "succeeded":result.is_ok()})
     );
-    let closed = process.shutdown().await;
+    let closed = tokio::time::timeout(Duration::from_secs(10), process.shutdown()).await;
     result?;
-    closed?;
+    closed??;
     Ok(())
 }
 
