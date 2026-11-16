@@ -169,14 +169,15 @@ async fn invoke(client: &Query, request: Request) -> Result<(), Box<dyn Error>> 
 
 async fn prepare(client: &Query, request: &Request) -> Result<Selection, Box<dyn Error>> {
     let workdir = std::env::current_dir()?;
-    let module = if let Ok(relative) = request.module.strip_prefix(&workdir) {
+    let module_path = request.module.canonicalize()?;
+    let module = if let Ok(relative) = module_path.strip_prefix(&workdir) {
         import_directory(client, &workdir)
             .await?
             .as_module_opts(DirectoryAsModuleOpts {
                 source_root_path: Some(relative.to_str().ok_or("module path is not UTF-8")?),
             })
     } else {
-        import_directory(client, &request.module).await?.as_module()
+        import_directory(client, &module_path).await?.as_module()
     };
     let name = module.name().await?;
     // The pinned SDK models Void as String, but the engine correctly returns
