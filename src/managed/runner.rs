@@ -640,7 +640,7 @@ impl DaggerRunner {
             "function": function, "arguments": arguments, "directories": directories, "files": files,
             "secrets": secret_arguments, "output": output,
             "transfer": self.transfer,
-            "source_inputs_argument": recipe.inputs_argument(),
+            "source_inputs_argument": action.is_none().then(|| recipe.inputs_argument()).flatten(),
             "timeout_ms": deadline.saturating_duration_since(Instant::now()).as_millis() as u64
         }))?;
         let native = self.engine.starts_with("native://");
