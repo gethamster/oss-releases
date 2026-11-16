@@ -114,9 +114,21 @@ impl Store {
         if let Some((owner, token, expires_at)) = prior
             && expires_at > now
         {
-            return Ok((owner == worker
-                && super::allocation::matches_capacity(assignment.as_ref(), execution))
-            .then_some(Claim {
+            if owner != worker {
+                return Ok(None);
+            }
+            let assignment = if assignment.is_none() && execution.is_some() {
+                if !super::allocation::reserve(&tx, "build", id, execution, now)? {
+                    return Ok(None);
+                }
+                execution.map(|selected| selected.assignment(expires_at))
+            } else if super::allocation::matches_capacity(assignment.as_ref(), execution) {
+                assignment
+            } else {
+                return Ok(None);
+            };
+            tx.commit()?;
+            return Ok(Some(Claim {
                 build,
                 token,
                 expires_at,

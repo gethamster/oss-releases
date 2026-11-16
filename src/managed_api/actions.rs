@@ -99,6 +99,8 @@ pub(super) async fn claim(
         if let Some(claim) = store
             .recover_action_claim(&tenant, &project, &id, &worker, now)
             .map_err(internal("actions.claim"))?
+            && (claim.execution.is_some()
+                || super::execution::matches_assignment(&headers, claim.execution.as_ref()))
         {
             return if super::execution::matches_assignment(&headers, claim.execution.as_ref()) {
                 Ok(Some(claim))
@@ -106,6 +108,8 @@ pub(super) async fn claim(
                 Err(StatusCode::CONFLICT)
             };
         }
+        // A pre-allocation lease has no provider identity. Authorize and
+        // reserve its selected provider below without rotating its token.
         let execution =
             super::execution::authorize_claim(&api, &headers, &tenant, &project, "linux/amd64")?;
         store

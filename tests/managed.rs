@@ -1641,3 +1641,175 @@ fn build_and_action_share_capacity_and_completion_releases_it() {
             .unwrap()
     );
 }
+
+#[test]
+fn live_unassigned_leases_adopt_capacity_without_changing_their_fence() {
+    use releases::managed::{Bindings, ExecutionCapacity, Project};
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("upgrade.db")).unwrap();
+    let mut config = configuration();
+    config.mode = Mode::Publish;
+    config.publication = Some(Bindings::default());
+    let project:Project=serde_json::from_value(serde_json::json!({"source":{"provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo","remote":"/unused","branch":"main"},"mode":"publish","revision":1,"recipe":config.recipe,"platform":config.platform,"required_checks":config.required_checks,"publication":{}})).unwrap();
+    store.configure_project(&project).unwrap();
+    let source_id = store.record_source(&source()).unwrap();
+    let build = store
+        .enqueue_build("tenant", "project", &source_id, config)
+        .unwrap();
+    let original = store
+        .claim_build("tenant", "project", &build.id, "owner", 10, 60)
+        .unwrap()
+        .unwrap();
+    let provider = ExecutionCapacity {
+        binding: "linux".into(),
+        capacity_key: "host".into(),
+        concurrency: 1,
+    };
+    assert!(
+        store
+            .claim_build_with_execution(
+                "tenant",
+                "project",
+                &build.id,
+                "other",
+                11,
+                60,
+                Some(&provider)
+            )
+            .unwrap()
+            .is_none()
+    );
+    let adopted = store
+        .claim_build_with_execution(
+            "tenant",
+            "project",
+            &build.id,
+            "owner",
+            11,
+            3600,
+            Some(&provider),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(adopted.token, original.token);
+    assert_eq!(adopted.expires_at, original.expires_at);
+    assert_eq!(
+        store.execution_assignment("build", &build.id).unwrap(),
+        adopted.execution
+    );
+    let elsewhere = ExecutionCapacity {
+        binding: "elsewhere".into(),
+        capacity_key: "elsewhere".into(),
+        concurrency: 1,
+    };
+    assert!(
+        store
+            .claim_build_with_execution(
+                "tenant",
+                "project",
+                &build.id,
+                "owner",
+                12,
+                60,
+                Some(&elsewhere)
+            )
+            .unwrap()
+            .is_none()
+    );
+    store
+        .finish_build(
+            "tenant",
+            "project",
+            &build.id,
+            &original.token,
+            12,
+            Outcome::Succeeded {
+                checks: vec![Check {
+                    name: "test".into(),
+                    passed: true,
+                    evidence_sha256: "d".repeat(64),
+                }],
+                artifacts: vec![],
+            },
+        )
+        .unwrap();
+    let action = store
+        .pending_actions("tenant", "project", 10)
+        .unwrap()
+        .remove(0);
+    let original = store
+        .claim_action("tenant", "project", &action.id, "publisher", 13, 60)
+        .unwrap()
+        .unwrap();
+    let mut another = source();
+    another.project_id = "other".into();
+    let another_id = store.record_source(&another).unwrap();
+    let another = store
+        .enqueue_build("tenant", "other", &another_id, configuration())
+        .unwrap();
+    store
+        .claim_build_with_execution(
+            "tenant",
+            "other",
+            &another.id,
+            "occupant",
+            14,
+            2,
+            Some(&provider),
+        )
+        .unwrap()
+        .unwrap();
+    assert!(
+        store
+            .claim_action_with_execution(
+                "tenant",
+                "project",
+                &action.id,
+                "publisher",
+                15,
+                60,
+                Some(&provider)
+            )
+            .unwrap()
+            .is_none()
+    );
+    assert!(
+        store
+            .execution_assignment("action", &action.id)
+            .unwrap()
+            .is_none()
+    );
+    let adopted = store
+        .claim_action_with_execution(
+            "tenant",
+            "project",
+            &action.id,
+            "publisher",
+            16,
+            3600,
+            Some(&provider),
+        )
+        .unwrap()
+        .unwrap();
+    assert_eq!(adopted.token, original.token);
+    assert_eq!(adopted.expires_at, original.expires_at);
+    assert_eq!(adopted.action.attempt, original.action.attempt);
+    assert_eq!(
+        store.execution_assignment("action", &action.id).unwrap(),
+        adopted.execution
+    );
+    assert!(
+        store
+            .claim_action_with_execution(
+                "tenant",
+                "project",
+                &action.id,
+                "publisher",
+                17,
+                60,
+                Some(&elsewhere)
+            )
+            .unwrap()
+            .is_none()
+    );
+}
