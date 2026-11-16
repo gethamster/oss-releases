@@ -360,7 +360,7 @@ for path in sorted(root.rglob('*')):
  artifacts.append({'name':str(path.relative_to(root)),'sha256':digest,'size':path.stat().st_size})
 if len(artifacts)>1024 or sum(a['size'] for a in artifacts)>2147483648: raise ValueError('artifact limit exceeded')
 base=os.environ['TRANSFER_ENDPOINT']
-headers={'Authorization':'Bearer '+os.environ['TRANSFER_TOKEN'],'Content-Type':'application/json'}
+headers={'Authorization':'Bearer '+os.environ['TRANSFER_TOKEN'],'Content-Type':'application/json','User-Agent':'Releases/1'}
 def request_json(path, artifact):
  request=urllib.request.Request(base+path,data=json.dumps(artifact).encode(),headers=headers,method='POST')
  with urllib.request.urlopen(request,timeout=300) as response:
@@ -376,7 +376,7 @@ def retry(operation):
    time.sleep(2 ** attempt)
 def put(artifact, url):
  with (root/artifact['name']).open('rb') as stream:
-  request=urllib.request.Request(url,data=stream,headers={'Content-Length':str(artifact['size'])},method='PUT')
+  request=urllib.request.Request(url,data=stream,headers={'Content-Length':str(artifact['size']),'User-Agent':'Releases/1'},method='PUT')
   with urllib.request.urlopen(request,timeout=300) as response: response.read()
 for artifact in artifacts:
  upload=retry(lambda: request_json('/upload',artifact))
