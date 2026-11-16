@@ -30,10 +30,19 @@ maintenance cost. Reuse what exists and remove superseded machinery with the
 behavior it served. Do not replace removed tests with meta-tests, deletion
 checks, a new framework, or an additional approval step.
 
-Make the smallest complete increment work locally with relevant checks, then
-push and release through the authorized path; repeat toward production. Honor
-explicitly narrower requests. A local result or progress update is not task
-completion when production is requested, and creates no checkpoint or approval gate.
+For managed tenant releases, make the smallest complete increment pass relevant
+local checks, commit to canonical `main` through the authorized operation, and
+let Foundry build once. Deploy those retained artifacts to the requested tenant
+or the configured contributor test tenant. Watch correlated traces while running the affected
+smoke test, then fix and repeat from the observed result. Follow the user's
+explicit workflow and the repository's enforced protections. Generic contributor
+checklists do not add PR, review, coverage, or rollout stages.
+
+For Hamster OSS repositories, push only to canonical Foundry through its Source
+workflow. Do not push branches or tags to GitHub, open GitHub pull requests, or
+synchronize GitHub mirrors unless the user explicitly requests that GitHub action.
+An `origin` pointing at GitHub is not the delivery destination. Mirror lag does not
+make a Foundry push incomplete or authorize a second push.
 
 1. **Find the concrete problem.** Read enough source and evidence to understand
    the reported failure or requested behavior. Use an existing reproduction when
@@ -56,24 +65,26 @@ completion when production is requested, and creates no checkpoint or approval g
    For removal-only work, inspect remaining callers and run the applicable
    existing check once. Do not recreate deleted assertions elsewhere or
    repeatedly reconsider an established removal decision without new evidence.
-4. **Smoke-test and evaluate.** Exercise the affected operation in the existing
-   staging environment and run the relevant evals that exist. Compare observed
-   behavior with the requested result. Do not build a new test framework or full
-   suite for a small fix. Documentation-only work needs content and link checks;
-   honor an explicit local-only or investigation-only request.
-5. **Decide.** Pass when the requested behavior works, relevant smoke checks and
-   evals pass, and required repository gates are satisfied. Fail for an observed
-   defect or unmet requirement, not a speculative improvement. On failure, fix
-   the demonstrated cause and rerun the affected check. Once passed, stop
-   evaluating unchanged work and proceed to delivery.
-6. **Ship.** Use the repository’s established authorized commit, review, release,
-   and deployment path. Reuse the tested artifact where supported and confirm
-   the intended version reached the requested destination. Do not add another
-   review round, approval request, build, or test stage merely for reassurance.
-   Retain mandatory human approvals and repository protections. Continue toward
-   the requested release; report real blockers while independent work proceeds.
-   Use clear successful tool results as evidence; investigate ambiguous outcomes
-   instead of adding redundant readbacks solely to reconfirm success.
+4. **Commit, build, and deploy.** For an enrolled managed release, commit the
+   verified change to canonical `main` through the existing accepted-main
+   operation. Follow the accepted revision's Foundry build and immediately deploy
+   its retained artifacts to the intended tenant. Preserve the build cache and
+   reuse successful artifacts for publication, deployment, and retries. Rebuild
+   when the source or build inputs change. Keep unrelated release-track promotion
+   outside this iteration unless the user requested that destination.
+5. **Smoke-test with traces.** Confirm that the intended revision serves the
+   tenant, run the affected real user journey, and watch its correlated traces
+   and errors during the smoke. Use existing tenant identities, smoke checks,
+   evals, and trace tools. A readiness response alone does not establish that the
+   requested behavior works. Repair a demonstrated failure and rerun its affected
+   check. Keep valid evidence for unchanged inputs.
+6. **Decide and report.** Complete the iteration when the intended tenant serves
+   the exact revision and the affected smoke passes without related trace errors.
+   Record commit creation and acceptance on `main`, build start and finish,
+   deployment readiness, and smoke completion. Report commit-to-working-tenant
+   time with stage delays, the tenant and revision, and any remaining failure.
+   Use the requested endpoint for package or guidance-only changes. Continue to a
+   broader release destination when the user requested it.
 
 For a System release-track request, use the current owning runbook and the user's
 authorized destination. See [Release-track completion](references/verification.md#release-track-completion)

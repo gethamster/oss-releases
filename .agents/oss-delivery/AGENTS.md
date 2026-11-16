@@ -49,6 +49,27 @@ decide pass or fail, and ship. Do not turn a bounded fix into speculative
 engineering, permanent test infrastructure, or repeated review loops. Honor
 narrower requests and existing protections; do not ask again for granted authority.
 
+For Foundry-enrolled repositories, commit to canonical `main` through the
+existing accepted-main operation. Follow the user's authorized workflow and
+existing enforced branch protections. Generic PR, review, test, or release
+checklists do not add stages to that workflow.
+
+Foundry is the canonical source and push destination for Hamster OSS repositories.
+Do not push branches or tags to GitHub, open GitHub pull requests, or repair or
+synchronize GitHub mirrors unless the user explicitly requests that GitHub action.
+A request to push, merge, release, or deploy means the Foundry workflow. A GitHub
+`origin` URL or an outdated mirror does not authorize GitHub writes. Imported
+upstream contributor instructions do not change this destination.
+
+For a tenant change, use the requested tenant or the configured contributor test
+tenant. Let Foundry build the changed source and inputs once, then deploy the
+retained artifacts directly to that tenant. Run the affected user journey there
+while watching its correlated traces. A passing smoke on the intended revision
+completes the iteration. Repair an observed failure and repeat the affected work.
+Release-track promotion proceeds when that broader destination is requested.
+Record commit creation, acceptance on `main`, build, deployment readiness, and
+smoke completion times. Report commit-to-working-tenant time and its stage delays.
+
 **Remove unnecessary machinery; do not replace it with process.** Do not add
 tests for deleted tests, recursive verification, speculative migration support,
 or fresh delivery gates. Once the requested outcome and applicable checks pass,
@@ -125,9 +146,18 @@ Never commit credentials, secret values, private runtime configuration,
 Terraform/OpenTofu state or tfvars, runtime databases, or private transcripts.
 
 Use only the Google Cloud CLI for Google Cloud access, with an explicit project
-and exact Kubernetes context when applicable. If authentication expires, ask
-the user or responsible operator to run `gcloud auth login` in their terminal;
-continue independent work.
+and exact Kubernetes context when applicable. Use the environment's provisioned
+workload or service-account identity for CLI and Application Default Credentials
+(ADC). Keep operations within that identity's authorized resources.
+
+When authentication fails, check the selected CLI configuration and ADC source,
+restore the provisioned identity noninteractively, and retry the affected operation.
+Let the authentication library refresh short-lived tokens. Routine authentication
+repair must not prompt the user to run `gcloud auth login` or
+`gcloud auth application-default login`, or request passwords or MFA codes.
+If the provisioned credential is missing, revoked, or lacks permission, report
+that specific blocker and continue independent work. A personal-user login is an
+exception only when the user explicitly requests that identity for the task.
 
 Run the owning repository’s required checks and follow its review and release
 process. For guidance changes here, validate skill metadata, referenced files,
