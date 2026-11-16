@@ -140,12 +140,22 @@ async fn watch_session(
     interval: Duration,
     timeout: Duration,
 ) -> Result<(), Box<dyn Error>> {
+    // A saturated transfer can delay one health request. Confirm the failure
+    // before cancelling an invocation that is still making progress.
+    let mut failed = false;
     loop {
         tokio::time::sleep(interval).await;
-        tokio::time::timeout(timeout, client.version())
-            .await
-            .map_err(|_| SessionUnavailable)?
-            .map_err(|_| SessionUnavailable)?;
+        match tokio::time::timeout(timeout, client.version()).await {
+            Ok(Ok(_)) => failed = false,
+            _ if failed => {
+                eprintln!("Dagger health query failed again; retrying the managed operation");
+                return Err(SessionUnavailable.into());
+            }
+            _ => {
+                eprintln!("Dagger health query failed; checking the session again");
+                failed = true;
+            }
+        }
     }
 }
 
@@ -314,6 +324,37 @@ mod tests {
             .await
             .is_err()
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn one_failed_health_response_keeps_the_session_running() {
+        use axum::response::IntoResponse;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let requests = Arc::new(AtomicUsize::new(0));
+        let count = requests.clone();
+        let router = axum::Router::new().route(
+            "/query",
+            axum::routing::post(move || {
+                let first = count.fetch_add(1, Ordering::SeqCst) == 0;
+                async move {
+                    if first {
+                        return axum::http::StatusCode::SERVICE_UNAVAILABLE.into_response();
+                    }
+                    axum::Json(serde_json::json!({"data": {"version": "v0.21.10"}})).into_response()
+                }
+            }),
+        );
+        let (client, server) = client(router).await;
+        assert!(
+            tokio::time::timeout(
+                Duration::from_millis(250),
+                watch_session(&client, Duration::from_millis(5), Duration::from_secs(2)),
+            )
+            .await
+            .is_err()
+        );
+        assert!(requests.load(Ordering::SeqCst) > 2);
         server.abort();
     }
 }
