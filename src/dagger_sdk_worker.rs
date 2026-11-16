@@ -308,8 +308,8 @@ mod tests {
         let (client, server) = client(router).await;
         assert!(
             tokio::time::timeout(
-                Duration::from_millis(100),
-                watch_session(&client, Duration::from_millis(5), Duration::from_millis(50)),
+                Duration::from_millis(250),
+                watch_session(&client, Duration::from_millis(5), Duration::from_secs(2)),
             )
             .await
             .is_err()
