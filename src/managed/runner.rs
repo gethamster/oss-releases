@@ -24,6 +24,7 @@ pub struct DaggerRunner {
     preparation_module: Option<tempfile::TempDir>,
     preparation_base_image: Option<PathBuf>,
     artifact_inputs: Option<tempfile::TempDir>,
+    transfer: Option<super::BuildTransfer>,
 }
 
 struct OwnedSession {
@@ -107,6 +108,21 @@ pub struct Execution {
 impl Execution {
     /// Check a worker response against its requested inputs and retained bytes.
     pub fn verify(&self, build: &Build, spool: &ArtifactStore) -> Result<(), Box<dyn Error>> {
+        self.verify_metadata(build)?;
+        let mut artifacts = self.logs.iter().collect::<Vec<_>>();
+        if let Outcome::Succeeded {
+            artifacts: outputs, ..
+        } = &self.outcome
+        {
+            artifacts.extend(outputs);
+        }
+        for artifact in artifacts {
+            spool.verify(&build.source.tenant_id, &build.source.project_id, artifact)?;
+        }
+        Ok(())
+    }
+
+    pub fn verify_metadata(&self, build: &Build) -> Result<(), Box<dyn Error>> {
         build.configuration.validate(&build.source)?;
         if self.diagnostics.as_ref().is_some_and(|d| !d.valid())
             || !crate::telemetry::managed::validate_timings(&self.timings)
@@ -127,7 +143,6 @@ impl Execution {
         {
             return Err("worker logs exceed the execution allowance".into());
         }
-        let mut artifacts = self.logs.iter().collect::<Vec<_>>();
         if let Outcome::Succeeded {
             checks,
             artifacts: outputs,
@@ -148,10 +163,6 @@ impl Execution {
             }) {
                 return Err("worker check evidence is missing".into());
             }
-            artifacts.extend(outputs);
-        }
-        for artifact in artifacts {
-            spool.verify(&build.source.tenant_id, &build.source.project_id, artifact)?;
         }
         Ok(())
     }
@@ -184,7 +195,13 @@ impl DaggerRunner {
             preparation_module: None,
             preparation_base_image: None,
             artifact_inputs: None,
+            transfer: None,
         })
+    }
+
+    pub fn with_transfer(mut self, transfer: super::BuildTransfer) -> Self {
+        self.transfer = Some(transfer);
+        self
     }
 
     /// Verify and extract the operator-installed preparation archive outside customer source.
@@ -374,6 +391,16 @@ impl DaggerRunner {
                 logs,
             });
         }
+        if self.transfer.is_some() {
+            let artifacts: Vec<Artifact> = serde_json::from_slice(&fs::read(output)?)?;
+            return Ok(Execution {
+                diagnostics: None,
+                timings: Default::default(),
+                build_id: build.id.clone(),
+                outcome: Outcome::Succeeded { checks, artifacts },
+                logs,
+            });
+        }
         let mut files = Vec::new();
         collect(&output, &output, &mut files, 0, &mut 0)?;
         files.sort();
@@ -496,7 +523,8 @@ impl DaggerRunner {
         secrets: &BTreeMap<String, String>,
         action: Option<(&super::Action, &Path)>,
     ) -> Result<(bool, Artifact), Box<dyn Error>> {
-        let mut log = super::secret_input::log_file(!secrets.is_empty())?;
+        let mut log =
+            super::secret_input::log_file(!secrets.is_empty() || self.transfer.is_some())?;
         let step = action.and_then(|(action, _)| recipe.step(action.phase));
         let bindings = action.and_then(|(action, _)| action.phase.bindings(build));
         let mut arguments = BTreeMap::new();
@@ -504,7 +532,9 @@ impl DaggerRunner {
         let mut secret_arguments = BTreeMap::new();
         arguments.insert("platform".to_owned(), build.configuration.platform.clone());
         if action.is_none() {
-            if let Some(argument) = recipe.inputs_argument() {
+            if let Some(argument) = recipe.inputs_argument()
+                && self.transfer.is_none()
+            {
                 directories.insert(
                     argument.to_owned(),
                     self.source_inputs
@@ -571,7 +601,9 @@ impl DaggerRunner {
             );
         }
         if let Some((action, artifacts)) = action {
-            directories.insert("artifacts".into(), artifacts.to_path_buf());
+            if self.transfer.is_none() {
+                directories.insert("artifacts".into(), artifacts.to_path_buf());
+            }
             arguments.insert(
                 "execution".into(),
                 serde_json::to_string(&serde_json::json!({
@@ -607,6 +639,8 @@ impl DaggerRunner {
             "cli": self.executable, "module": module,
             "function": function, "arguments": arguments, "directories": directories, "files": files,
             "secrets": secret_arguments, "output": output,
+            "transfer": self.transfer,
+            "source_inputs_argument": recipe.inputs_argument(),
             "timeout_ms": deadline.saturating_duration_since(Instant::now()).as_millis() as u64
         }))?;
         let native = self.engine.starts_with("native://");
@@ -658,6 +692,14 @@ impl DaggerRunner {
         log.read_to_end(&mut bytes)?;
         for secret in secrets.values() {
             bytes = super::secret_input::redact(&bytes, secret.as_bytes());
+        }
+        if let Some(transfer) = &self.transfer {
+            bytes = super::secret_input::redact(&bytes, transfer.token.as_bytes());
+            for source in transfer.sources.values() {
+                if let Some(token) = &source.token {
+                    bytes = super::secret_input::redact(&bytes, token.as_bytes());
+                }
+            }
         }
         let artifact = Artifact {
             name: format!("logs/{function}.log"),

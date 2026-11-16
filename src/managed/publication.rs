@@ -134,6 +134,62 @@ impl S3Destination {
 }
 
 impl S3Publisher {
+    pub async fn upload_url(&self, key: &str) -> Result<String, Box<dyn Error>> {
+        use object_store::signer::Signer;
+        Ok(self
+            .store
+            .signed_url(
+                reqwest::Method::PUT,
+                &Path::from(key),
+                std::time::Duration::from_secs(3600),
+            )
+            .await?
+            .to_string())
+    }
+
+    pub async fn download_url(&self, key: &str) -> Result<String, Box<dyn Error>> {
+        use object_store::signer::Signer;
+        Ok(self
+            .store
+            .signed_url(
+                reqwest::Method::GET,
+                &Path::from(key),
+                std::time::Duration::from_secs(3600),
+            )
+            .await?
+            .to_string())
+    }
+
+    pub async fn retain_upload(
+        &self,
+        key: &str,
+        tenant: &str,
+        project: &str,
+        artifact: &Artifact,
+        spool: &ArtifactStore,
+    ) -> Result<(), Box<dyn Error>> {
+        let result = self.store.get(&Path::from(key)).await?;
+        if result.meta.size as u64 != artifact.size {
+            return Err("uploaded artifact size differs".into());
+        }
+        let mut file = tempfile::tempfile()?;
+        let mut stream = result.into_stream();
+        let mut size = 0u64;
+        while let Some(chunk) = stream.next().await {
+            use std::io::Write;
+            let chunk = chunk?;
+            size += chunk.len() as u64;
+            if size > artifact.size {
+                return Err("uploaded artifact exceeds declared size".into());
+            }
+            file.write_all(&chunk)?;
+        }
+        use std::io::{Seek, SeekFrom};
+        file.seek(SeekFrom::Start(0))?;
+        spool.retain(tenant, project, artifact, file)?;
+        Ok(())
+    }
+
     pub fn destination_id(&self) -> &str {
         &self.id
     }

@@ -16,6 +16,11 @@ struct Lease {
 }
 
 impl Source {
+    /// Resolve the enrolled read credential for an authorized remote build.
+    pub fn build_credential(&self) -> Result<Option<String>> {
+        self.credential()
+    }
+
     pub(super) fn credential(&self) -> Result<Option<String>> {
         if self.credential_broker.is_some() && self.credential_env.is_some() {
             return Err("choose one source credential provider".into());

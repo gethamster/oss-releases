@@ -22,6 +22,7 @@ mod receiving;
 mod secrets;
 mod source;
 mod system_tracks;
+mod transfer;
 mod webhooks;
 
 #[derive(Args)]
@@ -150,6 +151,38 @@ fn router(api: Api) -> Router {
     );
     Router::new()
         .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/transfer",
+            axum::routing::post(transfer::access),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/actions/{id}/transfer/git/{name}/{*path}",
+            axum::routing::get(transfer::git)
+                .post(transfer::git)
+                .layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/transfer/git/{name}/{*path}",
+            axum::routing::get(transfer::git)
+                .post(transfer::git)
+                .layer(DefaultBodyLimit::max(1024 * 1024)),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/transfer",
+            axum::routing::post(transfer::access),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/transfer/upload",
+            axum::routing::post(transfer::upload),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/transfer/retain",
+            axum::routing::post(transfer::retain),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/transfer/download",
+            axum::routing::post(transfer::download),
+        )
+        .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/observations",
             axum::routing::post(observations::record),
         )
@@ -251,7 +284,7 @@ async fn capabilities(
         project_id: scope.1,
     });
     Ok(Json(
-        serde_json::json!({"publication":publication,"post_build":true}),
+        serde_json::json!({"publication":publication,"post_build":true,"direct_transfer":std::env::var_os("RELEASES_BUILD_TRANSFER_URL").is_some() && std::env::var_os("RELEASES_BUILD_STORAGE").is_some()}),
     ))
 }
 

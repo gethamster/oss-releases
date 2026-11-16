@@ -13,7 +13,12 @@ fn memory_file() -> Result<File, Box<dyn Error>> {
     // SAFETY: memfd_create returned a new descriptor owned by this function.
     Ok(unsafe { File::from_raw_fd(fd) })
 }
-#[cfg(not(target_os = "linux"))]
+#[cfg(target_os = "macos")]
+fn memory_file() -> Result<File, Box<dyn Error>> {
+    // An unlinked descriptor keeps transient SDK diagnostics out of retained files.
+    Ok(tempfile::tempfile()?)
+}
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
 fn memory_file() -> Result<File, Box<dyn Error>> {
     Err("build secret injection requires the Linux memory-backed worker".into())
 }

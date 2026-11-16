@@ -1,0 +1,434 @@
+//! Scoped remote build access. Git stays read-only and storage grants name one object.
+use super::*;
+use axum::{
+    body::{Body, Bytes},
+    extract::OriginalUri,
+    http::Method,
+    response::Response,
+};
+use hmac::{Hmac, Mac};
+use releases::managed::{Artifact, ArtifactStore, BuildTransfer, GitSource, S3Destination};
+use sha2::{Digest, Sha256};
+use std::collections::BTreeMap;
+
+fn capability(api: &Api, tenant: &str, project: &str, id: &str, claim: &str) -> String {
+    let mut mac = Hmac::<Sha256>::new_from_slice(api.token.as_bytes()).expect("HMAC key");
+    mac.update(
+        &serde_json::to_vec(&("build-transfer-v1", tenant, project, id, claim)).expect("scope"),
+    );
+    hex::encode(mac.finalize().into_bytes())
+}
+
+fn authorize(
+    api: &Api,
+    headers: &HeaderMap,
+    tenant: &str,
+    project: &str,
+    id: &str,
+) -> Result<Store, StatusCode> {
+    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let claim = store
+        .transfer_claim(tenant, project, id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::CONFLICT)?;
+    if !crate::authorized(headers, &capability(api, tenant, project, id, &claim)) {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let build = resource_build(&store, tenant, project, id)?;
+    if !store
+        .accepts_managed_build(&build)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Err(StatusCode::CONFLICT);
+    }
+    if let Some(action) = store
+        .find_action(tenant, project, id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        if !store
+            .has_live_action_claim(tenant, project, id, &claim, chrono::Utc::now().timestamp())
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            || action.state != releases::managed::ActionState::Running
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+    } else if build.state != releases::managed::State::Running {
+        return Err(StatusCode::CONFLICT);
+    }
+    Ok(store)
+}
+
+fn resource_build(
+    store: &Store,
+    tenant: &str,
+    project: &str,
+    id: &str,
+) -> Result<releases::managed::Build, StatusCode> {
+    if let Some(build) = store
+        .find_build(tenant, project, id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    {
+        return Ok(build);
+    }
+    let action = store
+        .find_action(tenant, project, id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    store
+        .find_build(tenant, project, &action.build_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)
+}
+
+fn storage() -> Result<releases::managed::S3Publisher, StatusCode> {
+    let configuration =
+        std::env::var("RELEASES_BUILD_STORAGE").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let destination: S3Destination =
+        serde_json::from_str(&configuration).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    destination
+        .connect()
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)
+}
+
+fn object_key(
+    tenant: &str,
+    project: &str,
+    id: &str,
+    artifact: &Artifact,
+) -> Result<String, StatusCode> {
+    if artifact.size > releases::managed::MAX_ARTIFACT_BYTES
+        || artifact.sha256.len() != 64
+        || !artifact
+            .sha256
+            .bytes()
+            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
+    {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let scope = hex::encode(Sha256::digest(
+        serde_json::to_vec(&(tenant, project)).map_err(|_| StatusCode::BAD_REQUEST)?,
+    ));
+    Ok(format!("build-transfers/{scope}/{id}/{}", artifact.sha256))
+}
+
+pub(super) async fn access(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    let claim = headers
+        .get("x-release-claim")
+        .and_then(|v| v.to_str().ok())
+        .ok_or(StatusCode::UNAUTHORIZED)?
+        .to_owned();
+    let endpoint = std::env::var("RELEASES_BUILD_TRANSFER_URL")
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let parsed = url::Url::parse(&endpoint).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    if !matches!(parsed.scheme(), "http" | "https")
+        || parsed.host_str().is_none()
+        || !parsed.username().is_empty()
+        || parsed.password().is_some()
+        || parsed.query().is_some()
+        || parsed.fragment().is_some()
+    {
+        return Err(StatusCode::SERVICE_UNAVAILABLE);
+    }
+    let storage_scope = (tenant.clone(), project.clone(), id.clone());
+    let storage_root = api.artifact_spool.clone();
+    let database = api.database.clone();
+    let mut response = tokio::task::spawn_blocking(move || {
+        let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        if store
+            .transfer_claim(&tenant, &project, &id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .as_deref()
+            != Some(&claim)
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        let build = resource_build(&store, &tenant, &project, &id)?;
+        if !store
+            .accepts_managed_build(&build)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            || build.configuration.preparation.is_some()
+        {
+            return Err(StatusCode::CONFLICT);
+        }
+        let mut sources = BTreeMap::new();
+        for (name, revision) in std::iter::once(("source", &build.source)).chain(
+            build
+                .configuration
+                .source_inputs
+                .iter()
+                .map(|(name, revision)| (name.as_str(), revision)),
+        ) {
+            let selected = store
+                .managed_project(&revision.tenant_id, &revision.project_id)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .ok_or(StatusCode::NOT_FOUND)?;
+            if revision.tenant_id != tenant
+                || !selected
+                    .source
+                    .permits_revision(&store, revision)
+                    .map_err(|_| StatusCode::BAD_GATEWAY)?
+            {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            sources.insert(
+                name.to_owned(),
+                GitSource {
+                    remote: format!(
+                        "{}/v1/managed/{tenant}/{project}/builds/{id}/transfer/git/{name}",
+                        endpoint.trim_end_matches('/')
+                    ),
+                    revision: revision.clone(),
+                    token: Some(capability(&api, &tenant, &project, &id, &claim)),
+                },
+            );
+        }
+        let token = capability(&api, &tenant, &project, &id, &claim);
+        let base = format!(
+            "{}/v1/managed/{tenant}/{project}/{}s/{id}/transfer",
+            endpoint.trim_end_matches('/'),
+            if store
+                .find_action(&tenant, &project, &id)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+                .is_some()
+            {
+                "action"
+            } else {
+                "build"
+            }
+        );
+        for (name, source) in &mut sources {
+            source.remote = format!("{base}/git/{name}");
+        }
+        Ok(BuildTransfer {
+            sources,
+            artifacts: BTreeMap::new(),
+            endpoint: base,
+            token,
+        })
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+    let (tenant, project, id) = storage_scope;
+    let action = {
+        let store = Store::open(database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        store
+            .find_action(&tenant, &project, &id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    };
+    if let Some(action) = action {
+        let root = storage_root.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+        for artifact in action.artifacts {
+            let runtime = tokio::runtime::Handle::current();
+            let (tenant, project, root, upload_artifact) = (
+                tenant.clone(),
+                project.clone(),
+                root.clone(),
+                artifact.clone(),
+            );
+            let url = tokio::task::spawn_blocking(move || {
+                let spool = ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)
+                    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+                let storage = storage()?;
+                runtime.block_on(async {
+                    let published = storage
+                        .publish(&tenant, &project, &upload_artifact, &spool)
+                        .await
+                        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+                    storage
+                        .download_url(&published.key)
+                        .await
+                        .map_err(|_| StatusCode::BAD_GATEWAY)
+                })
+            })
+            .await
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)??;
+            response.artifacts.insert(
+                artifact.name.clone(),
+                releases::managed::RemoteArtifact { artifact, url },
+            );
+        }
+    }
+    Ok(([("cache-control", "no-store")], Json(response)))
+}
+
+pub(super) async fn git(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id, name, path)): Path<(String, String, String, String, String)>,
+    OriginalUri(uri): OriginalUri,
+    method: Method,
+    body: Bytes,
+) -> Result<Response, StatusCode> {
+    let store = authorize(&api, &headers, &tenant, &project, &id)?;
+    if !((method == Method::GET
+        && path == "info/refs"
+        && uri.query() == Some("service=git-upload-pack"))
+        || (method == Method::POST && path == "git-upload-pack" && uri.query().is_none()))
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
+    let build = resource_build(&store, &tenant, &project, &id)?;
+    let revision = if name == "source" {
+        &build.source
+    } else {
+        build
+            .configuration
+            .source_inputs
+            .get(&name)
+            .ok_or(StatusCode::NOT_FOUND)?
+    };
+    let source = store
+        .managed_project(&revision.tenant_id, &revision.project_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?
+        .source;
+    let credential = tokio::task::spawn_blocking({
+        let source = source.clone();
+        move || {
+            source
+                .build_credential()
+                .map_err(|_| StatusCode::BAD_GATEWAY)
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::BAD_GATEWAY)??;
+    let mut url = url::Url::parse(&format!("{}/{path}", source.remote.trim_end_matches('/')))
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    url.set_query(uri.query());
+    let client = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .timeout(std::time::Duration::from_secs(300))
+        .build()
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let mut request = client.request(method, url).body(body);
+    if let Some(token) = credential {
+        request = request.bearer_auth(token);
+    }
+    for name in ["content-type", "git-protocol"] {
+        if let Some(value) = headers.get(name) {
+            request = request.header(name, value);
+        }
+    }
+    let upstream = request.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let mut response = Response::builder()
+        .status(upstream.status())
+        .header("cache-control", "no-store");
+    if let Some(value) = upstream.headers().get("content-type") {
+        response = response.header("content-type", value);
+    }
+    response
+        .body(Body::from_stream(upstream.bytes_stream()))
+        .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+pub(super) async fn upload(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+    Json(artifact): Json<Artifact>,
+) -> Result<impl axum::response::IntoResponse, StatusCode> {
+    authorize(&api, &headers, &tenant, &project, &id)?;
+    let key = object_key(&tenant, &project, &id, &artifact)?;
+    let url = storage()?
+        .upload_url(&key)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    Ok((
+        [("cache-control", "no-store")],
+        Json(releases::managed::Upload { artifact, url }),
+    ))
+}
+
+pub(super) async fn retain(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+    Json(artifact): Json<Artifact>,
+) -> Result<StatusCode, StatusCode> {
+    authorize(&api, &headers, &tenant, &project, &id)?;
+    let key = object_key(&tenant, &project, &id, &artifact)?;
+    let spool = ArtifactStore::open(
+        api.artifact_spool
+            .clone()
+            .ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        releases::managed::MAX_ARTIFACT_BYTES,
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    storage()?
+        .retain_upload(&key, &tenant, &project, &artifact, &spool)
+        .await
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    authorize(&api, &headers, &tenant, &project, &id)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+pub(super) async fn download(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+    Json(artifact): Json<Artifact>,
+) -> Result<Response, StatusCode> {
+    authorize(&api, &headers, &tenant, &project, &id)?;
+    object_key(&tenant, &project, &id, &artifact)?;
+    let spool = ArtifactStore::open(
+        api.artifact_spool.ok_or(StatusCode::SERVICE_UNAVAILABLE)?,
+        releases::managed::MAX_ARTIFACT_BYTES,
+    )
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let path = spool
+        .verify(&tenant, &project, &artifact)
+        .map_err(|_| StatusCode::NOT_FOUND)?;
+    let file = std::fs::File::open(path).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Response::builder()
+        .header("content-length", artifact.size)
+        .body(super::artifacts::file_body(file))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn transfer_tokens_are_bound_to_scope_job_and_claim() {
+        let api = Api {
+            database: PathBuf::new(),
+            artifact_spool: None,
+            scopes: Arc::default(),
+            publication_scopes: Arc::default(),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("service".into()),
+            preparation_token: None,
+        };
+        let token = capability(&api, "t", "p", "build", "claim");
+        assert_ne!(token, capability(&api, "other", "p", "build", "claim"));
+        assert_ne!(token, capability(&api, "t", "p", "other", "claim"));
+        assert_ne!(token, capability(&api, "t", "p", "build", "new-claim"));
+        let artifact = Artifact {
+            name: "../ignored-name".into(),
+            sha256: "a".repeat(64),
+            size: 1,
+        };
+        let key = object_key("t", "p", "build", &artifact).unwrap();
+        assert!(key.ends_with(&format!("/build/{}", artifact.sha256)));
+        assert!(!key.contains("ignored-name"));
+        assert!(
+            object_key(
+                "t",
+                "p",
+                "build",
+                &Artifact {
+                    sha256: "../bad".into(),
+                    ..artifact
+                }
+            )
+            .is_err()
+        );
+    }
+}

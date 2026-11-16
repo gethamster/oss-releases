@@ -1,6 +1,6 @@
 //! One bounded Rust SDK session inside the already isolated release worker.
 use dagger_sdk::{
-    Config, Directory, DirectoryAsModuleOpts, Query, Selection,
+    Config, Directory, DirectoryAsModuleOpts, GitRefTreeOpts, Query, QueryGitOpts, Selection,
     core::{cli_session::CliSession, graphql_client::DefaultGraphQLClient},
     logging::StdLogger,
 };
@@ -18,6 +18,8 @@ use std::{
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
+const GIT_IMAGE: &str =
+    "alpine/git@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c";
 
 #[derive(Debug)]
 pub struct SessionUnavailable;
@@ -43,6 +45,10 @@ struct Request {
     secrets: BTreeMap<String, String>,
     output: Option<PathBuf>,
     timeout_ms: u64,
+    #[serde(default)]
+    transfer: Option<releases::managed::BuildTransfer>,
+    #[serde(default)]
+    source_inputs_argument: Option<String>,
 }
 
 fn camel(name: &str) -> String {
@@ -162,6 +168,16 @@ async fn watch_session(
 async fn invoke(client: &Query, request: Request) -> Result<(), Box<dyn Error>> {
     let selection = prepare(client, &request).await?;
     if let Some(path) = request.output {
+        if let Some(transfer) = &request.transfer {
+            let directory = Directory {
+                proc: client.proc.clone(),
+                selection,
+                graphql_client: client.graphql_client.clone(),
+            };
+            let artifacts = upload_artifacts(client, directory, transfer).await?;
+            fs::write(path, serde_json::to_vec(&artifacts)?)?;
+            return Ok(());
+        }
         let _: String = selection
             .select("export")
             .arg("path", path.to_string_lossy())
@@ -177,7 +193,18 @@ async fn invoke(client: &Query, request: Request) -> Result<(), Box<dyn Error>> 
 async fn prepare(client: &Query, request: &Request) -> Result<Selection, Box<dyn Error>> {
     let workdir = std::env::current_dir()?;
     let module_path = request.module.canonicalize()?;
-    let module = if let Ok(relative) = module_path.strip_prefix(&workdir) {
+    let module = if let Some(transfer) = &request.transfer {
+        let source = git_directory(client, &transfer.sources["source"]).await?;
+        let relative = module_path
+            .strip_prefix(&workdir)?
+            .to_str()
+            .ok_or("module path is not UTF-8")?;
+        source
+            .without_directory(".git")
+            .as_module_opts(DirectoryAsModuleOpts {
+                source_root_path: Some(relative),
+            })
+    } else if let Ok(relative) = module_path.strip_prefix(&workdir) {
         import_directory(client, &workdir)
             .await?
             .as_module_opts(DirectoryAsModuleOpts {
@@ -205,6 +232,33 @@ async fn prepare(client: &Query, request: &Request) -> Result<Selection, Box<dyn
         let directory = import_directory(client, path).await?.id().await?;
         selection = selection.arg(&camel(name), directory);
     }
+    if let Some(transfer) = &request.transfer
+        && let Some(name) = &request.source_inputs_argument
+    {
+        let inputs = git_inputs(client, transfer).await?.id().await?;
+        selection = selection.arg(&camel(name), inputs);
+    }
+    if let Some(transfer) = &request.transfer
+        && !transfer.artifacts.is_empty()
+    {
+        let verified = client
+            .container()
+            .from("docker.io/library/python:3.12-alpine@sha256:5789aa194f757888f41fa3d48e14b6feaa1b57c0af0b56fcb1372d6474d3bff0")
+            .with_secret_variable("ARTIFACT_INPUTS", client.set_secret("artifact-inputs", serde_json::to_string(&transfer.artifacts)?))
+            .with_exec(vec!["python3", "-c", r#"import hashlib,json,pathlib
+import os,urllib.request,shutil
+for entry in json.loads(os.environ['ARTIFACT_INPUTS']).values():
+ artifact=entry['artifact']
+ path=pathlib.Path('/artifacts')/artifact['name']
+ path.parent.mkdir(parents=True,exist_ok=True)
+ with urllib.request.urlopen(entry['url'],timeout=300) as response, path.open('wb') as target: shutil.copyfileobj(response,target)
+ if path.stat().st_size != artifact['size']: raise ValueError('artifact size differs')
+ with path.open('rb') as stream: digest=hashlib.file_digest(stream,'sha256').hexdigest()
+ if digest != artifact['sha256']: raise ValueError('artifact digest differs')
+"#])
+            .directory("/artifacts");
+        selection = selection.arg("artifacts", verified.id().await?);
+    }
     for (name, path) in &request.files {
         let file = client.host().file(path.to_string_lossy()).id().await?;
         selection = selection.arg(&camel(name), file);
@@ -217,6 +271,105 @@ async fn prepare(client: &Query, request: &Request) -> Result<Selection, Box<dyn
         selection = selection.arg(&camel(name), secret);
     }
     Ok(selection)
+}
+
+async fn git_directory(
+    client: &Query,
+    source: &releases::managed::GitSource,
+) -> Result<Directory, Box<dyn Error>> {
+    let token = match &source.token {
+        Some(token) => Some(
+            client
+                .set_secret(
+                    format!("git-{}", source.revision.repository_id),
+                    format!("Bearer {token}"),
+                )
+                .id()
+                .await?,
+        ),
+        None => None,
+    };
+    let reference = client
+        .git_opts(
+            &source.remote,
+            QueryGitOpts {
+                http_auth_header: token,
+                http_auth_token: None,
+                http_auth_username: None,
+                experimental_service_host: None,
+                keep_git_dir: Some(true),
+                ssh_auth_socket: None,
+                ssh_known_hosts: None,
+            },
+        )
+        .commit(&source.revision.commit_sha);
+    let tree = reference.tree_opts(GitRefTreeOpts {
+        depth: Some(0),
+        discard_git_dir: Some(false),
+        include_tags: None,
+    });
+    let checked = client.container().from(GIT_IMAGE).with_directory("/source", tree).with_workdir("/source")
+        .with_exec(vec!["sh", "-ec", "test \"$(git rev-parse HEAD)\" = \"$1\" && test \"$(git rev-parse HEAD^{tree})\" = \"$2\"", "verify", &source.revision.commit_sha, &source.revision.tree_sha]);
+    let id = checked.directory("/source").id().await?;
+    Ok(client.load_directory_from_id(id))
+}
+
+async fn git_inputs(
+    client: &Query,
+    transfer: &releases::managed::BuildTransfer,
+) -> Result<Directory, Box<dyn Error>> {
+    let mut inputs = client.directory();
+    for (name, source) in &transfer.sources {
+        let tree = git_directory(client, source).await?;
+        let bundle = client
+            .container()
+            .from(GIT_IMAGE)
+            .with_directory("/source", tree)
+            .with_workdir("/source")
+            .with_exec(vec!["git", "bundle", "create", "/source.bundle", "HEAD"])
+            .file("/source.bundle");
+        inputs = inputs
+            .with_file(format!("{name}.bundle"), bundle)
+            .with_new_file(
+                format!("{name}.json"),
+                serde_json::to_string(&source.revision)?,
+            );
+    }
+    Ok(inputs)
+}
+
+async fn upload_artifacts(
+    client: &Query,
+    directory: Directory,
+    transfer: &releases::managed::BuildTransfer,
+) -> Result<Vec<releases::managed::Artifact>, Box<dyn Error>> {
+    const SCRIPT: &str = r#"import hashlib,json,os,pathlib,urllib.request
+root=pathlib.Path('/output')
+artifacts=[]
+for path in sorted(root.rglob('*')):
+ if path.is_symlink() or not (path.is_file() or path.is_dir()): raise ValueError('invalid artifact type')
+ if not path.is_file(): continue
+ with path.open('rb') as stream: digest=hashlib.file_digest(stream,'sha256').hexdigest()
+ artifacts.append({'name':str(path.relative_to(root)),'sha256':digest,'size':path.stat().st_size})
+if len(artifacts)>1024 or sum(a['size'] for a in artifacts)>2147483648: raise ValueError('artifact limit exceeded')
+base=os.environ['TRANSFER_ENDPOINT']
+headers={'Authorization':'Bearer '+os.environ['TRANSFER_TOKEN'],'Content-Type':'application/json'}
+for artifact in artifacts:
+ request=urllib.request.Request(base+'/upload',data=json.dumps(artifact).encode(),headers=headers,method='POST')
+ with urllib.request.urlopen(request,timeout=60) as response: upload=json.load(response)
+ with (root/artifact['name']).open('rb') as stream:
+  request=urllib.request.Request(upload['url'],data=stream,headers={'Content-Length':str(artifact['size'])},method='PUT')
+  with urllib.request.urlopen(request,timeout=300) as response: response.read()
+ request=urllib.request.Request(base+'/retain',data=json.dumps(artifact).encode(),headers=headers,method='POST')
+ with urllib.request.urlopen(request,timeout=300) as response: response.read()
+print(json.dumps(artifacts))
+"#;
+    let value = client.container().from("docker.io/library/python:3.12-alpine@sha256:5789aa194f757888f41fa3d48e14b6feaa1b57c0af0b56fcb1372d6474d3bff0")
+        .with_directory("/output", directory)
+        .with_env_variable("TRANSFER_ENDPOINT", &transfer.endpoint)
+        .with_secret_variable("TRANSFER_TOKEN", client.set_secret("build-transfer", &transfer.token))
+        .with_exec(vec!["python3", "-c", SCRIPT]).stdout().await?;
+    Ok(serde_json::from_str(&value)?)
 }
 
 async fn import_directory(client: &Query, path: &Path) -> Result<Directory, Box<dyn Error>> {

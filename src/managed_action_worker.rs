@@ -34,6 +34,8 @@ pub struct Execute {
     result: PathBuf,
     #[arg(long,default_value_t=900,value_parser=clap::value_parser!(u64).range(1..=3540))]
     timeout_seconds: u64,
+    #[arg(long)]
+    transfer_stdin: bool,
 }
 impl Execute {
     pub fn run(&self) -> Result<(), Box<dyn Error>> {
@@ -65,7 +67,7 @@ impl Execute {
         if action.artifacts.len() > 1024 {
             return Err("too many input artifacts".into());
         }
-        for artifact in &action.artifacts {
+        for artifact in action.artifacts.iter().filter(|_| !self.transfer_stdin) {
             let relative = std::path::Path::new(&artifact.name);
             if relative.is_absolute()
                 || relative
@@ -110,14 +112,42 @@ impl Execute {
         if bytes.len() > 512 * 1024 {
             return Err("post-build secret input exceeds limit".into());
         }
-        let secrets: BTreeMap<String, String> =
-            serde_json::from_slice(&bytes).map_err(|_| "invalid post-build secret input")?;
+        let (secrets, transfer) = if self.transfer_stdin {
+            #[derive(serde::Deserialize)]
+            #[serde(deny_unknown_fields)]
+            struct Input {
+                secrets: BTreeMap<String, String>,
+                transfer: releases::managed::BuildTransfer,
+            }
+            let input: Input =
+                serde_json::from_slice(&bytes).map_err(|_| "invalid action transfer input")?;
+            let expected: BTreeMap<_, _> = action.artifacts.iter().map(|a| (&a.name, a)).collect();
+            let actual: BTreeMap<_, _> = input
+                .transfer
+                .artifacts
+                .values()
+                .map(|a| (&a.artifact.name, &a.artifact))
+                .collect();
+            if expected != actual {
+                return Err("action transfer artifacts differ".into());
+            }
+            (input.secrets, Some(input.transfer))
+        } else {
+            (
+                serde_json::from_slice(&bytes).map_err(|_| "invalid post-build secret input")?,
+                None,
+            )
+        };
         let runner = DaggerRunner::new(
             self.dagger.clone(),
             self.engine.clone(),
             Duration::from_secs(self.timeout_seconds),
             releases::managed::MAX_ARTIFACT_BYTES,
         )?;
+        let runner = match transfer {
+            Some(transfer) => runner.with_transfer(transfer),
+            None => runner,
+        };
         let result = runner.execute_action(
             &snapshot,
             &build,

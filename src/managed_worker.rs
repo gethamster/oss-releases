@@ -60,6 +60,9 @@ pub struct Execute {
     /// Read resolved secrets from stdin; never from argv or a control file.
     #[arg(long)]
     secrets_stdin: bool,
+    /// Read source access and upload capabilities together with build secrets.
+    #[arg(long)]
+    transfer_stdin: bool,
 }
 
 pub(crate) fn read_json<T: DeserializeOwned>(path: &Path) -> Result<T, Box<dyn Error>> {
@@ -137,7 +140,11 @@ impl Execute {
             ArtifactStore::open(&self.artifact_spool, releases::managed::MAX_ARTIFACT_BYTES)?;
         if self.result.try_exists()? {
             let execution: Execution = read_json(&self.result)?;
-            execution.verify(&build, &spool)?;
+            if self.transfer_stdin {
+                execution.verify_metadata(&build)?;
+            } else {
+                execution.verify(&build, &spool)?;
+            }
             println!("{}", serde_json::to_string(&execution)?);
             return Ok(());
         }
@@ -164,7 +171,9 @@ impl Execute {
         } else {
             runner
         };
-        let runner = if let Some(inputs) = &self.source_inputs {
+        let runner = if let Some(inputs) = &self.source_inputs
+            && !self.transfer_stdin
+        {
             runner.with_source_inputs(&build, inputs)?
         } else {
             runner
@@ -174,7 +183,7 @@ impl Execute {
         } else {
             runner
         };
-        let secrets = if self.secrets_stdin {
+        let (secrets, transfer) = if self.secrets_stdin || self.transfer_stdin {
             let mut bytes = Vec::new();
             std::io::stdin()
                 .take(512 * 1024 + 1)
@@ -182,12 +191,35 @@ impl Execute {
             if bytes.len() > 512 * 1024 {
                 return Err("secret input exceeds its limit".into());
             }
-            serde_json::from_slice(&bytes).map_err(|_| "invalid secret input")?
+            if self.transfer_stdin {
+                #[derive(serde::Deserialize)]
+                #[serde(deny_unknown_fields)]
+                struct Input {
+                    secrets: std::collections::BTreeMap<String, String>,
+                    transfer: releases::managed::BuildTransfer,
+                }
+                let input: Input =
+                    serde_json::from_slice(&bytes).map_err(|_| "invalid transfer input")?;
+                (input.secrets, Some(input.transfer))
+            } else {
+                (
+                    serde_json::from_slice(&bytes).map_err(|_| "invalid secret input")?,
+                    None,
+                )
+            }
         } else {
-            std::collections::BTreeMap::new()
+            (std::collections::BTreeMap::new(), None)
+        };
+        let runner = match transfer {
+            Some(transfer) => runner.with_transfer(transfer),
+            None => runner,
         };
         let execution = runner.execute_with_secrets(&snapshot, &build, &spool, &secrets)?;
-        execution.verify(&build, &spool)?;
+        if self.transfer_stdin {
+            execution.verify_metadata(&build)?;
+        } else {
+            execution.verify(&build, &spool)?;
+        }
         let mut output = stage(&self.result)?;
         serde_json::to_writer(output.as_file_mut(), &execution)?;
         output.as_file().sync_all()?;
@@ -195,7 +227,11 @@ impl Execute {
             Ok(_) => execution,
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 let prior: Execution = read_json(&self.result)?;
-                prior.verify(&build, &spool)?;
+                if self.transfer_stdin {
+                    prior.verify_metadata(&build)?;
+                } else {
+                    prior.verify(&build, &spool)?;
+                }
                 prior
             }
             Err(error) => return Err(error.error.into()),
