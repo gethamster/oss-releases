@@ -830,3 +830,23 @@ The preparation DELETE path accepts `repository_id` alone or the complete
 `repository_id`, `workspace`, `ecosystem`, `platform` tuple; incomplete workspace
 selectors are rejected. Frozen source inputs include a matching `<name>.json`
 revision record alongside each verified `<name>.bundle`.
+
+### External engine connections
+
+`managed-execute` and `managed-action` accept `--engine tcp://127.0.0.1:PORT`
+(or IPv6 loopback) for an operator-owned authenticated tunnel to a standard
+Dagger engine. Non-loopback plaintext TCP endpoints are refused. Dagger retains
+ownership of input synchronization, secret transfer and output export. The
+controller keeps the source snapshot and result spool on the Releases host.
+`native://` explicitly invokes the configured native adapter with the existing
+command-line contract; it does not launch a Dagger SDK session. Native execution
+accepts secret-free build/check jobs only.
+
+`RELEASES_BUILD_CONNECTIONS=true` enables resolution of project build connections
+through the configured Studio source broker. `GET .../execution` returns the
+private connection to an authorized controller with `Cache-Control: no-store`.
+Build and action claims require its `binding` in `x-release-execution`. Keep this
+endpoint and its credentials inside the existing private Releases boundary.
+The feature must be enabled on application and dependency-preparation services
+before exposing project selection in Studio. Old installations omit the flag
+and preserve their configured local execution behavior.

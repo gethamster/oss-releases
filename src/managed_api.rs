@@ -13,6 +13,7 @@ mod actions;
 mod artifacts;
 mod claims;
 mod completion;
+mod execution;
 mod observations;
 mod observer;
 mod preparation;
@@ -196,6 +197,10 @@ fn router(api: Api) -> Router {
             axum::routing::post(secrets::resolve),
         )
         .route("/v1/managed/projects", get(projects))
+        .route(
+            "/v1/managed/{tenant}/{project}/execution",
+            get(execution::connection),
+        )
         .route(
             "/v1/managed/{tenant}/{project}/capabilities",
             get(capabilities),

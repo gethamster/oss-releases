@@ -1232,7 +1232,7 @@ fn artifact_inputs_require_success_exact_bytes_and_the_same_tenant() {
     let stage = || {
         releases::managed::DaggerRunner::new(
             std::env::current_exe().unwrap(),
-            "native://fixture".into(),
+            "native:///fixture".into(),
             std::time::Duration::from_secs(1),
             1024,
         )

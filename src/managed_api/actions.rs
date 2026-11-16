@@ -89,6 +89,7 @@ pub(super) async fn claim(
         return Err(StatusCode::BAD_REQUEST);
     }
     let result = tokio::task::spawn_blocking(move || {
+        super::execution::authorize_claim(&api, &headers, &tenant, &project)?;
         Store::open(api.database)
             .map_err(internal("actions.claim"))?
             .claim_action(

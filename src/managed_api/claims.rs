@@ -51,6 +51,7 @@ pub(super) async fn claim(
         if !stored {
             return Ok(None);
         }
+        super::execution::authorize_claim(&api, &headers, &tenant, &project)?;
         let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         store
             .claim_build(

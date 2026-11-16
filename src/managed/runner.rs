@@ -166,13 +166,7 @@ impl DaggerRunner {
     ) -> Result<Self, Box<dyn Error>> {
         if !executable.is_absolute()
             || !executable.is_file()
-            || !["unix://", "docker-container://", "native://"]
-                .iter()
-                .any(|prefix| {
-                    engine
-                        .strip_prefix(prefix)
-                        .is_some_and(|rest| !rest.is_empty())
-                })
+            || !valid_engine(&engine)
             || engine.chars().any(char::is_control)
             || timeout.is_zero()
             || timeout > Duration::from_secs(3600)
@@ -614,9 +608,29 @@ impl DaggerRunner {
             "secrets": secret_arguments, "output": output,
             "timeout_ms": deadline.saturating_duration_since(Instant::now()).as_millis() as u64
         }))?;
-        let mut command = Command::new(std::env::current_exe()?);
+        let native = self.engine.starts_with("native://");
+        if native && (!secrets.is_empty() || action.is_some() || !files.is_empty()) {
+            return Err("native execution supports secret-free builds only".into());
+        }
+        let mut command = if native {
+            let mut command = Command::new(&self.executable);
+            command.args(["--progress", "plain", "-m", ".", "call", function]);
+            for (name, value) in &arguments {
+                command.arg(format!("--{name}")).arg(value);
+            }
+            for (name, path) in &directories {
+                command.arg(format!("--{name}")).arg(path);
+            }
+            if let Some(path) = output {
+                command.args(["export", "--path"]).arg(path);
+            }
+            command
+        } else {
+            let mut command = Command::new(std::env::current_exe()?);
+            command.arg("dagger-session");
+            command
+        };
         command
-            .arg("dagger-session")
             .env_clear()
             .env("PATH", std::env::var_os("PATH").unwrap_or_default())
             .env("HOME", home)
@@ -626,7 +640,12 @@ impl DaggerRunner {
             .stdin(Stdio::piped())
             .stdout(Stdio::from(log.try_clone()?))
             .stderr(Stdio::from(log.try_clone()?));
-        let status = run_session(&mut command, &request, &log, deadline)?;
+        let status = run_session(
+            &mut command,
+            if native { &[] } else { &request },
+            &log,
+            deadline,
+        )?;
         if log.metadata()?.len() > 4 * 1024 * 1024 {
             return Err("Dagger log exceeds its allowance".into());
         }
@@ -701,9 +720,62 @@ fn preparation_transfer_inputs(
     }
 }
 
+// Remote TCP is accepted only on loopback: an operator-owned authenticated
+// tunnel supplies the remote transport without exposing a plaintext engine.
+fn valid_engine(engine: &str) -> bool {
+    let Ok(url) = url::Url::parse(engine) else {
+        return false;
+    };
+    if !url.username().is_empty() || url.password().is_some() || url.fragment().is_some() {
+        return false;
+    }
+    match url.scheme() {
+        "tcp" => {
+            url.host_str().is_some_and(|host| {
+                host.trim_matches(['[', ']'])
+                    .parse::<std::net::IpAddr>()
+                    .is_ok_and(|ip| ip.is_loopback())
+            }) && url.port().is_some()
+                && matches!(url.path(), "" | "/")
+                && url.query().is_none()
+        }
+        "unix" | "native" => {
+            url.host_str().is_none()
+                && url.path().starts_with('/')
+                && url.path().len() > 1
+                && url.query().is_none()
+        }
+        "docker-container" => url.host_str().is_some() && url.query().is_none(),
+        _ => false,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn remote_engine_requires_an_operator_tunnel() {
+        for engine in [
+            "tcp://127.0.0.1:2345",
+            "tcp://[::1]:2345",
+            "unix:///run/dagger.sock",
+            "native:///private/cache",
+            "docker-container://engine",
+        ] {
+            assert!(valid_engine(engine), "{engine}");
+        }
+        for engine in [
+            "tcp://example.com:2345",
+            "tcp://127.0.0.1",
+            "tcp://user@127.0.0.1:2345",
+            "tcp://127.0.0.1:2345/path",
+            "native://remote/cache",
+            "unix:///socket?x=1",
+        ] {
+            assert!(!valid_engine(engine), "{engine}");
+        }
+    }
 
     #[cfg(unix)]
     fn session_command(pid_file: &Path, script: &str) -> Command {
