@@ -647,6 +647,9 @@ impl DaggerRunner {
             &log,
             deadline,
         )?;
+        if !native && status.code() == Some(75) {
+            return Err("Dagger session unavailable; retry the same managed operation".into());
+        }
         if log.metadata()?.len() > 4 * 1024 * 1024 {
             return Err("Dagger log exceeds its allowance".into());
         }

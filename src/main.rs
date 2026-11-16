@@ -94,7 +94,16 @@ struct AppState {
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if matches!(cli.command, Command::DaggerSession) {
-        return dagger_sdk_worker::run().await;
+        let result = dagger_sdk_worker::run().await;
+        if result
+            .as_ref()
+            .err()
+            .is_some_and(|error| error.is::<dagger_sdk_worker::SessionUnavailable>())
+        {
+            eprintln!("{}", dagger_sdk_worker::SessionUnavailable);
+            std::process::exit(75);
+        }
+        return result;
     }
     if setup_only::enabled_from_env()? {
         if !matches!(cli.command, Command::Serve) {
