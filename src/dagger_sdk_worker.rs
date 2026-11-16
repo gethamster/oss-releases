@@ -16,7 +16,6 @@ use std::{
 };
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(60);
-const TRANSFER_TIMEOUT: Duration = Duration::from_secs(300);
 const HEALTH_INTERVAL: Duration = Duration::from_secs(15);
 const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 
@@ -151,9 +150,7 @@ async fn watch_session(
 }
 
 async fn invoke(client: &Query, request: Request) -> Result<(), Box<dyn Error>> {
-    let selection = tokio::time::timeout(TRANSFER_TIMEOUT, prepare(client, &request))
-        .await
-        .map_err(|_| SessionUnavailable)??;
+    let selection = prepare(client, &request).await?;
     if let Some(path) = request.output {
         let _: String = selection
             .select("export")
