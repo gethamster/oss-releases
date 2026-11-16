@@ -80,7 +80,8 @@ fn run_session(
         .write_all(request)?;
     loop {
         if let Some(status) = session.child.try_wait()? {
-            session.running = false;
+            // The SDK can exit while its CLI still holds the session open.
+            session.terminate();
             return Ok(status);
         }
         if Instant::now() >= deadline || log.metadata()?.len() > 4 * 1024 * 1024 {
@@ -865,6 +866,40 @@ mod tests {
         )
         .unwrap();
         assert_eq!(status.code(), Some(7));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn completed_session_terminates_its_remaining_cli() {
+        let root = tempfile::tempdir().unwrap();
+        let child_file = root.path().join("child");
+        let mut command = session_command(
+            &child_file,
+            "sleep 60 & child=$!; printf '%s' \"$child\" > \"$1\"; exit 0",
+        );
+        let log = tempfile::tempfile().unwrap();
+        let status = run_session(
+            &mut command,
+            b"",
+            &log,
+            Instant::now() + Duration::from_secs(5),
+        )
+        .unwrap();
+        assert!(status.success());
+        let child = fs::read_to_string(child_file).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            let output = Command::new("ps")
+                .args(["-o", "stat=", "-p", child.trim()])
+                .output()
+                .unwrap();
+            let state = String::from_utf8_lossy(&output.stdout);
+            if !output.status.success() || state.trim().starts_with('Z') {
+                break;
+            }
+            assert!(Instant::now() < deadline, "session CLI remains live");
+            std::thread::sleep(Duration::from_millis(50));
+        }
     }
 
     #[test]

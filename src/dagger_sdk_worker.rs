@@ -75,7 +75,9 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     );
     let closed = tokio::time::timeout(Duration::from_secs(10), process.shutdown()).await;
     result?;
-    closed??;
+    if let Ok(closed) = closed {
+        closed?;
+    }
     Ok(())
 }
 
