@@ -643,6 +643,8 @@ fn orphan_collection_preserves_action_attempt_history_and_blocks_uncertain_state
         .unwrap();
     assert_eq!(retry.action.attempt, 2);
     assert_eq!(retry.action.state, ActionState::Running);
+    // A retry keeps the failed attempt's log readable while it runs.
+    assert_eq!(retry.action.logs, vec![first_log.clone()]);
     assert!(
         store
             .has_live_action_claim("tenant", "project", &action.id, &retry.token, 6)
@@ -688,6 +690,10 @@ fn orphan_collection_preserves_action_attempt_history_and_blocks_uncertain_state
     store
         .complete_action("tenant", "project", &done.id, &recovered.token, 67, &done)
         .unwrap();
+    let logs = store
+        .build_action_logs("tenant", "project", &build.id)
+        .unwrap();
+    assert!(logs.contains(&first_log) && logs.contains(&second_log));
     // Missing or mismatched committed attempt evidence must fail closed.
     let terminal_json = serde_json::to_string(&done).unwrap();
     conn.execute("INSERT INTO managed_build_leases(build_id,worker,token,expires_at) VALUES(?1,'expired','fixture',0)", [&build.id]).unwrap();

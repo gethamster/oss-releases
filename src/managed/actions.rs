@@ -93,6 +93,27 @@ impl Store {
             .map(|row| Ok(serde_json::from_str(&row?)?))
             .collect()
     }
+    /// Logs of every recorded attempt of the build's actions, newest first.
+    pub fn build_action_logs(
+        &self,
+        tenant: &str,
+        project: &str,
+        build: &str,
+    ) -> Result<Vec<Artifact>, Box<dyn Error>> {
+        let mut query = self.conn.prepare(
+            "SELECT record_json FROM managed_actions WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.build_id')=?3
+             UNION ALL SELECT t.record_json FROM managed_action_attempts t JOIN managed_actions a ON a.id=t.action_id
+             WHERE a.tenant_id=?1 AND a.project_id=?2 AND json_extract(a.record_json,'$.build_id')=?3",
+        )?;
+        let mut logs = Vec::new();
+        for row in query.query_map(params![tenant, project, build], |row| {
+            row.get::<_, String>(0)
+        })? {
+            let action: Action = serde_json::from_str(&row?)?;
+            logs.extend(action.logs);
+        }
+        Ok(logs)
+    }
     fn action_eligible(
         &self,
         tenant: &str,
@@ -353,7 +374,7 @@ impl Store {
                 .ok_or("action attempt overflow")?;
         }
         action.state = ActionState::Running;
-        action.logs.clear();
+        // The previous attempt's logs stay readable until this attempt finishes.
         action.failure_code = None;
         action.diagnostics = None;
         action.timings.clear();
