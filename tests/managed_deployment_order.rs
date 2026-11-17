@@ -110,6 +110,64 @@ fn publish(store: &Store, build: &Build) -> Action {
 }
 
 #[test]
+fn newer_build_publishes_and_deploys_before_retrying_old_publication() {
+    let root = tempfile::tempdir().unwrap();
+    let source = root.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let project = project(&source);
+    let store = Store::open(root.path().join("release.db")).unwrap();
+    let first = project.reconcile(&store).unwrap().unwrap();
+    finish_build(&store, &first);
+    let old = store
+        .pending_actions("tenant", "project", 1)
+        .unwrap()
+        .remove(0);
+    let claim = store
+        .claim_action("tenant", "project", &old.id, "old", 3, 60)
+        .unwrap()
+        .unwrap();
+    store
+        .complete_action(
+            "tenant",
+            "project",
+            &old.id,
+            &claim.token,
+            4,
+            &Action {
+                state: ActionState::Failed,
+                failure_code: Some("execution_failed".into()),
+                logs: vec![Artifact {
+                    name: "publication.log".into(),
+                    sha256: "f".repeat(64),
+                    size: 0,
+                }],
+                ..claim.action
+            },
+        )
+        .unwrap();
+
+    commit(&source, "second");
+    let second = project.reconcile(&store).unwrap().unwrap();
+    finish_build(&store, &second);
+    let next = store.pending_actions("tenant", "project", 1).unwrap();
+    assert_eq!(next.len(), 1);
+    assert_eq!(next[0].build_id, second.id);
+    assert_eq!(next[0].phase, Phase::Publication);
+    let deployment = publish(&store, &second);
+    let next = store.pending_actions("tenant", "project", 1).unwrap();
+    assert_eq!(next[0].id, deployment.id);
+    assert_eq!(next[0].phase, Phase::Deployment);
+    assert!(
+        store
+            .pending_actions("tenant", "project", 100)
+            .unwrap()
+            .iter()
+            .any(|action| action.id == old.id),
+        "historical publication remains retryable after current work"
+    );
+}
+
+#[test]
 fn deployment_follows_reconciled_source_and_serializes_live_claims() {
     let root = tempfile::tempdir().unwrap();
     let source = root.path().join("source");

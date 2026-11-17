@@ -133,13 +133,16 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
 
 fn transport_error(error: &(dyn Error + 'static)) -> bool {
     use dagger_sdk::{core::graphql_client::GraphQLError, errors::DaggerError};
-    matches!(
-        error.downcast_ref::<GraphQLError>(),
-        Some(GraphQLError::HttpError(_))
-    ) || matches!(
-        error.downcast_ref::<DaggerError>(),
-        Some(DaggerError::Query(GraphQLError::HttpError(_)))
-    )
+    let query = error.downcast_ref::<GraphQLError>().or_else(|| {
+        match error.downcast_ref::<DaggerError>() {
+            Some(DaggerError::Query(query)) => Some(query),
+            _ => None,
+        }
+    });
+    matches!(query, Some(GraphQLError::HttpError(message))
+        // The SDK also calls an undecodable GraphQL response an HTTP error.
+        // Retrying it as a lost connection can repeat a failed function forever.
+        if !message.starts_with("Failed to parse response:"))
 }
 
 async fn watch_session(
@@ -550,6 +553,26 @@ mod tests {
             )),
         };
         (client, server)
+    }
+
+    #[tokio::test]
+    async fn undecodable_function_failure_is_not_a_lost_session() {
+        let router = axum::Router::new().route(
+            "/query",
+            axum::routing::post(|| async {
+                // A newer engine can return an execution extension the pinned
+                // SDK cannot deserialize. Its response is still a function failure.
+                axum::Json(serde_json::json!({"errors": [{
+                    "message": "FunctionError: 'coroutine' object has no attribute 'strip'",
+                    "extensions": {"_type": "EXEC_ERROR", "exitCode": 2}
+                }]}))
+            }),
+        );
+        let (client, server) = client(router).await;
+        let error = client.version().await.unwrap_err();
+        assert!(error.to_string().contains("Failed to parse response:"));
+        assert!(!transport_error(&error));
+        server.abort();
     }
 
     #[tokio::test]

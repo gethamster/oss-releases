@@ -219,7 +219,9 @@ impl Store {
         if !matches!(config.mode, Mode::Publish | Mode::Deploy) {
             return Ok(Some(vec![]));
         }
-        let mut query=self.conn.prepare("SELECT record_json FROM managed_builds WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.state')='succeeded' AND json_extract(record_json,'$.configuration.revision')=?3 ORDER BY rowid")?;
+        // A failed historical publication must not occupy the first page while
+        // a newer successful build waits to publish and deploy.
+        let mut query=self.conn.prepare("SELECT record_json FROM managed_builds WHERE tenant_id=?1 AND project_id=?2 AND json_extract(record_json,'$.state')='succeeded' AND json_extract(record_json,'$.configuration.revision')=?3 ORDER BY rowid DESC")?;
         let builds = query
             .query_map(params![tenant, project, config.revision], |row| {
                 row.get::<_, String>(0)
