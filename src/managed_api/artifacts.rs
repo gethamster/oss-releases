@@ -7,7 +7,7 @@ use axum::{
     response::Response,
 };
 use releases::{
-    managed::{Artifact, ArtifactStore, Outcome, Receipt},
+    managed::{Action, Artifact, ArtifactStore, Outcome, Receipt},
     store::Store,
 };
 use tokio::io::AsyncReadExt;
@@ -29,14 +29,13 @@ pub(super) async fn download(
             .find_build(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .ok_or(StatusCode::NOT_FOUND)?;
-        let retired = store
-            .preparation_artifacts_retired(&id)
+        let actions = store
+            .build_actions(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let result = store
-            .build_result(&tenant, &project, &id)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .ok_or(StatusCode::CONFLICT)?;
-        let artifact = download_record(result, &digest, retired)?;
+        let artifact = match action_log(actions, &digest) {
+            Some(log) => log,
+            None => build_record(&store, &tenant, &project, &id, &digest)?,
+        };
         let spool = ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let path = spool
@@ -55,6 +54,32 @@ pub(super) async fn download(
         .header("x-content-sha256", artifact.sha256)
         .body(file_body(file))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
+}
+
+fn build_record(
+    store: &Store,
+    tenant: &str,
+    project: &str,
+    id: &str,
+    digest: &str,
+) -> Result<Artifact, StatusCode> {
+    let retired = store
+        .preparation_artifacts_retired(id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let result = store
+        .build_result(tenant, project, id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::CONFLICT)?;
+    download_record(result, digest, retired)
+}
+
+// Publication and deployment logs belong to the build, so its download route
+// serves them; each action keeps the logs of its latest finished attempt.
+fn action_log(actions: Vec<Action>, digest: &str) -> Option<Artifact> {
+    actions
+        .into_iter()
+        .flat_map(|action| action.logs)
+        .find(|log| log.sha256 == digest)
 }
 
 fn download_record(receipt: Receipt, digest: &str, retired: bool) -> Result<Artifact, StatusCode> {
@@ -131,5 +156,24 @@ mod tests {
             logs: vec![log.clone()],
         };
         assert_eq!(download_record(success, &log.sha256, false).unwrap(), log);
+    }
+
+    #[test]
+    fn publication_and_deployment_logs_download_through_their_build() {
+        let action = |phase: &str, log: &str| -> Action {
+            serde_json::from_value(serde_json::json!({
+                "id": "a".repeat(64), "build_id": "b".repeat(64), "phase": phase,
+                "artifacts": [], "attempt": 8, "state": "failed", "failure_code": "execution_failed",
+                "logs": [{"name": format!("logs/{phase}.log"), "sha256": log, "size": 3}],
+            }))
+            .unwrap()
+        };
+        let actions = vec![
+            action("publication", &"c".repeat(64)),
+            action("deployment", &"d".repeat(64)),
+        ];
+        let found = action_log(actions.clone(), &"d".repeat(64)).unwrap();
+        assert_eq!(found.name, "logs/deployment.log");
+        assert_eq!(action_log(actions, &"e".repeat(64)), None);
     }
 }
