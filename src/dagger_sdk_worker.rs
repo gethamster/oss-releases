@@ -5,6 +5,7 @@ use dagger_sdk::{
     logging::StdLogger,
 };
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -251,6 +252,9 @@ async fn prepare(client: &Query, request: &Request) -> Result<Selection, Box<dyn
         let verified = client
             .container()
             .from("docker.io/library/python:3.12-alpine@sha256:5789aa194f757888f41fa3d48e14b6feaa1b57c0af0b56fcb1372d6474d3bff0")
+            // Secret plaintext does not invalidate Dagger exec caches. Bind the
+            // download result to its public contents, independently of signed URLs.
+            .with_env_variable("ARTIFACT_INPUTS_ID", artifact_inputs_identity(&transfer.artifacts)?)
             .with_secret_variable("ARTIFACT_INPUTS", client.set_secret("artifact-inputs", serde_json::to_string(&transfer.artifacts)?))
             .with_exec(vec!["python3", "-c", r#"import hashlib,json,pathlib
 import os,urllib.request,shutil
@@ -278,6 +282,23 @@ for entry in json.loads(os.environ['ARTIFACT_INPUTS']).values():
         selection = selection.arg(&camel(name), secret);
     }
     Ok(selection)
+}
+
+fn artifact_inputs_identity(
+    artifacts: &BTreeMap<String, releases::managed::RemoteArtifact>,
+) -> Result<String, serde_json::Error> {
+    let mut inputs: Vec<_> = artifacts
+        .values()
+        .map(|entry| {
+            (
+                &entry.artifact.name,
+                &entry.artifact.sha256,
+                entry.artifact.size,
+            )
+        })
+        .collect();
+    inputs.sort_unstable();
+    serde_json::to_vec(&inputs).map(|bytes| hex::encode(Sha256::digest(bytes)))
 }
 
 async fn git_directory(
@@ -432,6 +453,69 @@ async fn import_directory(client: &Query, path: &Path) -> Result<Directory, Box<
 mod tests {
     use super::*;
     use dagger_sdk::core::connect_params::ConnectParams;
+
+    fn artifact(
+        name: &str,
+        digest: &str,
+        size: u64,
+        url: &str,
+    ) -> releases::managed::RemoteArtifact {
+        releases::managed::RemoteArtifact {
+            artifact: releases::managed::Artifact {
+                name: name.into(),
+                sha256: digest.into(),
+                size,
+            },
+            url: url.into(),
+        }
+    }
+
+    #[test]
+    fn artifact_download_cache_uses_contents_instead_of_transfer_credentials() {
+        let first = BTreeMap::from([
+            (
+                "first".into(),
+                artifact("agent.oci.tar", "aaa", 10, "https://storage/a?token=old"),
+            ),
+            (
+                "second".into(),
+                artifact("agent.tar.gz", "bbb", 20, "https://storage/b?token=old"),
+            ),
+        ]);
+        let refreshed = BTreeMap::from([
+            (
+                "first".into(),
+                artifact("agent.tar.gz", "bbb", 20, "https://storage/b?token=new"),
+            ),
+            (
+                "second".into(),
+                artifact("agent.oci.tar", "aaa", 10, "https://storage/a?token=new"),
+            ),
+        ]);
+        assert_eq!(
+            artifact_inputs_identity(&first).unwrap(),
+            artifact_inputs_identity(&refreshed).unwrap()
+        );
+    }
+
+    #[test]
+    fn artifact_download_cache_changes_for_every_content_identity_field() {
+        let original = BTreeMap::from([(
+            "artifact".into(),
+            artifact("agent.oci.tar", "aaa", 10, "url"),
+        )]);
+        let expected = artifact_inputs_identity(&original).unwrap();
+        for changed in [
+            artifact("studio.oci.tar", "aaa", 10, "url"),
+            artifact("agent.oci.tar", "bbb", 10, "url"),
+            artifact("agent.oci.tar", "aaa", 20, "url"),
+        ] {
+            assert_ne!(
+                expected,
+                artifact_inputs_identity(&BTreeMap::from([("artifact".into(), changed)])).unwrap()
+            );
+        }
+    }
 
     #[test]
     fn transport_failures_retry_and_build_failures_remain_failed() {
