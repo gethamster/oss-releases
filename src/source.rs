@@ -354,9 +354,11 @@ impl Source {
             return Err("invalid source commit".into());
         }
         let temporary;
-        let directory = match cache {
-            Some(root) => cache::history(self, root)?,
-            None => {
+        // Two projects may ask about one repository in the same pass. A retained
+        // copy that cannot be refreshed now is not the answer: read the remote.
+        let directory = match cache.map(|root| cache::history(self, root)) {
+            Some(Ok(directory)) => directory,
+            _ => {
                 temporary = tempfile::tempdir()?;
                 cache::history(self, temporary.path())?
             }
