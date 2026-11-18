@@ -500,13 +500,22 @@ async fn configure(
     Ok(StatusCode::NO_CONTENT)
 }
 
+/// A settings file of the service. Its error names the file: an install that asks
+/// `--check` shows that line as the reason it does not move to this binary.
+fn settings_file<T: serde::de::DeserializeOwned>(
+    path: &std::path::Path,
+) -> Result<T, Box<dyn Error>> {
+    crate::managed_worker::read_json(path)
+        .map_err(|error| format!("{} cannot be read: {error}", path.display()).into())
+}
+
 impl Serve {
     pub async fn run(&self) -> Result<(), Box<dyn Error>> {
-        let scopes: BTreeSet<Scope> = crate::managed_worker::read_json(&self.scopes)?;
+        let scopes: BTreeSet<Scope> = settings_file(&self.scopes)?;
         let enrollment_tenants: BTreeSet<String> = self
             .enrollment_tenants
             .as_deref()
-            .map(crate::managed_worker::read_json)
+            .map(settings_file)
             .transpose()?
             .unwrap_or_default();
         if enrollment_tenants.len() > 1024

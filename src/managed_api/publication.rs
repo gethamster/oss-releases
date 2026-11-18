@@ -37,7 +37,7 @@ pub(super) fn load(
     let Some(path) = path else {
         return Ok(Vec::new());
     };
-    let configured: Vec<Configuration> = crate::managed_worker::read_json(path)?;
+    let configured: Vec<Configuration> = super::settings_file(path)?;
     let mut seen = BTreeSet::new();
     let mut targets = Vec::new();
     for configuration in configured {
