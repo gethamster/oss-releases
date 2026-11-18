@@ -26,6 +26,10 @@ pub struct DaggerRecipe {
     source_argument: Option<String>,
     #[serde(default)]
     inputs_argument: Option<String>,
+    /// Other repositories this source builds against, each with the file that
+    /// holds its commit. Releases resolves them at the build's own commit.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    source_inputs: BTreeMap<String, super::DeclaredInput>,
     #[serde(default)]
     artifact_inputs_argument: Option<String>,
     #[serde(default)]
@@ -129,6 +133,13 @@ impl DaggerRecipe {
         if !build.configuration.source_inputs.is_empty() && recipe.inputs_argument.is_none() {
             return Err("recipe must declare inputs_argument for configured source inputs".into());
         }
+        if !recipe
+            .source_inputs
+            .keys()
+            .eq(build.configuration.declared_source_inputs.iter())
+        {
+            return Err("recipe source inputs differ from the queued build".into());
+        }
         if !build.configuration.artifact_inputs.is_empty()
             && recipe.artifact_inputs_argument.is_none()
         {
@@ -159,6 +170,10 @@ impl DaggerRecipe {
         };
         for step in self.publication.iter().chain(self.deployment.iter()) {
             step.validate()?;
+        }
+        super::declared_inputs::validate(&self.source_inputs)?;
+        if !self.source_inputs.is_empty() && self.inputs_argument.is_none() {
+            return Err("recipe must declare inputs_argument for its source inputs".into());
         }
         if let Some(argument) = &self.inputs_argument
             && (!function(argument)
@@ -295,6 +310,18 @@ mod tests {
         assert!(recipe.validate(&["unit".into()]).is_err());
         recipe.source_argument = Some("source-identity".into());
         assert!(recipe.validate(&["unit".into()]).is_ok());
+        // Declared source inputs reach the build through the inputs argument.
+        let declared: DaggerRecipe = serde_json::from_str(
+            r#"{"schema_version":1,"module":".","build":"build","checks":{"unit":"test"},
+                "source_inputs":{"sdk":{"repository":"https://code.example.test/team/sdk.git","lock":"Cargo.lock"}}}"#,
+        )
+        .unwrap();
+        assert!(declared.validate(&["unit".into()]).is_err());
+        let declared = DaggerRecipe {
+            inputs_argument: Some("source-inputs".into()),
+            ..declared
+        };
+        assert!(declared.validate(&["unit".into()]).is_ok());
         recipe.module = "../outside".into();
         assert!(recipe.validate(&["unit".into()]).is_err());
         recipe.module = ".".into();

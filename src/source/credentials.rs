@@ -170,6 +170,7 @@ mod tests {
             branch: "main".into(),
             credential_env: None,
             credential_broker: Some(CredentialBroker::Studio),
+            aliases: Vec::new(),
         };
         assert_eq!(
             request(

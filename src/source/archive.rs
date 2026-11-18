@@ -76,6 +76,7 @@ impl Snapshot {
                 .into(),
             credential_env: None,
             credential_broker: None,
+            aliases: Vec::new(),
         };
         git(directory.path(), &["init", "--quiet"], &source, false)?;
         git(

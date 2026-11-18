@@ -297,6 +297,7 @@ mod tests {
             branch: "main".into(),
             credential_env: None,
             credential_broker: None,
+            aliases: Vec::new(),
         };
         let revision = MergedRevision {
             schema_version: 1,

@@ -5,7 +5,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    collections::BTreeMap,
+    collections::{BTreeMap, BTreeSet},
     error::Error,
     path::{Component, Path},
 };
@@ -25,9 +25,11 @@ pub use preparation::{
 };
 pub use retention::RETAINED_SUCCESSFUL_BUILDS;
 mod artifact_inputs;
+mod declared_inputs;
 mod secret_input;
 mod secrets;
 mod source_inputs;
+pub use declared_inputs::{DeclaredInput, Hold, Refused};
 mod transfer;
 pub use artifact_inputs::{ArtifactInput, artifact_input_receipt};
 pub use secrets::{Bindings, SecretBinding};
@@ -109,6 +111,10 @@ pub struct Configuration {
     /// Exact revisions of other enrolled sources required by this build.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub source_inputs: BTreeMap<String, crate::source::MergedRevision>,
+    /// The names in `source_inputs` that the recipe declared. Their revisions
+    /// came from this build's own source commit, not from a project setting.
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub declared_source_inputs: BTreeSet<String>,
     /// Immutable outputs of successful builds in this tenant.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub artifact_inputs: BTreeMap<String, ArtifactInput>,
@@ -193,6 +199,13 @@ impl Configuration {
         }
         validate_variables(&self.environment, &self.variables)?;
         validate_source_inputs(&source.tenant_id, &self.source_inputs)?;
+        if !self
+            .declared_source_inputs
+            .iter()
+            .all(|name| self.source_inputs.contains_key(name))
+        {
+            return Err("a declared source input has no resolved revision".into());
+        }
         artifact_inputs::validate(&self.artifact_inputs)?;
         secrets::validate(&self.variables, &self.secrets)?;
         for bindings in self.publication.iter().chain(self.deployment.iter()) {
@@ -263,6 +276,7 @@ pub struct Build {
 
 pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     crate::telemetry::managed::schema(connection)?;
+    declared_inputs::schema(connection)?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS managed_preparations (
         tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, slot TEXT NOT NULL,

@@ -36,6 +36,29 @@ pub struct Source {
     pub credential_env: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub credential_broker: Option<CredentialBroker>,
+    /// Other HTTPS URLs by which source code names this repository, for
+    /// example the URL in a lock file when it differs from `remote`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub aliases: Vec<String>,
+}
+
+/// One spelling for a repository URL: no trailing slash and no `.git` suffix.
+pub(crate) fn repository_name(url: &str) -> &str {
+    let url = url.trim_end_matches('/');
+    url.strip_suffix(".git").unwrap_or(url)
+}
+
+/// A credential-free HTTPS repository URL, as lock files and recipes write it.
+pub(crate) fn valid_repository_url(value: &str) -> bool {
+    value.len() <= 1024
+        && url::Url::parse(value).is_ok_and(|url| {
+            url.scheme() == "https"
+                && url.host_str().is_some()
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+        })
 }
 
 /// An installation-owned credential broker; destinations are never supplied by tenants.
@@ -93,6 +116,16 @@ impl Snapshot {
 
     /// Read a bounded file from the checked-out tree, excluding Git metadata.
     pub(crate) fn source_file(&self, relative: &str) -> Result<Vec<u8>, Box<dyn Error>> {
+        self.bounded_file(relative, 65_536)
+    }
+
+    /// Read a source-controlled file of at most `limit` bytes. A recipe keeps
+    /// the small bound of `source_file`; a lock file needs a larger one.
+    pub(crate) fn bounded_file(
+        &self,
+        relative: &str,
+        limit: u64,
+    ) -> Result<Vec<u8>, Box<dyn Error>> {
         use std::path::Component;
         if relative.is_empty()
             || relative.len() > 1024
@@ -116,9 +149,9 @@ impl Snapshot {
         }
         let mut bytes = Vec::new();
         std::fs::File::open(path)?
-            .take(65_537)
+            .take(limit + 1)
             .read_to_end(&mut bytes)?;
-        if bytes.len() > 65_536 {
+        if bytes.len() as u64 > limit {
             return Err("recipe exceeds size limit".into());
         }
         Ok(bytes)
@@ -301,6 +334,64 @@ impl Source {
         Ok(snapshot)
     }
 
+    /// Whether source code that names `repository` means this source.
+    pub(crate) fn names(&self, repository: &str) -> bool {
+        let wanted = repository_name(repository);
+        std::iter::once(&self.remote)
+            .chain(&self.aliases)
+            .any(|known| repository_name(known) == wanted)
+    }
+
+    /// The identity of `commit` when it is on this source's branch, or `None`
+    /// when the branch does not contain it. The branch history is kept under
+    /// `cache`, so a repeated question transfers only new commits.
+    pub(crate) fn revision_on_branch(
+        &self,
+        commit: &str,
+        cache: Option<&Path>,
+    ) -> Result<Option<MergedRevision>, Box<dyn Error>> {
+        if !crate::git::valid_sha(commit) {
+            return Err("invalid source commit".into());
+        }
+        let temporary;
+        let directory = match cache {
+            Some(root) => cache::history(self, root)?,
+            None => {
+                temporary = tempfile::tempdir()?;
+                cache::history(self, temporary.path())?
+            }
+        };
+        // After a successful fetch these read only local objects: a failure
+        // means the branch history does not contain the commit.
+        if git(
+            &directory,
+            &["merge-base", "--is-ancestor", commit, cache::HISTORY],
+            self,
+            false,
+        )
+        .is_err()
+        {
+            return Ok(None);
+        }
+        let tree_sha = git(
+            &directory,
+            &["rev-parse", &format!("{commit}^{{tree}}")],
+            self,
+            false,
+        )?;
+        let revision = MergedRevision {
+            schema_version: 1,
+            tenant_id: self.tenant_id.clone(),
+            project_id: self.project_id.clone(),
+            repository_id: self.repository_id.clone(),
+            branch_ref: format!("refs/heads/{}", self.branch),
+            commit_sha: commit.to_owned(),
+            tree_sha,
+        };
+        revision.validate()?;
+        Ok(Some(revision))
+    }
+
     pub(crate) fn validate(&self) -> Result<(), Box<dyn Error>> {
         if self.credential_broker.is_some() && self.credential_env.is_some() {
             return Err("choose one source credential provider".into());
@@ -316,6 +407,9 @@ impl Source {
         }
         if self.remote.is_empty() || self.remote.starts_with('-') || self.remote.contains('\0') {
             return Err("invalid source remote".into());
+        }
+        if self.aliases.len() > 8 || !self.aliases.iter().all(|alias| valid_repository_url(alias)) {
+            return Err("source aliases must be at most 8 credential-free HTTPS URLs".into());
         }
         if self.remote.contains("://") {
             let remote = url::Url::parse(&self.remote)?;

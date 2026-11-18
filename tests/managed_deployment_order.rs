@@ -34,6 +34,7 @@ fn project(path: &Path) -> Project {
             branch: "main".into(),
             credential_env: None,
             credential_broker: None,
+            aliases: Vec::new(),
         },
         mode: Mode::Deploy,
         revision: 1,

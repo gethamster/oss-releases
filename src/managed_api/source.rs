@@ -254,6 +254,7 @@ mod tests {
                 branch: "main".into(),
                 credential_env: None,
                 credential_broker: None,
+                aliases: Vec::new(),
             },
             mode: Mode::BuildOnly,
             revision: 1,

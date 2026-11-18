@@ -140,6 +140,7 @@ impl PreparationRequest {
                 .iter()
                 .map(|(n, s)| (n.clone(), s.revision.clone()))
                 .collect(),
+            declared_source_inputs: Default::default(),
             artifact_inputs: BTreeMap::new(),
             secrets: BTreeMap::new(),
             publication: None,
@@ -292,9 +293,27 @@ impl Store {
             return Ok(self.conn.query_row("SELECT EXISTS(SELECT 1 FROM managed_preparations WHERE tenant_id=?1 AND project_id=?2 AND build_id=?3)",
                 params![build.source.tenant_id,build.source.project_id,build.id],|row|row.get(0))?);
         }
-        Ok(self
+        if !self
             .managed_project(&build.source.tenant_id, &build.source.project_id)?
-            .is_some_and(|project| project.accepts_build(build)))
+            .is_some_and(|project| project.accepts_build(build))
+        {
+            return Ok(false);
+        }
+        // An input the recipe declared has no project setting to compare with:
+        // the project that supplies it must still be enrolled and enabled.
+        let configuration = &build.configuration;
+        for name in &configuration.declared_source_inputs {
+            if !configuration
+                .source_inputs
+                .get(name)
+                .map(|revision| self.supplies(revision))
+                .transpose()?
+                .unwrap_or(false)
+            {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     pub fn current_preparations(

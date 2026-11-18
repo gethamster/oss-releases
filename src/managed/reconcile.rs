@@ -2,7 +2,10 @@ use super::{Build, Configuration, Mode};
 use crate::{source::Source, store::Store};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::{collections::BTreeMap, error::Error};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    error::Error,
+};
 
 /// Authorized project settings; recipe identity is resolved from merged source.
 /// A stored record, so unknown fields are tolerated when it is read back; the
@@ -41,12 +44,17 @@ pub struct Project {
 }
 
 impl Project {
+    /// The configured inputs. A name the recipe declares is left out: the
+    /// declaration replaces a setting of that name, also one written before
+    /// the recipe declared it.
     fn resolved_source_inputs(
         &self,
         store: &Store,
         source: &crate::source::MergedRevision,
+        declared: &BTreeSet<String>,
     ) -> Result<BTreeMap<String, crate::source::MergedRevision>, Box<dyn Error>> {
         let mut inputs = self.source_inputs.clone();
+        inputs.retain(|name, _| !declared.contains(name));
         if self.follow_source_inputs {
             for input in inputs.values_mut() {
                 let selected = if input.repository_id == source.repository_id
@@ -73,15 +81,28 @@ impl Project {
         Ok(inputs)
     }
 
+    /// Compare the configured inputs of a frozen build with this project's
+    /// settings. The inputs its recipe declared are checked against their own
+    /// projects by `Store::accepts_managed_build`.
     fn accepts_source_inputs(
         &self,
         inputs: &BTreeMap<String, crate::source::MergedRevision>,
+        declared: &BTreeSet<String>,
     ) -> bool {
+        let configured: BTreeMap<_, _> = self
+            .source_inputs
+            .iter()
+            .filter(|(name, _)| !declared.contains(*name))
+            .collect();
+        let inputs: BTreeMap<_, _> = inputs
+            .iter()
+            .filter(|(name, _)| !declared.contains(*name))
+            .collect();
         if !self.follow_source_inputs {
-            return self.source_inputs == *inputs;
+            return configured == inputs;
         }
-        self.source_inputs.len() == inputs.len()
-            && self.source_inputs.iter().all(|(name, configured)| {
+        configured.len() == inputs.len()
+            && configured.iter().all(|(name, configured)| {
                 inputs.get(name).is_some_and(|input| {
                     input.tenant_id == configured.tenant_id
                         && input.project_id == configured.project_id
@@ -165,7 +186,7 @@ impl Project {
             && self.required_checks == config.required_checks
             && self.environment == config.environment
             && self.variables == config.variables
-            && self.accepts_source_inputs(&config.source_inputs)
+            && self.accepts_source_inputs(&config.source_inputs, &config.declared_source_inputs)
             && self.accepts_artifact_inputs(&config.artifact_inputs)
             && self.secrets == config.secrets
             && self.publication == config.publication
@@ -177,6 +198,7 @@ impl Project {
     pub fn reconcile(&self, store: &Store) -> Result<Option<Build>, Box<dyn Error>> {
         store.configure_project(self)?;
         if self.mode == Mode::Disabled {
+            store.release_reconciliation(self)?;
             return Ok(None);
         }
         let observation = if self.mode == Mode::Deploy {
@@ -190,7 +212,12 @@ impl Project {
         if !self.source.permits_revision(store, &snapshot.revision)? {
             return Ok(None);
         }
-        let source_inputs = self.resolved_source_inputs(store, &snapshot.revision)?;
+        let bytes = snapshot.source_file(&self.recipe)?;
+        let recipe: serde_json::Value = serde_json::from_slice(&bytes)?;
+        let declared = super::declared_inputs::declared(&recipe)?;
+        let declared_source_inputs: BTreeSet<String> = declared.keys().cloned().collect();
+        let mut source_inputs =
+            self.resolved_source_inputs(store, &snapshot.revision, &declared_source_inputs)?;
         for revision in source_inputs.values() {
             let dependency = store
                 .managed_project(&revision.tenant_id, &revision.project_id)?
@@ -200,8 +227,18 @@ impl Project {
             }
             store.record_source(revision)?;
         }
-        let bytes = snapshot.source_file(&self.recipe)?;
-        let recipe: serde_json::Value = serde_json::from_slice(&bytes)?;
+        match self.declared_source_inputs(store, &snapshot, &declared) {
+            Ok(resolved) => {
+                store.release_reconciliation(self)?;
+                source_inputs.extend(resolved);
+            }
+            Err(error) => {
+                if let Some(refused) = error.downcast_ref::<super::Refused>() {
+                    store.hold_reconciliation(self, &snapshot.revision.commit_sha, &refused.0)?;
+                }
+                return Err(error);
+            }
+        }
         let source_paths: Vec<String> = recipe
             .get("source_paths")
             .map(|paths| serde_json::from_value(paths.clone()))
@@ -220,6 +257,7 @@ impl Project {
             environment: self.environment.clone(),
             variables: self.variables.clone(),
             source_inputs,
+            declared_source_inputs,
             artifact_inputs: self.resolved_artifact_inputs(store)?,
             secrets: self.secrets.clone(),
             publication: self.publication.clone(),

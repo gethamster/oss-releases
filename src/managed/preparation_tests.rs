@@ -13,6 +13,7 @@ fn request() -> PreparationRequest {
             branch: "main".into(),
             credential_env: None,
             credential_broker: None,
+            aliases: Vec::new(),
         },
         revision: MergedRevision {
             schema_version: 1,

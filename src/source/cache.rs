@@ -37,6 +37,32 @@ pub(super) fn refresh(source: &Source, root: &Path) -> Result<PathBuf, Box<dyn E
     Ok(directory)
 }
 
+pub(super) const HISTORY: &str = "refs/cache/history";
+
+/// Bring a retained copy of the whole branch history to the advertised tip and
+/// return its path. A question about an older commit then needs no transfer.
+pub(super) fn history(source: &Source, root: &Path) -> Result<PathBuf, Box<dyn Error>> {
+    source.validate()?;
+    let reference = format!("refs/heads/{}", source.branch);
+    let key = Sha256::digest(format!("history\0{}\0{reference}", source.remote));
+    let directory = root.join(hex::encode(key));
+    std::fs::create_dir_all(&directory)?;
+    git(&directory, &["init", "--quiet", "--bare"], source, false)?;
+    git(
+        &directory,
+        &[
+            "fetch",
+            "--quiet",
+            "--no-tags",
+            &source.remote,
+            &format!("+{reference}:{HISTORY}"),
+        ],
+        source,
+        true,
+    )?;
+    Ok(directory)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,6 +135,7 @@ mod tests {
             branch: "main".into(),
             credential_env: None,
             credential_broker: None,
+            aliases: Vec::new(),
         };
         let cache = root.path().join("cache");
 

@@ -158,6 +158,7 @@ fn snapshots_only_the_selected_merged_branch_without_changing_it() {
         branch: "main".into(),
         credential_env: None,
         credential_broker: None,
+        aliases: Vec::new(),
     };
     let first = source.observe().unwrap();
     assert_eq!(first.revision.commit_sha, main);
@@ -259,6 +260,7 @@ fn refuses_credential_urls_and_non_branch_refs_before_fetching() {
         branch: "main".into(),
         credential_env: None,
         credential_broker: None,
+        aliases: Vec::new(),
     };
     assert!(source.observe().is_err());
     source.remote = "https://example.test/repo.git".into();

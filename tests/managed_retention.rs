@@ -49,6 +49,7 @@ fn configuration(sequence: usize) -> Configuration {
         // Distinct variables keep each queued build from deduplicating.
         variables: [("SEQUENCE".to_string(), sequence.to_string())].into(),
         source_inputs: Default::default(),
+        declared_source_inputs: Default::default(),
         artifact_inputs: Default::default(),
         secrets: Default::default(),
         publication: None,
@@ -1171,6 +1172,7 @@ fn preparation_scopes_collect_after_settlement_and_keep_historical_ownership() {
             branch: "main".into(),
             credential_env: None,
             credential_broker: None,
+            aliases: Vec::new(),
         },
         revision: source(),
         platform: "linux/amd64".into(),

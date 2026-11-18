@@ -765,7 +765,57 @@ Only enroll reviewed source on a native worker: the adapter is not a sandbox.
 Its executable, toolchain, and cache location belong to operator configuration;
 source cannot choose the worker or access the controller's credentials.
 
+### Source inputs a recipe declares
+
+A build that needs another repository of the same tenant names it in its own
+source. The recipe lists each input under `source_inputs`, with the HTTPS URL by
+which the source names the repository and the file that already holds its
+commit:
+
+```json
+"inputs_argument": "source-inputs",
+"source_inputs": {
+  "sdk": {"repository": "https://github.com/example/sdk.git", "lock": "apps/agent/Cargo.lock"},
+  "controller": {"repository": "https://git.example.com/team/controller.git",
+                 "file": "distribution/pins.json", "pointer": "/controller/commit"}
+}
+```
+
+`lock` is a lock file that writes a Git dependency as its URL, an optional
+query, `#` and the full commit, as Cargo, uv, npm, pnpm, Yarn and Bun do. Every
+entry for the repository must name the same commit. `file` is a JSON file, and
+`pointer` is the JSON Pointer of the full commit in it. Each file is read at the
+build's own source commit and may hold 8 MiB.
+
+At each reconciliation Releases reads the commit, finds the enabled project of
+the tenant whose `source.remote` or `source.aliases` is that URL (a trailing
+`.git` does not matter), and requires the commit to be on that project's branch
+and accepted by its source approval. The resolved revision is frozen into the
+build with the configured inputs and is part of its identity; the build record
+lists the names in `declared_source_inputs`. The project that supplies an input
+must still be enrolled and enabled when the build is claimed. A dependency bump
+is therefore one change in the repository that names the commit, and no project
+setting holds a commit. A declaration replaces a `source_inputs` setting of the
+same name.
+
+`source.aliases` holds up to eight other HTTPS URLs by which code names a
+project's repository. Set it once, on the project of the repository, when a lock
+file names a URL that is not the project's remote.
+
+A build is not queued when a declared input cannot be resolved: the file or the
+commit is missing, the lock names two commits, no enabled project has the
+repository, the commit is not on the branch, or the approval does not accept it.
+`GET /v1/managed/{tenant}/{project}/hold` then returns `since`, `source_commit`
+and a `reason` that names the input, the commit and the next step, and the
+service log has the same sentence once. The response is `null` when nothing is
+held. Reconciliation repeats every 30 seconds, so the build is queued without
+another change after the commit reaches the branch.
+
 ### Pinned source inputs
+
+Use a project setting only for an input that the source does not name. With
+`follow_source_inputs`, each configured input follows the tip of its project's
+branch when a build is queued.
 
 A managed project's optional `source_inputs` maps input names to exact
 `MergedRevision` records from other enrolled projects in the same tenant. The

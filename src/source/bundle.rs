@@ -31,6 +31,7 @@ impl Snapshot {
                 .into(),
             credential_env: None,
             credential_broker: None,
+            aliases: Vec::new(),
         };
         git(
             directory.path(),
@@ -87,6 +88,7 @@ impl Snapshot {
             branch: "main".into(),
             credential_env: None,
             credential_broker: None,
+            aliases: Vec::new(),
         };
         if git(
             self.path(),

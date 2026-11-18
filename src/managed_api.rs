@@ -242,6 +242,7 @@ fn router(api: Api) -> Router {
             "/v1/managed/{tenant}/{project}/configuration",
             get(configuration).put(configure),
         )
+        .route("/v1/managed/{tenant}/{project}/hold", get(hold))
         .route("/v1/managed/{tenant}/{project}/builds", get(builds))
         .route("/v1/managed/{tenant}/{project}/builds/{id}", get(build))
         .route(
@@ -446,6 +447,21 @@ async fn configuration(
     Ok(Json(
         store
             .managed_project(&scope.0, &scope.1)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
+    ))
+}
+
+/// Why the project's newest source commit has no build, or `null`.
+async fn hold(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(scope): Path<(String, String)>,
+) -> Result<Json<Option<releases::managed::Hold>>, StatusCode> {
+    api.authorize(&headers, &scope)?;
+    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(
+        store
+            .reconciliation_hold(&scope.0, &scope.1)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
     ))
 }
@@ -773,6 +789,7 @@ mod tests {
                     environment: String::new(),
                     variables: Default::default(),
                     source_inputs: Default::default(),
+                    declared_source_inputs: Default::default(),
                     artifact_inputs: Default::default(),
                     secrets: Default::default(),
                     publication: None,

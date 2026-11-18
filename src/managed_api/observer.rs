@@ -35,7 +35,13 @@ pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> 
         else {
             return Ok(None);
         };
-        project.reconcile(&store).map_err(|_| ())
+        match project.reconcile(&store) {
+            Ok(build) => Ok(build),
+            // A refused input is recorded as the project's hold and logged once
+            // there. It is not a failed pass, and the next pass asks again.
+            Err(error) if error.is::<releases::managed::Refused>() => Ok(None),
+            Err(_) => Err(()),
+        }
     })
     .await
     .map_err(|_| ())?
@@ -138,6 +144,7 @@ mod tests {
                 branch: "main".into(),
                 credential_env: None,
                 credential_broker: None,
+                aliases: Vec::new(),
             },
             mode: Mode::BuildOnly,
             revision: 1,

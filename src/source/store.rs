@@ -20,23 +20,33 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     Ok(())
 }
 
+fn revision_id(
+    tenant: &str,
+    project: &str,
+    repository: &str,
+    branch: &str,
+    commit: &str,
+) -> String {
+    let mut digest = Sha256::new();
+    for part in [tenant, project, repository, branch, commit] {
+        digest.update(part.as_bytes());
+        digest.update([0]);
+    }
+    hex::encode(digest.finalize())
+}
+
 impl Store {
     /// Retain an observation from the trusted Source reader, not an agent's
     /// assertion of approval. Repeated observations keep the same identity.
     pub fn record_source(&self, source: &MergedRevision) -> Result<String, Box<dyn Error>> {
         source.validate()?;
-        let mut digest = Sha256::new();
-        for part in [
+        let id = revision_id(
             &source.tenant_id,
             &source.project_id,
             &source.repository_id,
             &source.branch_ref,
             &source.commit_sha,
-        ] {
-            digest.update(part.as_bytes());
-            digest.update([0]);
-        }
-        let id = hex::encode(digest.finalize());
+        );
         let json = serde_json::to_string(source)?;
         self.conn.execute(
             "INSERT INTO source_revisions(id,tenant_id,project_id,record_json) VALUES(?1,?2,?3,?4) ON CONFLICT(id) DO NOTHING",
@@ -50,6 +60,23 @@ impl Store {
             return Err("source observation conflicts with the recorded revision".into());
         }
         Ok(id)
+    }
+
+    /// The retained identity of `commit` on this source's branch, when a
+    /// trusted reader observed it before.
+    pub(crate) fn recorded_revision(
+        &self,
+        source: &super::Source,
+        commit: &str,
+    ) -> Result<Option<MergedRevision>, Box<dyn Error>> {
+        let id = revision_id(
+            &source.tenant_id,
+            &source.project_id,
+            &source.repository_id,
+            &format!("refs/heads/{}", source.branch),
+            commit,
+        );
+        self.find_source(&source.tenant_id, &source.project_id, &id)
     }
 
     pub fn find_source(
