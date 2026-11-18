@@ -290,4 +290,23 @@ fn a_declaration_replaces_a_stale_setting_and_a_pin_file_names_a_commit() {
     commit(&fixture.system, "pins.json", r#"{"sdk":{"commit":"main"}}"#);
     let error = system.reconcile(&fixture.store).unwrap_err().to_string();
     assert!(error.contains("no full commit at `/sdk/commit`"), "{error}");
+
+    // A declaration that names no place for the commit is refused before a build is queued.
+    commit(
+        &fixture.system,
+        "recipe.json",
+        r#"{"schema_version":1,"module":".","build":"build","checks":{"test":"test"},
+            "inputs_argument":"source-inputs","source_inputs":{"sdk":{"repository":"https://code.example.test/team/adam.git"}}}"#,
+    );
+    let error = system.reconcile(&fixture.store).unwrap_err();
+    assert!(error.is::<releases::managed::Refused>(), "{error}");
+    assert!(
+        fixture
+            .store
+            .reconciliation_hold("tenant", "system")
+            .unwrap()
+            .unwrap()
+            .reason
+            .contains("`recipe.json`")
+    );
 }

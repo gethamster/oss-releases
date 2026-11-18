@@ -214,7 +214,18 @@ impl Project {
         }
         let bytes = snapshot.source_file(&self.recipe)?;
         let recipe: serde_json::Value = serde_json::from_slice(&bytes)?;
-        let declared = super::declared_inputs::declared(&recipe)?;
+        let declared = match super::declared_inputs::declared(&recipe) {
+            Ok(declared) => declared,
+            Err(_) => {
+                // The worker refuses the same recipe. Say so before a build is spent on it.
+                let reason = format!(
+                    "The recipe `{}` has a `source_inputs` entry that Releases cannot read. Give each input an HTTPS `repository`, and a `lock` or a `file` with a `pointer`.",
+                    self.recipe
+                );
+                store.hold_reconciliation(self, &snapshot.revision.commit_sha, &reason)?;
+                return Err(Box::new(super::Refused(reason)));
+            }
+        };
         let declared_source_inputs: BTreeSet<String> = declared.keys().cloned().collect();
         let mut source_inputs =
             self.resolved_source_inputs(store, &snapshot.revision, &declared_source_inputs)?;
