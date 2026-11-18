@@ -41,6 +41,15 @@ The private settings API can run independently of legacy delivery and promotion:
 releases managed-serve --database /private/releases.db --scopes /private/scopes.json
 ```
 
+Add `--check` to the service's own arguments, with its environment, to ask a
+binary whether it can serve this install before the service moves to it. The
+command reads every file and setting the service reads when it starts, copies
+the database schema (no rows) to memory and makes this binary's schema changes
+there. It changes nothing and opens no port. It exits non-zero with one reason
+line when a file, a setting or the schema is not what this binary needs. It does
+not prove a schema change that depends on the rows. An install that follows its
+track runs it before each switch (oss-sre `managed-releases/REVISIONS.md`).
+
 #### System track inspection
 
 The same private server can expose the installation-wide track overview with

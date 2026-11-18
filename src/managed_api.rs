@@ -43,6 +43,10 @@ pub struct Serve {
     system_tracks_config: Option<PathBuf>,
     #[arg(long, default_value = "127.0.0.1:8083")]
     bind: SocketAddr,
+    /// Read what the service reads when it starts and say whether this binary can serve
+    /// with it; change nothing and open no port.
+    #[arg(long)]
+    check: bool,
 }
 
 #[derive(Clone, Deserialize, Serialize, PartialEq, Eq, PartialOrd, Ord)]
@@ -532,12 +536,25 @@ impl Serve {
         {
             return Err("provide explicit valid tenant/project scopes for the managed API".into());
         }
-        let token = std::env::var("RELEASES_API_TOKEN")?;
+        let token =
+            std::env::var("RELEASES_API_TOKEN").map_err(|_| "RELEASES_API_TOKEN is not set")?;
         if token.len() < 32 {
             return Err("RELEASES_API_TOKEN must contain at least 32 bytes".into());
         }
         let system_tracks =
             system_tracks::configured(self.system_tracks_config.as_deref(), &token)?;
+        let publications = publication::load(self.publications.as_deref(), &scopes)?;
+        if !publications.is_empty() && self.artifact_spool.is_none() {
+            return Err("automatic publication requires an artifact spool".into());
+        }
+        if self.check {
+            // For an install that is about to move its service to this binary: every
+            // file and setting above was read as the service reads it. The database
+            // is not opened for writing; `Store::check` says what it does prove.
+            Store::check(&self.database)?;
+            println!("this binary can serve with these settings and this database");
+            return Ok(());
+        }
         // Rows stored before slots removed their own superseded builds, and
         // projects with no slot left. A failure here must not stop the service.
         match Store::open(&self.database)?
@@ -552,10 +569,6 @@ impl Serve {
             }
         }
         releases::telemetry::start_managed(self.database.clone());
-        let publications = publication::load(self.publications.as_deref(), &scopes)?;
-        if !publications.is_empty() && self.artifact_spool.is_none() {
-            return Err("automatic publication requires an artifact spool".into());
-        }
         let listener = tokio::net::TcpListener::bind(self.bind).await?;
         let publication_scopes = publications
             .iter()

@@ -4,7 +4,7 @@ use crate::model::{
     PreviewRecord, PreviewState, ReleaseEvent, ReleaseEventPage, ReleaseEventPayload,
     ReleaseRecord, ReleaseRequest,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use sha2::{Digest, Sha256};
 use std::{error::Error, path::Path};
 
@@ -33,7 +33,50 @@ impl Store {
     }
 
     pub fn open(path: impl AsRef<Path>) -> Result<Self, Box<dyn Error>> {
-        let conn = Connection::open(path)?;
+        Self::prepare(Connection::open(path)?)
+    }
+
+    /// Whether this binary can open the database at `path`, without changing it.
+    ///
+    /// `open` changes the schema to the one this binary needs. This copies the
+    /// schema, with no rows, to memory and makes those changes there. It proves
+    /// that the changes apply to the tables and columns the database has now. It
+    /// does not prove a change that depends on the rows. A database that does
+    /// not exist yet passes: `open` creates it.
+    pub fn check(path: impl AsRef<Path>) -> Result<(), Box<dyn Error>> {
+        let path = path.as_ref();
+        if !path.exists() {
+            return Ok(());
+        }
+        let copy = Connection::open_in_memory()?;
+        (|| -> Result<(), Box<dyn Error>> {
+            let source = Connection::open_with_flags(
+                path,
+                OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+            )?;
+            source.busy_timeout(std::time::Duration::from_secs(5))?;
+            let version: i64 = source.query_row("PRAGMA user_version", [], |row| row.get(0))?;
+            let mut objects = source.prepare(
+                "SELECT sql FROM sqlite_master WHERE sql IS NOT NULL AND name NOT LIKE 'sqlite_%'
+                 ORDER BY CASE type WHEN 'table' THEN 0 WHEN 'index' THEN 1 ELSE 2 END, rowid",
+            )?;
+            for sql in objects.query_map([], |row| row.get::<_, String>(0))? {
+                copy.execute_batch(&sql?)?;
+            }
+            copy.pragma_update(None, "user_version", version)?;
+            Ok(())
+        })()
+        .map_err(|error| format!("the database {} cannot be read: {error}", path.display()))?;
+        Self::prepare(copy).map(|_| ()).map_err(|error| {
+            format!(
+                "this binary cannot change the schema of the database {}: {error}",
+                path.display()
+            )
+            .into()
+        })
+    }
+
+    fn prepare(conn: Connection) -> Result<Self, Box<dyn Error>> {
         conn.execute_batch(
             "PRAGMA journal_mode=WAL; PRAGMA synchronous=FULL; PRAGMA busy_timeout=5000;
             CREATE TABLE IF NOT EXISTS releases (
@@ -480,6 +523,68 @@ fn release_event(
 mod tests {
     use super::*;
     use crate::model::ReleaseState;
+
+    fn tables(path: &Path) -> Vec<String> {
+        let conn = Connection::open(path).unwrap();
+        let mut statement = conn
+            .prepare("SELECT name FROM sqlite_master WHERE type='table' ORDER BY name")
+            .unwrap();
+        statement
+            .query_map([], |row| row.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn check_accepts_an_older_schema_and_leaves_the_database_as_it_was() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("releases.db");
+        assert!(
+            Store::check(&path).is_ok(),
+            "a database that does not exist yet"
+        );
+        assert!(!path.exists());
+        // A database from before events carried their scope: `open` adds two columns.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA journal_mode=WAL; PRAGMA user_version=1;
+                 CREATE TABLE release_events (seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                     event_id TEXT NOT NULL UNIQUE, release_id TEXT NOT NULL, event_json TEXT NOT NULL);
+                 INSERT INTO release_events (event_id,release_id,event_json) VALUES ('e','r','not read');",
+            )
+            .unwrap();
+        Store::check(&path).unwrap();
+        assert_eq!(tables(&path), ["release_events", "sqlite_sequence"]);
+        let version: i64 = Connection::open(&path)
+            .unwrap()
+            .query_row("PRAGMA user_version", [], |row| row.get(0))
+            .unwrap();
+        assert_eq!(version, 1);
+        // Also while the service holds the database open.
+        let serving = Store::open(dir.path().join("serving.db")).unwrap();
+        Store::check(dir.path().join("serving.db")).unwrap();
+        drop(serving);
+    }
+
+    #[test]
+    fn check_names_a_database_this_binary_cannot_open() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("releases.db");
+        std::fs::write(&path, "not a database, and long enough to be read as one").unwrap();
+        let error = Store::check(&path).unwrap_err().to_string();
+        assert!(error.contains("cannot be read"), "{error}");
+        std::fs::remove_file(&path).unwrap();
+        // A table that a schema change of this binary reads, with other columns.
+        Connection::open(&path)
+            .unwrap()
+            .execute_batch("PRAGMA user_version=1; CREATE TABLE release_events (other TEXT);")
+            .unwrap();
+        let error = Store::check(&path).unwrap_err().to_string();
+        assert!(error.contains("cannot change the schema"), "{error}");
+        assert_eq!(tables(&path), ["release_events"]);
+    }
 
     #[test]
     fn intent_survives_reopen_with_full_synchronous_mode() {
