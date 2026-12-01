@@ -37,8 +37,9 @@ with an explicit project; the operator performs expired authentication.
 ## Relevant checks and delivery
 
 Run `cargo fmt --all --check`, `cargo clippy --locked --all-targets -- -D warnings`,
-and the affected `cargo test --locked` targets. [README.md](README.md) documents
-the service contract, local setup, and supported deployment paths. A process
+and the affected `cargo test --locked` targets. [README.md](README.md) is the public
+overview and local setup; [docs/reference.md](docs/reference.md) documents the
+service contract and supported deployment paths. A process
 health check alone does not verify promotion. Smoke-test the affected path when
 behavior changes; guidance-only changes do not require an application release.
 
