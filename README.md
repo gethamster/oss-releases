@@ -265,6 +265,21 @@ argument declaration rejects a nonempty snapshot instead of silently ignoring it
 The component's own recipe accepts build variables and protects its cache and
 execution paths from being overridden.
 
+Dagger names every cache volume a module creates after the module's context
+directory. Loaded over the whole source, that is a new name, and empty volumes,
+for every commit. A recipe whose cache users never reuse stale output declares
+`"releases": {"caches": "freshness-guarded"}` in its `dagger.json`. The runner
+then loads its module from its recipe files only (`dagger.json`, its SDK source
+directory, its includes and local dependencies) plus the build's cache scope
+(tenant, project and branch), and passes default-path arguments such as `source`
+from the full source. Its volumes persist until the recipe changes, and no other
+tenant, project or branch can name them. Dagger gives Git checkouts a 1970 mtime,
+so mtime-based tools such as cargo take a changed file for an unchanged one. A
+guarded recipe stamps its source newer than its cached output under a lock on
+the cache before each run, and bounds the cache size (see oss-adam's
+`scripts/cache-guard.sh`). An undeclared recipe keeps per-commit caches: cold,
+never stale.
+
 A recipe can also declare `"source_argument": "source-identity"` to receive the
 admitted source record as JSON in each check and build. It contains the exact
 commit and tree used by the worker, without repository credentials. Native
