@@ -265,6 +265,17 @@ argument declaration rejects a nonempty snapshot instead of silently ignoring it
 The component's own recipe accepts build variables and protects its cache and
 execution paths from being overridden.
 
+The component's own recipe declares `"releases": {"caches": "freshness-guarded"}`
+in `dagger.json`, so its Cargo home and target volumes persist between builds of
+one project and branch. Every cargo run goes through `scripts/cache-guard.sh`: it
+holds a lock on the Cargo home, empties a volume over its bound (Cargo home
+12 GiB, each target 40 GiB) and stamps the source newer than every cached output.
+Git checkouts carry a 1970 mtime and cargo judges workspace crates by mtime, so
+without that stamp a changed crate would look fresh and the previous commit's
+binary would ship. The build also fails unless `releases` was written by this
+run. `scripts/cache-guard-test.sh` shows the failure and the guard:
+`docker run --rm -v "$PWD/scripts:/scripts:ro" rust:1.98.0-bookworm sh /scripts/cache-guard-test.sh`.
+
 A recipe can also declare `"source_argument": "source-identity"` to receive the
 admitted source record as JSON in each check and build. It contains the exact
 commit and tree used by the worker, without repository credentials. Native
