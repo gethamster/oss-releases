@@ -243,13 +243,8 @@ impl Store {
         tenant: &str,
         repository: &str,
     ) -> Result<Option<Project>, Box<dyn Error>> {
-        let mut statement = self.conn.prepare(
-            "SELECT record_json FROM managed_projects WHERE tenant_id=?1 ORDER BY project_id",
-        )?;
-        let rows = statement.query_map([tenant], |row| row.get::<_, String>(0))?;
         let mut found: Option<Project> = None;
-        for row in rows {
-            let project: Project = serde_json::from_str(&row?)?;
+        for project in super::projects::readable_projects(&self.conn, tenant)? {
             if project.mode == Mode::Disabled || !project.source.names(repository) {
                 continue;
             }

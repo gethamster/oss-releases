@@ -3,10 +3,14 @@ use axum::{
     Json, Router,
     extract::{DefaultBodyLimit, Path, Query, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
     routing::get,
 };
 use clap::Args;
-use releases::{managed::Project, store::Store};
+use releases::{
+    managed::Project,
+    store::{InvalidRecord, Store},
+};
 use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
 mod actions;
@@ -441,18 +445,37 @@ async fn build(
     ))
 }
 
+/// The project's configuration, or `null`. A stored configuration this binary
+/// cannot read is 422 with its revision, so an operator can replace it with a
+/// complete configuration at a higher revision.
 async fn configuration(
     State(api): State<Api>,
     headers: HeaderMap,
     Path(scope): Path<(String, String)>,
-) -> Result<Json<Option<Project>>, StatusCode> {
+) -> Result<Response, StatusCode> {
     api.authorize(&headers, &scope)?;
     let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-    Ok(Json(
-        store
-            .managed_project(&scope.0, &scope.1)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
-    ))
+    match store.managed_project(&scope.0, &scope.1) {
+        Ok(project) => Ok(Json(project).into_response()),
+        Err(error) => {
+            let invalid = error
+                .downcast::<InvalidRecord>()
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            invalid.alert();
+            let revision = store
+                .managed_project_revision(&scope.0, &scope.1)
+                .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+            Ok((
+                StatusCode::UNPROCESSABLE_ENTITY,
+                Json(serde_json::json!({
+                    "error": "invalid_configuration",
+                    "revision": revision,
+                    "message": format!("{invalid}. Replace it with a complete configuration at a higher revision."),
+                })),
+            )
+                .into_response())
+        }
+    }
 }
 
 /// Why the project's newest source commit has no build, or `null`.
@@ -1209,6 +1232,125 @@ mod tests {
         let persisted: serde_json::Value =
             serde_json::from_str(&read.text().await.unwrap()).unwrap();
         assert_eq!(persisted, project);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn an_unreadable_project_record_fails_only_that_project() {
+        let root = tempfile::tempdir().unwrap();
+        let scope = |project: &str| Scope {
+            tenant_id: "tenant".into(),
+            project_id: project.into(),
+        };
+        let api = Api {
+            publication_scopes: Arc::default(),
+            database: root.path().join("releases.db"),
+            artifact_spool: Some(root.path().join("artifacts")),
+            scopes: Arc::new(BTreeSet::from([scope("good"), scope("bad")])),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("t".repeat(40)),
+            preparation_token: None,
+        };
+        Store::open(&api.database).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(axum::serve(listener, router(api.clone())).into_future());
+        let client = reqwest::Client::new();
+        let auth = format!("Bearer {}", api.token);
+        let configuration =
+            |project: &str| format!("{url}/v1/managed/tenant/{project}/configuration");
+        let project = |id: &str, revision: u64| {
+            json!({"source":{
+                "provider":"our_git","tenant_id":"tenant","project_id":id,"repository_id":"repo",
+                "remote":"/not-read-by-settings","branch":"main","credential_env":null
+            },"mode":"disabled","revision":revision,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]})
+        };
+        for id in ["good", "bad"] {
+            let saved = client
+                .put(configuration(id))
+                .header("authorization", &auth)
+                .json(&project(id, 1))
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(saved.status(), StatusCode::NO_CONTENT);
+        }
+        // What the 1 December incident stored: the record as a BLOB.
+        rusqlite::Connection::open(&api.database)
+            .unwrap()
+            .execute_batch(
+                "PRAGMA ignore_check_constraints=ON;
+                 UPDATE managed_projects SET record_json=CAST(record_json AS BLOB) WHERE project_id='bad';",
+            )
+            .unwrap();
+        let get = |path: String| client.get(path).header("authorization", &auth).send();
+        let bad = get(configuration("bad")).await.unwrap();
+        assert_eq!(bad.status(), StatusCode::UNPROCESSABLE_ENTITY);
+        let body: serde_json::Value = bad.json().await.unwrap();
+        assert_eq!(body["error"], "invalid_configuration");
+        assert_eq!(body["revision"], 1);
+        assert_eq!(
+            get(configuration("good")).await.unwrap().status(),
+            StatusCode::OK
+        );
+        let listed = get(format!("{url}/v1/managed/projects")).await.unwrap();
+        assert_eq!(listed.status(), StatusCode::OK);
+        let reconciled = client
+            .post(format!("{url}/v1/managed/tenant/good/reconcile"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(reconciled.status(), StatusCode::OK);
+
+        // The supported path changes a mode and refuses an unreadable record.
+        let (api_url, token) = (url.clone(), api.token.to_string());
+        let changed = tokio::task::spawn_blocking(move || {
+            let changed = crate::managed_project::set_mode(
+                &api_url,
+                &token,
+                "tenant",
+                "good",
+                crate::managed_project::Mode::BuildOnly,
+            )
+            .unwrap();
+            let refused = crate::managed_project::set_mode(
+                &api_url,
+                &token,
+                "tenant",
+                "bad",
+                crate::managed_project::Mode::BuildOnly,
+            )
+            .unwrap_err();
+            (changed, refused.to_string())
+        })
+        .await
+        .unwrap();
+        assert_eq!(changed.0["from_mode"], "disabled");
+        assert_eq!(changed.0["revision"], 2);
+        assert!(changed.1.contains("422"), "{}", changed.1);
+        let stored: serde_json::Value = get(configuration("good"))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(stored["mode"], "build_only");
+        assert_eq!(stored["revision"], 2);
+
+        // A complete configuration at a higher revision replaces the unreadable one.
+        let replaced = client
+            .put(configuration("bad"))
+            .header("authorization", &auth)
+            .json(&project("bad", 2))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(replaced.status(), StatusCode::NO_CONTENT);
+        assert_eq!(
+            get(configuration("bad")).await.unwrap().status(),
+            StatusCode::OK
+        );
         server.abort();
     }
 }

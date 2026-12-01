@@ -120,6 +120,28 @@ stale or conflicting configuration returns 409. Configuration contains source
 metadata and credential environment names, never secret values. This API does
 not dispatch builds or run source synchronization.
 
+A stored configuration this binary cannot read returns 422 with
+`{"error":"invalid_configuration","revision":<stored revision>,"message":...}`
+and logs `ALERT releases invalid record: ...`. Only that project is affected; a
+`PUT` of a complete configuration at a higher revision replaces it. Every record
+table refuses a `record_json` that is not JSON text (`CHECK(json_valid(record_json)
+AND typeof(record_json)='text')`). Opening an older database adds the check: a
+BLOB that holds JSON is stored again as text, and any other unreadable row moves
+to `<table>_invalid` with the same alert line.
+
+To change only a project's mode, use the same API through the CLI instead of
+writing the database:
+
+```sh
+RELEASES_API_TOKEN=... releases managed-project set-mode \
+  --api http://127.0.0.1:17461 --tenant <tenant> --project <project> \
+  --mode deploy   # or publish, build_only, disabled
+```
+
+It reads the configuration, writes it back with that mode at the next revision,
+and prints the previous and new mode. The API's validation applies, and a
+concurrent change returns 409; run it again to use the newest revision.
+
 The same authorization applies to `GET /v1/managed/{tenant}/{project}/builds`,
 which returns recent builds in reverse submission order. `limit` defaults to
 20 and must be between 1 and 100. Controllers use `?pending=true` to obtain the
