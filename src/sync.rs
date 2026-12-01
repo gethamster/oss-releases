@@ -306,10 +306,7 @@ fn git(dir: &Path, args: &[&str], token: Option<&str>) -> Result<String> {
     if let Some(remote) = args.iter().find(|a| a.starts_with("https://github.com/")) {
         use base64::Engine as _;
         let name = token.ok_or("GitHub credential reference missing")?;
-        let secret = std::env::var(name).map_err(|_| "GitHub credential missing")?;
-        if secret.is_empty() || secret.contains(['\r', '\n']) {
-            return Err("invalid GitHub credential".into());
-        }
+        let secret = crate::github_credential::resolve(name)?;
         let encoded =
             base64::engine::general_purpose::STANDARD.encode(format!("x-access-token:{secret}"));
         c.env("GIT_CONFIG_COUNT", "2")
@@ -475,7 +472,7 @@ fn import(store: &Store, p: &ProjectConfig, dir: &Path) -> Result<()> {
     let g = p.github.as_ref().ok_or("missing GitHub config")?;
     let remote = g.remote();
     let mut refs = heads(dir, &remote, Some(&g.credential_env), &["refs/heads/*"])?;
-    let token = std::env::var(&g.credential_env)?;
+    let token = crate::github_credential::resolve(&g.credential_env)?;
     refs.extend(open_pr_heads(
         &format!("https://api.github.com/repos/{}/pulls", g.repository),
         &token,
