@@ -883,6 +883,14 @@ names the separate source writer used to retain imported GitHub refs; builds
 keep their read-only access.
 Keep one complete mirror configuration per database.
 
+The database records each project's GitHub repository and base branch, and a
+pass refuses a configuration that names another one. After a GitHub rename or
+transfer, stop the synchronizer, run `releases managed-sync-migrate --database
+/private/releases.db --tenant <tenant> --project <project> --from <owner/old>
+--to <owner/new>`, then change the file and start it again. The command refuses
+while a synchronizer holds the project's claim (up to 120 seconds after an
+unclean stop). The outbox and retained history are keyed by project and carry over.
+
 Imported branches and pull requests never advance source main. For a
 Studio-brokered source, the mirror reads the current revision and requires the
 Source service's exact repository, branch, commit, and tree approval before

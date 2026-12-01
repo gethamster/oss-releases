@@ -39,6 +39,8 @@ enum Command {
     ManagedServe(managed_api::Serve),
     /// Mirror published managed source using the existing GitHub outbox.
     ManagedSync(managed_sync::Sync),
+    /// Record a renamed or transferred GitHub repository for a mirrored project.
+    ManagedSyncMigrate(managed_sync::Migrate),
     /// Export a retained source revision without repository control files.
     ManagedArchive(managed_worker::Archive),
     /// Execute an already-approved source archive inside an isolated worker.
@@ -120,6 +122,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         tokio::task::spawn_blocking(move || args.run().map_err(|error| error.to_string()))
             .await??;
         return Ok(());
+    }
+    if let Command::ManagedSyncMigrate(args) = &cli.command {
+        return args.run();
     }
     if let Command::ManagedArchive(args) = &cli.command {
         let args = args.clone();
@@ -230,7 +235,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         | Command::ManagedComplete(_) => {
             unreachable!("worker commands exit before legacy configuration")
         }
-        Command::ManagedServe(_) | Command::ManagedSync(_) => {
+        Command::ManagedServe(_) | Command::ManagedSync(_) | Command::ManagedSyncMigrate(_) => {
             unreachable!("managed commands exit before legacy configuration")
         }
         Command::Promote { request } => {
