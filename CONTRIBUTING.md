@@ -62,12 +62,23 @@ must be able to explain it.
 ## Contributor License Agreement
 
 Before we can merge your first pull request, you sign our
-[Contributor License Agreement](CLA.md) (CLA) once. CLA Assistant asks you on
-that pull request and records your signature; it then covers all your later
-contributions to Hamster's repositories. The agreement is based on the Apache
+[Contributor License Agreement](CLA.md) (CLA). The agreement is based on the Apache
 Individual Contributor License Agreement. You keep the copyright in your work,
 and you grant Wheel Go Fast Ltd. ("Hamster") a licence to use it, including
 the right to relicense it. To sign on behalf of a company, contact max@tryhamster.com.
+
+To sign, open your pull request. The CLA check adds a comment to it. Reply on the
+pull request with this exact sentence:
+
+```text
+I have read the CLA Document and I hereby sign the CLA
+```
+
+The check records your signature and passes. Your signature covers all your
+contributions to Hamster's repositories, but each repository keeps its own record,
+so the check asks once in each repository you contribute to. The check looks at
+the GitHub account of every commit author, so commit with an email address that is
+linked to your GitHub account. If the check does not update, comment `recheck`.
 
 ## Reporting bugs and security problems
 
