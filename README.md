@@ -140,3 +140,5 @@ for earlier versions remain in effect.
 [adam]: https://github.com/gethamster/adam
 [openshell]: https://github.com/gethamster/oss-openshell
 [issues]: https://github.com/gethamster/oss-releases/issues
+
+CLA check test.
