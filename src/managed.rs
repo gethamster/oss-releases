@@ -47,6 +47,8 @@ pub use artifacts::ArtifactStore;
 mod reconcile;
 pub use reconcile::Project;
 mod projects;
+#[cfg(test)]
+pub(crate) use projects::{all_projects, readable_projects};
 mod recipe;
 pub use recipe::DaggerRecipe;
 mod runner;

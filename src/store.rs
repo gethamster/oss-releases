@@ -1,4 +1,7 @@
+mod records;
 mod recovery;
+
+pub use records::{InvalidRecord, decode};
 
 use crate::model::{
     PreviewRecord, PreviewState, ReleaseEvent, ReleaseEventPage, ReleaseEventPayload,
@@ -190,6 +193,7 @@ impl Store {
         crate::sync::schema(&conn)?;
         crate::source::schema(&conn)?;
         crate::managed::schema(&conn)?;
+        records::require_json_text(&conn)?;
         Ok(Self { conn })
     }
 

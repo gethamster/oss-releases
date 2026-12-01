@@ -1,7 +1,8 @@
 //! Authorized project configuration is durable and rejects stale writers.
 use super::Project;
-use crate::store::Store;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use crate::store::{InvalidRecord, Store, decode};
+use rusqlite::Connection;
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, types::Value};
 use std::error::Error;
 
 impl Store {
@@ -30,12 +31,15 @@ impl Store {
         let source = &project.source;
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
         self.validate_artifact_inputs(&project.source.tenant_id, &project.artifact_inputs)?;
-        let prior: Option<(i64, String)> = tx.query_row(
+        // The prior record is compared, never decoded: a newer revision replaces
+        // a record this binary cannot read.
+        let prior: Option<(i64, Value)> = tx.query_row(
             "SELECT revision,record_json FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
             params![source.tenant_id, source.project_id], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
-        if let Some((stored_revision, stored_json)) = prior {
-            if stored_revision > revision || (stored_revision == revision && stored_json != json) {
+        if let Some((stored_revision, stored)) = prior {
+            let same = matches!(&stored, Value::Text(stored) if *stored == json);
+            if stored_revision > revision || (stored_revision == revision && !same) {
                 return Err("project configuration changed; use a newer revision".into());
             }
             if stored_revision == revision {
@@ -61,12 +65,13 @@ impl Store {
     }
 
     /// Return only the configuration owned by the specified tenant and project.
+    /// A stored record this binary cannot read is an [`InvalidRecord`] error.
     pub fn managed_project(
         &self,
         tenant: &str,
         project: &str,
     ) -> Result<Option<Project>, Box<dyn Error>> {
-        let json: Option<String> = self
+        let stored: Option<Value> = self
             .conn
             .query_row(
                 "SELECT record_json FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
@@ -74,7 +79,70 @@ impl Store {
                 |row| row.get(0),
             )
             .optional()?;
-        json.map(|json| serde_json::from_str(&json).map_err(Into::into))
+        stored
+            .map(|value| decode(PROJECTS, format!("{tenant}/{project}"), value).map_err(Into::into))
             .transpose()
     }
+
+    /// The stored revision of a project, also when its record cannot be read.
+    pub fn managed_project_revision(
+        &self,
+        tenant: &str,
+        project: &str,
+    ) -> Result<Option<u64>, Box<dyn Error>> {
+        let revision: Option<i64> = self
+            .conn
+            .query_row(
+                "SELECT revision FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
+                params![tenant, project],
+                |row| row.get(0),
+            )
+            .optional()?;
+        revision.map(u64::try_from).transpose().map_err(Into::into)
+    }
+}
+
+const PROJECTS: &str = "managed_projects";
+
+/// Every readable project of a tenant. An unreadable one is skipped with an
+/// alert line, so it cannot stop work for the other projects.
+pub(crate) fn readable_projects(
+    conn: &Connection,
+    tenant: &str,
+) -> Result<Vec<Project>, Box<dyn Error>> {
+    Ok(tenant_projects(conn, tenant)?
+        .into_iter()
+        .filter_map(|project| project.map_err(|invalid| invalid.alert()).ok())
+        .collect())
+}
+
+/// Every project of a tenant, for a caller that must not act on a partial set,
+/// such as deleting artifacts nothing references: an unreadable project is an
+/// [`InvalidRecord`] error.
+pub(crate) fn all_projects(
+    conn: &Connection,
+    tenant: &str,
+) -> Result<Vec<Project>, Box<dyn Error>> {
+    tenant_projects(conn, tenant)?
+        .into_iter()
+        .map(|project| project.map_err(Into::into))
+        .collect()
+}
+
+fn tenant_projects(
+    conn: &Connection,
+    tenant: &str,
+) -> Result<Vec<Result<Project, InvalidRecord>>, Box<dyn Error>> {
+    let mut statement = conn.prepare(
+        "SELECT project_id,record_json FROM managed_projects WHERE tenant_id=?1 ORDER BY project_id",
+    )?;
+    let rows = statement.query_map([tenant], |row| {
+        Ok((row.get::<_, String>(0)?, row.get::<_, Value>(1)?))
+    })?;
+    let mut projects = Vec::new();
+    for row in rows {
+        let (project, value) = row?;
+        projects.push(decode(PROJECTS, format!("{tenant}/{project}"), value));
+    }
+    Ok(projects)
 }

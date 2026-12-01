@@ -1,4 +1,4 @@
-use super::{Build, Project, State};
+use super::{Build, State};
 use crate::store::Store;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
@@ -89,16 +89,12 @@ impl Store {
                 return Ok(None);
             }
         } else {
-            let configured: Option<String> = tx
-                .query_row(
-                    "SELECT record_json FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
-                    params![tenant, project],
-                    |row| row.get(0),
-                )
-                .optional()?;
-            if let Some(json) = configured {
-                let project: Project = serde_json::from_str(&json)?;
-                if !project.accepts_build(&build) {
+            // A configuration this binary cannot read authorizes no build.
+            match self.managed_project(tenant, project) {
+                Ok(Some(project)) if !project.accepts_build(&build) => return Ok(None),
+                Ok(_) => {}
+                Err(error) => {
+                    error.downcast::<crate::store::InvalidRecord>()?.alert();
                     return Ok(None);
                 }
             }

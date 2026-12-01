@@ -19,6 +19,7 @@ mod dagger_sdk_worker;
 mod managed_action_worker;
 mod managed_api;
 mod managed_control;
+mod managed_project;
 mod managed_sync;
 mod managed_worker;
 mod setup_only;
@@ -37,6 +38,9 @@ enum Command {
     DaggerSession,
     /// Serve private managed-release settings without the legacy promotion runtime.
     ManagedServe(managed_api::Serve),
+    /// Change one project's stored configuration through the managed API.
+    #[command(subcommand)]
+    ManagedProject(managed_project::ProjectCommand),
     /// Mirror published managed source using the existing GitHub outbox.
     ManagedSync(managed_sync::Sync),
     /// Record a renamed or transferred GitHub repository for a mirrored project.
@@ -125,6 +129,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     if let Command::ManagedSyncMigrate(args) = &cli.command {
         return args.run();
+    }
+    if let Command::ManagedProject(args) = &cli.command {
+        let args = args.clone();
+        tokio::task::spawn_blocking(move || args.run().map_err(|error| error.to_string()))
+            .await??;
+        return Ok(());
     }
     if let Command::ManagedArchive(args) = &cli.command {
         let args = args.clone();
@@ -235,7 +245,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         | Command::ManagedComplete(_) => {
             unreachable!("worker commands exit before legacy configuration")
         }
-        Command::ManagedServe(_) | Command::ManagedSync(_) | Command::ManagedSyncMigrate(_) => {
+        Command::ManagedServe(_)
+        | Command::ManagedSync(_)
+        | Command::ManagedSyncMigrate(_)
+        | Command::ManagedProject(_) => {
             unreachable!("managed commands exit before legacy configuration")
         }
         Command::Promote { request } => {
