@@ -167,9 +167,11 @@ pub fn configure(store: &Store, config: &Config) -> Result<()> {
                     .as_ref()
                     .is_some_and(|(repo, base)| repo != &g.repository || base != &g.base_branch)
                 {
-                    return Err(
-                        "GitHub connection identity change requires explicit migration".into(),
-                    );
+                    return Err(format!(
+                        "GitHub connection identity change requires explicit migration: stop synchronization, then run `releases managed-sync-migrate --database <db> --tenant {} --project {} --from {} --to {}`",
+                        p.tenant_id, p.project_id, prior.as_ref().map_or("", |(repo, _)| repo), g.repository
+                    )
+                    .into());
                 }
                 store.conn.execute(
                     "INSERT OR IGNORE INTO github_repository_identities VALUES(?1,?2,?3,?4)",
@@ -178,6 +180,57 @@ pub fn configure(store: &Store, config: &Config) -> Result<()> {
             }
             store.conn.execute("INSERT INTO github_connections VALUES(?1,?2,?3) ON CONFLICT(tenant,project) DO UPDATE SET enabled=excluded.enabled",params![p.tenant_id,p.project_id,p.github.as_ref().is_some_and(|g| g.enabled)])?;
         }
+        Ok(())
+    })();
+    store
+        .conn
+        .execute_batch(if result.is_ok() { "COMMIT" } else { "ROLLBACK" })?;
+    result
+}
+/// Move a project's recorded GitHub repository after the repository was renamed
+/// or transferred. Publications, observations and the retained synchronization
+/// repository are keyed by tenant and project, so they carry over unchanged.
+/// Refused while a synchronizer holds the project's claim.
+pub fn migrate_identity(
+    store: &Store,
+    tenant: &str,
+    project: &str,
+    from: &str,
+    to: &str,
+) -> Result<()> {
+    store.conn.execute_batch("BEGIN IMMEDIATE")?;
+    let result = (|| -> Result<()> {
+        use rusqlite::OptionalExtension;
+        let base: String = store
+            .conn
+            .query_row(
+                "SELECT base_branch FROM github_repository_identities WHERE tenant=?1 AND project=?2 AND repository=?3",
+                params![tenant, project, from],
+                |r| r.get(0),
+            )
+            .optional()?
+            .ok_or("no recorded GitHub connection with that repository")?;
+        crate::config::GitHubConfig {
+            repository: to.into(),
+            base_branch: base,
+            credential_env: "UNUSED".into(),
+            enabled: false,
+        }
+        .validate()?;
+        let claimed = store
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM github_claims WHERE tenant=?1 AND project=?2 AND expires>?3)",
+                params![tenant, project, chrono::Utc::now().timestamp()],
+                |r| r.get::<_, bool>(0),
+            )?;
+        if claimed {
+            return Err("project synchronization is running; stop it before migrating".into());
+        }
+        store.conn.execute(
+            "UPDATE github_repository_identities SET repository=?4 WHERE tenant=?1 AND project=?2 AND repository=?3",
+            params![tenant, project, from, to],
+        )?;
         Ok(())
     })();
     store

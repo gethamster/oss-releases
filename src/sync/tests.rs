@@ -777,3 +777,44 @@ fn open_pr_inventory_is_paginated_validated_and_authenticated() {
         t.join().unwrap();
     }
 }
+#[test]
+fn renamed_repository_is_migrated_explicitly_and_keeps_its_outbox() {
+    let f = Fixture::new();
+    let store = f.store();
+    let config = |repository: &str| {
+        let mut project = f.project.clone();
+        project.github.as_mut().unwrap().repository = repository.into();
+        Config {
+            projects: vec![project],
+        }
+    };
+    configure(&store, &config("owner/repo")).unwrap();
+    store
+        .conn
+        .execute(
+            "INSERT INTO github_publications(tenant,project,id,sha,state) VALUES(?1,?2,'kept','abc','published')",
+            params![f.project.tenant_id, f.project.project_id],
+        )
+        .unwrap();
+    let refused = configure(&store, &config("owner/renamed")).unwrap_err();
+    assert!(refused.to_string().contains("managed-sync-migrate"));
+    let (tenant, project) = (&f.project.tenant_id, &f.project.project_id);
+    // Only the recorded repository moves, to a valid name, while nothing syncs.
+    assert!(migrate_identity(&store, tenant, project, "owner/other", "owner/renamed").is_err());
+    assert!(migrate_identity(&store, tenant, project, "owner/repo", "not a repo").is_err());
+    store
+        .conn
+        .execute(
+            "INSERT INTO github_claims VALUES(?1,?2,'running',?3)",
+            params![tenant, project, chrono::Utc::now().timestamp() + 60],
+        )
+        .unwrap();
+    assert!(migrate_identity(&store, tenant, project, "owner/repo", "owner/renamed").is_err());
+    store.conn.execute("DELETE FROM github_claims", []).unwrap();
+    migrate_identity(&store, tenant, project, "owner/repo", "owner/renamed").unwrap();
+    configure(&store, &config("owner/renamed")).unwrap();
+    assert!(configure(&store, &config("owner/repo")).is_err());
+    let status = status(&store, tenant, project).unwrap();
+    assert!(status.enabled);
+    assert_eq!(status.publications.len(), 1);
+}
