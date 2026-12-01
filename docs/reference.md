@@ -558,7 +558,9 @@ For GitHub Release assets, select an existing release instead:
 }
 ```
 
-The credential needs repository Contents write permission. The same destination
+The credential needs repository Contents write permission. `token_env` accepts
+the same token or GitHub App installation reference as a GitHub connection's
+`credential_env`. The same destination
 works with `managed-publish` or the automatic publication configuration. It does
 not require a GitHub Actions build. The publisher never creates or changes a Git
 tag, creates a release, changes repository visibility, or deletes an asset.
@@ -687,7 +689,17 @@ Keep `git_remote` pointed at WALGIT and add a project connection only when neede
 }
 ```
 
-The connection is disabled by default. An enabled connection requires its credential environment variable at startup. Use a repository-scoped credential with Git contents read/write and pull-request read access. Credentials stay in environment-backed HTTP headers. Changing a registered repository or base branch requires an explicit database/configuration migration; pending publication records cannot be silently retargeted.
+The connection is disabled by default. An enabled connection requires its credential environment variable at startup. Use a repository-scoped credential with Git contents read/write and pull-request read access. Credentials stay in environment-backed HTTP headers.
+
+A GitHub credential environment variable (`credential_env` here, `token_env` for
+GitHub Release assets) holds either a token or a GitHub App installation
+reference `github-app:<app id>:<installation id>:<absolute private key path>`.
+For a reference, Releases signs an App JWT with the key file, exchanges it for
+an installation token, caches the token in the process and mints a new one
+when less than 20 minutes remain. Startup checks that the key file is a
+readable RSA key; the key itself never appears in the environment. Grant the
+App Contents read/write, Pull requests read and Metadata read, plus Workflows
+read/write when mirrored commits change `.github/workflows`. Changing a registered repository or base branch requires an explicit database/configuration migration; pending publication records cannot be silently retargeted.
 
 The serve worker polls every 60 seconds in its own thread. It archives all branch heads and open PR heads as `refs/heads/imports/github/<sha256(source-ref)>/<commit-sha>` and retains prior objects after rewrites or deletions. The reserved moving alias `refs/heads/upstreams/github/base/<base-branch>` follows the current GitHub base, including rewrites, and disappears when that base disappears. Import never advances WALGIT main or launches a Run. Horde consumes the alias at Run preparation boundaries.
 
