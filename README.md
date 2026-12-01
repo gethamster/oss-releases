@@ -1,0 +1,1 @@
+This branch holds the CLA signatures that the CLA workflow records. It shares no history with main. Do not delete it.
