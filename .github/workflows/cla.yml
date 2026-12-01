@@ -1,0 +1,68 @@
+# Asks outside contributors to sign CLA.md on their pull request, and records each
+# signature on the unprotected `cla-signatures` branch of this repository.
+#
+# pull_request_target runs this file from the base branch with a write token. It
+# never checks out or runs the pull request's code: it only calls the GitHub API.
+# Members of the gethamster organisation and bots never have to sign.
+name: CLA
+
+on:
+  pull_request_target:
+    types: [opened, reopened, synchronize]
+  issue_comment:
+    types: [created]
+
+permissions:
+  contents: write
+  pull-requests: write
+  statuses: write
+  actions: write
+
+env:
+  SIGNATURES_BRANCH: cla-signatures
+
+jobs:
+  cla:
+    name: CLA signature
+    if: >-
+      (github.event_name == 'pull_request_target'
+        && github.event.pull_request.author_association != 'OWNER'
+        && github.event.pull_request.author_association != 'MEMBER')
+      || (github.event_name == 'issue_comment'
+        && github.event.issue.pull_request
+        && (github.event.comment.body == 'recheck'
+          || contains(github.event.comment.body, 'I have read the CLA Document and I hereby sign the CLA')))
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - name: Create the signatures branch
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          REPOSITORY: ${{ github.repository }}
+        run: |
+          if gh api "repos/$REPOSITORY/branches/$SIGNATURES_BRANCH" --silent 2>/dev/null; then
+            exit 0
+          fi
+          note='This branch holds the CLA signatures that the CLA workflow records. It shares no history with main. Do not delete it.'
+          tree=$(jq -n --arg c "$note" '{tree:[{path:"README.md",mode:"100644",type:"blob",content:$c}]}' \
+            | gh api "repos/$REPOSITORY/git/trees" --input - --jq .sha)
+          commit=$(jq -n --arg t "$tree" '{message:"Start the CLA signatures branch",tree:$t,parents:[]}' \
+            | gh api "repos/$REPOSITORY/git/commits" --input - --jq .sha)
+          # Another run can create the branch at the same moment; that is fine.
+          gh api "repos/$REPOSITORY/git/refs" -f ref="refs/heads/$SIGNATURES_BRANCH" -f sha="$commit" --silent \
+            || gh api "repos/$REPOSITORY/branches/$SIGNATURES_BRANCH" --silent
+
+      - name: Check signatures
+        # contributor-assistant/github-action v2.6.1
+        uses: contributor-assistant/github-action@ca4a40a7d1004f18d9960b404b97e5f30a505a08
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        with:
+          path-to-document: https://github.com/${{ github.repository }}/blob/main/CLA.md
+          path-to-signatures: signatures/cla.json
+          branch: ${{ env.SIGNATURES_BRANCH }}
+          # Organisation members who may commit to an outside pull request, and bots.
+          allowlist: asomervell,chowed,eyaltoledano,harveyfullstack,Jared-hamster,maxtuzz,*[bot]
+          lock-pullrequest-aftermerge: false
+          signed-commit-message: "$contributorName signed the CLA in $owner/$repo#$pullRequestNo"
+          create-file-commit-message: "Create the CLA signatures file"
