@@ -235,12 +235,15 @@ fn builds_awaiting_their_publication_action_are_kept_until_it_succeeds() {
         0
     );
 
-    // The two oldest publish; only then can they be retired.
-    for _ in 0..2 {
+    // Publish the two oldest explicitly: the action queue prioritizes newer builds.
+    // This test covers retention, independently of publication scheduling order.
+    for build_id in builds.iter().take(2) {
         let action = store
-            .pending_actions("tenant", "project", 1)
+            .pending_actions("tenant", "project", u32::try_from(total).unwrap())
             .unwrap()
-            .remove(0);
+            .into_iter()
+            .find(|action| &action.build_id == build_id)
+            .unwrap();
         let claim = store
             .claim_action("tenant", "project", &action.id, "publisher", 3, 60)
             .unwrap()
