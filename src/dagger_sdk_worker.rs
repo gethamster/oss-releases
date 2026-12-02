@@ -439,13 +439,31 @@ print(json.dumps(artifacts))
         .with_secret_variable("TRANSFER_TOKEN", client.set_secret("build-transfer", &transfer.token))
         .with_exec(vec!["python3", "-c", SCRIPT]).stdout().await
         .map_err(|error| -> Box<dyn Error> {
-            if error.to_string().contains("remote artifact transfer unavailable") {
+            if transfer_unavailable(&error) {
                 Box::new(SessionUnavailable)
             } else {
                 Box::new(error)
             }
         })?;
     Ok(serde_json::from_str(&value)?)
+}
+
+/// True when the upload script gave up on Releases' transfer endpoint. The
+/// engine reports the script's stderr only in the exec error's extensions; the
+/// error's message is just "exit code: 1".
+fn transfer_unavailable(error: &dagger_sdk::errors::DaggerError) -> bool {
+    use dagger_sdk::{
+        core::{gql_client::GraphQlExtension, graphql_client::GraphQLError},
+        errors::DaggerError,
+    };
+    const MARKER: &str = "RuntimeError: remote artifact transfer unavailable";
+    let DaggerError::Query(GraphQLError::DomainError { fields, .. }) = error else {
+        return false;
+    };
+    fields.iter().any(|field| {
+        matches!(&field.extensions,
+            Some(GraphQlExtension::ExecError { stderr, .. }) if stderr.contains(MARKER))
+    })
 }
 
 async fn import_directory(client: &Query, path: &Path) -> Result<Directory, Box<dyn Error>> {
@@ -543,6 +561,46 @@ mod tests {
                 artifact_inputs_identity(&BTreeMap::from([("artifact".into(), changed)])).unwrap()
             );
         }
+    }
+
+    #[test]
+    fn artifact_transfer_outage_retries_the_managed_operation() {
+        use dagger_sdk::{
+            core::{
+                gql_client::{GraphQLErrorMessage, GraphQlExtension},
+                graphql_client::GraphQLError,
+            },
+            errors::DaggerError,
+        };
+        let exec_error = |stderr: &str| {
+            DaggerError::Query(GraphQLError::DomainError {
+                message: "exit code: 1".into(),
+                fields: vec![GraphQLErrorMessage {
+                    message: "exit code: 1".into(),
+                    locations: None,
+                    extensions: Some(GraphQlExtension::ExecError {
+                        cmd: vec!["python3".into()],
+                        exit_code: 1,
+                        stderr: stderr.into(),
+                        stdout: String::new(),
+                    }),
+                    path: None,
+                }],
+            })
+        };
+        // The engine's message omits stderr, as in the failed build on 2026-12-02.
+        let outage = exec_error(
+            "Traceback (most recent call last):\n  File \"<string>\", line 32, in <module>\n\
+             RuntimeError: remote artifact transfer unavailable",
+        );
+        assert!(!outage.to_string().contains("transfer unavailable"));
+        assert!(transfer_unavailable(&outage));
+        assert!(!transfer_unavailable(&exec_error(
+            "ValueError: artifact limit exceeded"
+        )));
+        assert!(!transfer_unavailable(&DaggerError::Query(
+            GraphQLError::HttpError("remote artifact transfer unavailable".into())
+        )));
     }
 
     #[test]
