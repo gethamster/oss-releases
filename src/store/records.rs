@@ -84,12 +84,37 @@ pub(super) fn require_json_text(conn: &Connection) -> Result<(), Box<dyn Error>>
     if pending.is_empty() {
         return Ok(());
     }
+    // Other tables reference record tables (managed_build_leases -> managed_builds),
+    // and DROP TABLE on a referenced table fails while foreign keys are enforced.
+    // SQLite's table rebuild procedure turns enforcement off around the
+    // transaction (the pragma is a no-op inside one), checks every reference
+    // before committing, then turns enforcement back on.
+    let enforced: bool = conn.query_row("PRAGMA foreign_keys", [], |row| row.get(0))?;
+    conn.execute_batch("PRAGMA foreign_keys=OFF")?;
+    let rebuilt = rebuild_pending(conn, &pending);
+    if enforced {
+        conn.execute_batch("PRAGMA foreign_keys=ON")?;
+    }
+    rebuilt
+}
+
+fn rebuild_pending(conn: &Connection, pending: &[&str]) -> Result<(), Box<dyn Error>> {
     let tx = rusqlite::Transaction::new_unchecked(conn, rusqlite::TransactionBehavior::Immediate)?;
     for table in pending {
         // Another process may have added the check while this one waited.
         if unchecked(&tx, table)? {
             rebuild(&tx, table)?;
         }
+    }
+    let broken: i64 = tx.query_row("SELECT count(*) FROM pragma_foreign_key_check", [], |row| {
+        row.get(0)
+    })?;
+    if broken > 0 {
+        // Dropping the transaction rolls every rebuild back.
+        return Err(format!(
+            "record table rebuild would leave {broken} rows referencing missing records; nothing was changed"
+        )
+        .into());
     }
     tx.commit()?;
     Ok(())
@@ -271,6 +296,99 @@ mod tests {
         drop(store);
         // The next open finds every check in place and changes nothing.
         Store::open(&path).unwrap();
+    }
+
+    /// An older database whose record tables are referenced by other tables, as
+    /// Foundry's is: managed_build_leases and managed_build_results point at
+    /// managed_builds, managed_action_leases at managed_actions.
+    fn referenced_record_tables(path: &std::path::Path) {
+        let conn = Connection::open(path).unwrap();
+        conn.execute_batch(
+            "PRAGMA foreign_keys=ON;
+             CREATE TABLE managed_builds (id TEXT PRIMARY KEY, tenant_id TEXT NOT NULL,
+                project_id TEXT NOT NULL, record_json TEXT NOT NULL);
+             CREATE TABLE managed_build_leases (build_id TEXT PRIMARY KEY REFERENCES managed_builds(id),
+                worker TEXT NOT NULL, token TEXT NOT NULL, expires_at INTEGER NOT NULL);
+             CREATE TABLE managed_build_results (build_id TEXT PRIMARY KEY REFERENCES managed_builds(id),
+                token TEXT NOT NULL, record_json TEXT NOT NULL);
+             CREATE TABLE managed_actions(id TEXT PRIMARY KEY,tenant_id TEXT NOT NULL,
+                project_id TEXT NOT NULL,record_json TEXT NOT NULL);
+             CREATE TABLE managed_action_leases(action_id TEXT PRIMARY KEY REFERENCES managed_actions(id),
+                worker TEXT NOT NULL,token TEXT NOT NULL,expires_at INTEGER NOT NULL);
+             INSERT INTO managed_builds VALUES('b1','t','p','{\"state\":\"running\"}');
+             INSERT INTO managed_builds VALUES('b2','t','p',CAST('{\"state\":\"succeeded\"}' AS BLOB));
+             INSERT INTO managed_build_leases VALUES('b1','w','token',1);
+             INSERT INTO managed_build_results VALUES('b2','token','{}');
+             INSERT INTO managed_actions VALUES('a','t','p','{}');
+             INSERT INTO managed_action_leases VALUES('a','w','token',1);",
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn referenced_record_tables_are_rebuilt_and_keep_their_references() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("releases.db");
+        referenced_record_tables(&path);
+        let store = Store::open(&path).unwrap();
+        let count = |sql: &str| -> i64 { store.conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM managed_builds"), 2);
+        assert_eq!(count("SELECT count(*) FROM managed_build_leases"), 1);
+        assert_eq!(count("SELECT count(*) FROM managed_build_results"), 1);
+        assert_eq!(count("SELECT count(*) FROM managed_action_leases"), 1);
+        assert_eq!(
+            count("SELECT count(*) FROM managed_builds WHERE typeof(record_json)='text'"),
+            2
+        );
+        assert_eq!(count("SELECT count(*) FROM pragma_foreign_key_check"), 0);
+        assert_eq!(
+            count("SELECT count(*) FROM sqlite_master WHERE name LIKE '%_invalid'"),
+            0
+        );
+        assert!(!unchecked(&store.conn, "managed_builds").unwrap());
+        // Enforcement is back on: a lease for a missing build is refused.
+        assert_eq!(count("PRAGMA foreign_keys"), 1);
+        assert!(
+            store
+                .conn
+                .execute_batch("INSERT INTO managed_build_leases VALUES('missing','w','token',1)")
+                .is_err()
+        );
+    }
+
+    #[test]
+    fn a_rebuild_that_would_orphan_references_changes_nothing() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("releases.db");
+        referenced_record_tables(&path);
+        {
+            // Action x cannot be read, so it would move to managed_actions_invalid
+            // and leave its lease pointing at nothing.
+            let conn = Connection::open(&path).unwrap();
+            conn.execute_batch(
+                "INSERT INTO managed_actions VALUES('x','t','p',CAST('{\"state\":' AS BLOB));
+                 INSERT INTO managed_action_leases VALUES('x','w','token',1);",
+            )
+            .unwrap();
+        }
+        let error = Store::open(&path)
+            .err()
+            .expect("rebuild must refuse")
+            .to_string();
+        assert!(error.contains("referencing missing records"), "{error}");
+        let conn = Connection::open(&path).unwrap();
+        assert!(unchecked(&conn, "managed_builds").unwrap());
+        assert!(unchecked(&conn, "managed_actions").unwrap());
+        let count = |sql: &str| -> i64 { conn.query_row(sql, [], |row| row.get(0)).unwrap() };
+        assert_eq!(count("SELECT count(*) FROM managed_actions"), 2);
+        assert_eq!(
+            count("SELECT count(*) FROM managed_builds WHERE typeof(record_json)='blob'"),
+            1
+        );
+        assert_eq!(
+            count("SELECT count(*) FROM sqlite_master WHERE name LIKE '%_invalid'"),
+            0
+        );
     }
 
     #[test]
