@@ -376,6 +376,19 @@ Do not dispatch a `null` response. A failure before the claim file is retained
 can be recovered with that same operation ID; another operation must wait for
 lease expiry.
 
+An operator ends a queued or running build with
+`POST /v1/managed/{tenant}/{project}/builds/{id}/abandon` and the Releases API
+token. It is the way to stop a build that holds its provider and keeps failing
+or retrying. The build becomes `failed` with code `abandoned_by_operator` and
+its lease ends in the same transaction, so the provider's capacity is free for
+the next build at once. The worker's next renewal is refused and its late result
+is fenced, as for an expired lease, and the build is never claimed again. The
+response is the build's receipt. Repeating the request returns the same receipt.
+A build that already finished on its own answers 409 and is unchanged; an
+unknown build answers 404. Worker and preparation-service credentials cannot
+abandon a build. Releases logs `managed build abandoned by operator:
+<tenant>/<project>/<id>`.
+
 Transfer only `build.json` and `source.tar` to the isolated sandbox, then run:
 
 ```sh

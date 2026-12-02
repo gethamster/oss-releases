@@ -254,6 +254,10 @@ fn router(api: Api) -> Router {
         .route("/v1/managed/{tenant}/{project}/builds", get(builds))
         .route("/v1/managed/{tenant}/{project}/builds/{id}", get(build))
         .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/abandon",
+            axum::routing::post(abandon),
+        )
+        .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/source",
             get(source::download),
         )
@@ -401,6 +405,30 @@ async fn builds(
         }
     }
     Ok(Json(builds))
+}
+
+/// An operator ends a queued or running build as failed and frees its provider.
+async fn abandon(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path((tenant, project, id)): Path<(String, String, String)>,
+) -> Result<Json<releases::managed::Receipt>, StatusCode> {
+    // The operator token only: build workers and the preparation service cannot.
+    api.authorize(&headers, &(tenant.clone(), project.clone()))?;
+    tokio::task::spawn_blocking(move || {
+        let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        match store.abandon_build(&tenant, &project, &id, chrono::Utc::now().timestamp()) {
+            Ok(releases::managed::Abandon::Abandoned(receipt)) => {
+                eprintln!("managed build abandoned by operator: {tenant}/{project}/{id}");
+                Ok(Json(receipt))
+            }
+            Ok(releases::managed::Abandon::AlreadyFinished) => Err(StatusCode::CONFLICT),
+            Ok(releases::managed::Abandon::NotFound) => Err(StatusCode::NOT_FOUND),
+            Err(_) => Err(StatusCode::INTERNAL_SERVER_ERROR),
+        }
+    })
+    .await
+    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
 }
 
 async fn build(
@@ -1351,6 +1379,137 @@ mod tests {
             get(configuration("bad")).await.unwrap().status(),
             StatusCode::OK
         );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn only_the_operator_abandons_a_build_and_repeating_it_is_harmless() {
+        let root = tempfile::tempdir().unwrap();
+        let api = Api {
+            publication_scopes: Arc::default(),
+            database: root.path().join("releases.db"),
+            artifact_spool: None,
+            scopes: Arc::new(BTreeSet::from([Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("t".repeat(40)),
+            preparation_token: Some(Arc::new("p".repeat(40))),
+        };
+        let store = Store::open(&api.database).unwrap();
+        let source_id = store
+            .record_source(&releases::source::MergedRevision {
+                schema_version: 1,
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+                repository_id: "repo".into(),
+                branch_ref: "refs/heads/main".into(),
+                commit_sha: "a".repeat(40),
+                tree_sha: "b".repeat(40),
+            })
+            .unwrap();
+        let build = store
+            .enqueue_build(
+                "tenant",
+                "project",
+                &source_id,
+                releases::managed::Configuration {
+                    preparation: None,
+                    mode: releases::managed::Mode::BuildOnly,
+                    revision: 1,
+                    repository_id: "repo".into(),
+                    branch: "main".into(),
+                    recipe: "release.json".into(),
+                    recipe_sha256: "c".repeat(64),
+                    platform: "linux/amd64".into(),
+                    required_checks: vec![],
+                    environment: String::new(),
+                    variables: Default::default(),
+                    source_inputs: Default::default(),
+                    declared_source_inputs: Default::default(),
+                    artifact_inputs: Default::default(),
+                    secrets: Default::default(),
+                    publication: None,
+                    deployment: None,
+                },
+            )
+            .unwrap();
+        store
+            .claim_build("tenant", "project", &build.id, "worker", 1, 60)
+            .unwrap()
+            .unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, router(api)).await.unwrap() });
+        let client = reqwest::Client::new();
+        let abandon = |scope: &str, id: &str, token: Option<&str>| {
+            let request = client.post(format!("{url}/v1/managed/{scope}/builds/{id}/abandon"));
+            match token {
+                Some(token) => request.header("authorization", format!("Bearer {token}")),
+                None => request,
+            }
+            .send()
+        };
+        let operator = "t".repeat(40);
+        assert_eq!(
+            abandon("tenant/project", &build.id, None)
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        let preparation = "p".repeat(40);
+        assert_eq!(
+            abandon("tenant/project", &build.id, Some(&preparation))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::UNAUTHORIZED
+        );
+        assert_eq!(
+            abandon("tenant/other", &build.id, Some(&operator))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::FORBIDDEN
+        );
+        let first = abandon("tenant/project", &build.id, Some(&operator))
+            .await
+            .unwrap();
+        assert_eq!(first.status(), StatusCode::OK);
+        let first: serde_json::Value = first.json().await.unwrap();
+        assert_eq!(
+            first["outcome"],
+            json!({"status": "failed", "code": releases::managed::ABANDONED})
+        );
+        let again: serde_json::Value = abandon("tenant/project", &build.id, Some(&operator))
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(again, first);
+        assert_eq!(
+            abandon("tenant/project", &"0".repeat(64), Some(&operator))
+                .await
+                .unwrap()
+                .status(),
+            StatusCode::NOT_FOUND
+        );
+        let detail: serde_json::Value = client
+            .get(format!(
+                "{url}/v1/managed/tenant/project/builds/{}",
+                build.id
+            ))
+            .header("authorization", format!("Bearer {operator}"))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(detail["build"]["state"], "failed");
         server.abort();
     }
 }

@@ -1814,3 +1814,204 @@ fn live_unassigned_leases_adopt_capacity_without_changing_their_fence() {
             .is_none()
     );
 }
+
+#[test]
+fn an_operator_abandons_a_running_build_and_frees_its_provider_at_once() {
+    use releases::managed::{ABANDONED, Abandon, ExecutionCapacity};
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("abandon.db")).unwrap();
+    let execution = ExecutionCapacity {
+        binding: "linux".into(),
+        capacity_key: "shared".into(),
+        concurrency: 1,
+    };
+    let enqueue = |project: &str| {
+        let mut revision = source();
+        revision.project_id = project.into();
+        let source_id = store.record_source(&revision).unwrap();
+        store
+            .enqueue_build("tenant", project, &source_id, configuration())
+            .unwrap()
+    };
+    let stuck = enqueue("project");
+    let waiting = enqueue("other");
+    let claim = store
+        .claim_build_with_execution(
+            "tenant",
+            "project",
+            &stuck.id,
+            "w1",
+            10,
+            3600,
+            Some(&execution),
+        )
+        .unwrap()
+        .unwrap();
+    // The single slot is held: the other project's build cannot start.
+    assert!(
+        store
+            .claim_build_with_execution(
+                "tenant",
+                "other",
+                &waiting.id,
+                "w2",
+                20,
+                60,
+                Some(&execution)
+            )
+            .unwrap()
+            .is_none()
+    );
+
+    let Abandon::Abandoned(receipt) = store
+        .abandon_build("tenant", "project", &stuck.id, 30)
+        .unwrap()
+    else {
+        panic!("a running build is abandoned");
+    };
+    assert_eq!(
+        receipt.outcome,
+        Outcome::Failed {
+            code: ABANDONED.into()
+        }
+    );
+    let build = store
+        .find_build("tenant", "project", &stuck.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((build.state, build.finished_at), (State::Failed, Some(30)));
+
+    // Its worker is fenced: no renewal, no late result, no reclaim.
+    assert!(
+        !store
+            .renew_build("tenant", "project", &stuck.id, &claim.token, 31, 60)
+            .unwrap()
+    );
+    assert!(
+        store
+            .finish_build(
+                "tenant",
+                "project",
+                &stuck.id,
+                &claim.token,
+                32,
+                Outcome::Failed {
+                    code: "timeout".into()
+                }
+            )
+            .is_err()
+    );
+    assert!(
+        store
+            .claim_build_with_execution(
+                "tenant",
+                "project",
+                &stuck.id,
+                "w1",
+                33,
+                60,
+                Some(&execution)
+            )
+            .unwrap()
+            .is_none()
+    );
+    // The slot is free well before the abandoned lease would have expired.
+    assert!(
+        store
+            .claim_build_with_execution(
+                "tenant",
+                "other",
+                &waiting.id,
+                "w2",
+                34,
+                60,
+                Some(&execution)
+            )
+            .unwrap()
+            .is_some()
+    );
+
+    // Repeating the request returns the same receipt and changes nothing.
+    assert_eq!(
+        store
+            .abandon_build("tenant", "project", &stuck.id, 40)
+            .unwrap(),
+        Abandon::Abandoned(receipt)
+    );
+    assert_eq!(
+        store
+            .abandon_build("tenant", "project", "missing", 40)
+            .unwrap(),
+        Abandon::NotFound
+    );
+    assert_eq!(
+        store
+            .abandon_build("tenant", "elsewhere", &stuck.id, 40)
+            .unwrap(),
+        Abandon::NotFound
+    );
+}
+
+#[test]
+fn abandoning_leaves_finished_builds_alone_and_ends_queued_ones() {
+    use releases::managed::Abandon;
+    let root = tempfile::tempdir().unwrap();
+    let store = Store::open(root.path().join("abandon.db")).unwrap();
+    let source_id = store.record_source(&source()).unwrap();
+    let mut config = configuration();
+    config.required_checks.clear();
+    let finished = store
+        .enqueue_build("tenant", "project", &source_id, config.clone())
+        .unwrap();
+    let claim = store
+        .claim_build("tenant", "project", &finished.id, "w", 1, 60)
+        .unwrap()
+        .unwrap();
+    store
+        .finish_build(
+            "tenant",
+            "project",
+            &finished.id,
+            &claim.token,
+            2,
+            Outcome::Failed {
+                code: "tests_failed".into(),
+            },
+        )
+        .unwrap();
+    assert_eq!(
+        store
+            .abandon_build("tenant", "project", &finished.id, 3)
+            .unwrap(),
+        Abandon::AlreadyFinished
+    );
+    let result = store
+        .build_result("tenant", "project", &finished.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(
+        result.outcome,
+        Outcome::Failed {
+            code: "tests_failed".into()
+        }
+    );
+
+    let mut later = source();
+    later.commit_sha = "e".repeat(40);
+    let later_source = store.record_source(&later).unwrap();
+    let queued = store
+        .enqueue_build("tenant", "project", &later_source, config)
+        .unwrap();
+    assert!(matches!(
+        store
+            .abandon_build("tenant", "project", &queued.id, 4)
+            .unwrap(),
+        Abandon::Abandoned(_)
+    ));
+    assert!(
+        store
+            .claim_build("tenant", "project", &queued.id, "w", 5, 60)
+            .unwrap()
+            .is_none()
+    );
+}

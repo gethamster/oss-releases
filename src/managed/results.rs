@@ -47,6 +47,26 @@ pub struct Receipt {
     pub logs: Vec<Artifact>,
 }
 
+/// The failure code of a build an operator abandoned.
+pub const ABANDONED: &str = "abandoned_by_operator";
+
+/// What [`Store::abandon_build`] did.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Abandon {
+    /// The build is failed with [`ABANDONED`] (now or by an earlier request).
+    Abandoned(Receipt),
+    /// The build finished on its own first; nothing changed.
+    AlreadyFinished,
+    /// No such build in this project.
+    NotFound,
+}
+
+fn abandoned() -> Outcome {
+    Outcome::Failed {
+        code: ABANDONED.into(),
+    }
+}
+
 struct Evidence {
     outcome: Outcome,
     logs: Vec<Artifact>,
@@ -262,6 +282,84 @@ impl Store {
         );
         tx.commit()?;
         Ok(receipt)
+    }
+
+    /// End a queued or running build as failed with [`ABANDONED`], as an operator.
+    ///
+    /// The build's lease ends with it, so its provider capacity is free at once:
+    /// the worker's next renewal is refused and its late result is fenced like
+    /// any result from an expired lease. Abandoning an abandoned build returns
+    /// the same receipt; a build that finished on its own is refused.
+    pub fn abandon_build(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        now: i64,
+    ) -> Result<Abandon, Box<dyn Error>> {
+        if now < 0 {
+            return Err("invalid abandon time".into());
+        }
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let json: Option<String> = tx
+            .query_row(
+                "SELECT record_json FROM managed_builds WHERE id=?1 AND tenant_id=?2 AND project_id=?3",
+                params![id, tenant, project],
+                |row| row.get(0),
+            )
+            .optional()?;
+        let Some(json) = json else {
+            return Ok(Abandon::NotFound);
+        };
+        let mut build: Build = serde_json::from_str(&json)?;
+        let prior: Option<String> = tx
+            .query_row(
+                "SELECT record_json FROM managed_build_results WHERE build_id=?1",
+                [id],
+                |row| row.get(0),
+            )
+            .optional()?;
+        if let Some(json) = prior {
+            let receipt: Receipt = serde_json::from_str(&json)?;
+            if receipt.outcome == abandoned() {
+                return Ok(Abandon::Abandoned(receipt));
+            }
+            return Ok(Abandon::AlreadyFinished);
+        }
+        if !matches!(build.state, State::Queued | State::Running) {
+            return Ok(Abandon::AlreadyFinished);
+        }
+        build.state = State::Failed;
+        build.finished_at = Some(now);
+        let receipt = Receipt {
+            worker: "operator".into(),
+            completed_at: now,
+            outcome: abandoned(),
+            logs: Vec::new(),
+        };
+        tx.execute(
+            "INSERT INTO managed_build_results(build_id,token,record_json) VALUES(?1,?2,?3)",
+            params![
+                id,
+                uuid::Uuid::new_v4().to_string(),
+                serde_json::to_string(&receipt)?
+            ],
+        )?;
+        tx.execute(
+            "UPDATE managed_builds SET record_json=?2 WHERE id=?1",
+            params![id, serde_json::to_string(&build)?],
+        )?;
+        tx.execute("DELETE FROM managed_build_leases WHERE build_id=?1", [id])?;
+        crate::telemetry::managed::build_completed(
+            &tx,
+            &build,
+            &receipt.outcome,
+            None,
+            &Default::default(),
+            now,
+        );
+        tx.commit()?;
+        Ok(Abandon::Abandoned(receipt))
     }
 
     pub fn build_result(
