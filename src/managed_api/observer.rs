@@ -1,7 +1,10 @@
 //! Reconcile enrolled projects with bounded parallelism and authoritative readback.
 use super::{Api, Scope};
 use futures_util::{StreamExt, stream};
-use releases::{managed::Build, store::Store};
+use releases::{
+    managed::Build,
+    store::{InvalidRecord, Store},
+};
 use std::time::Duration;
 
 pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> {
@@ -14,26 +17,34 @@ pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> 
             let spool =
                 releases::managed::ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)
                     .map_err(|_| ())?;
-            store
-                .prune_preparation_artifacts(
+            let collected = (|| -> Result<(), Box<dyn std::error::Error>> {
+                store.prune_preparation_artifacts(
                     &scope.tenant_id,
                     &scope.project_id,
                     &spool,
                     chrono::Utc::now().timestamp(),
-                )
-                .map_err(|_| ())?;
-            store
-                .retire_superseded_builds(&scope.tenant_id, &scope.project_id, &spool)
-                .map_err(|_| ())?;
-            store
-                .prune_unreceipted_artifacts(&scope.tenant_id, &scope.project_id, &spool)
-                .map_err(|_| ())?;
+                )?;
+                store.retire_superseded_builds(&scope.tenant_id, &scope.project_id, &spool)?;
+                store.prune_unreceipted_artifacts(&scope.tenant_id, &scope.project_id, &spool)?;
+                Ok(())
+            })();
+            // Collection deletes only what no project references. While one
+            // project record cannot be read it deletes nothing in its tenant,
+            // and every other project still reconciles.
+            if let Err(error) = collected {
+                let invalid = error.downcast::<InvalidRecord>().map_err(|_| ())?;
+                invalid.alert();
+            }
         }
-        let Some(project) = store
-            .managed_project(&scope.tenant_id, &scope.project_id)
-            .map_err(|_| ())?
-        else {
-            return Ok(None);
+        let project = match store.managed_project(&scope.tenant_id, &scope.project_id) {
+            Ok(Some(project)) => project,
+            Ok(None) => return Ok(None),
+            Err(error) => {
+                if let Ok(invalid) = error.downcast::<InvalidRecord>() {
+                    invalid.alert();
+                }
+                return Err(());
+            }
         };
         match project.reconcile(&store) {
             Ok(build) => Ok(build),

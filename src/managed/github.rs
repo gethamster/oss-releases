@@ -39,10 +39,8 @@ struct Asset {
 
 impl GithubDestination {
     pub fn connect(&self) -> Result<GithubPublisher> {
-        let token = std::env::var(&self.token_env)
-            .ok()
-            .filter(|value| !value.is_empty())
-            .ok_or("GitHub publication credential unavailable")?;
+        let token = crate::github_credential::resolve(&self.token_env)
+            .map_err(|_| "GitHub publication credential unavailable")?;
         self.connect_at(
             "https://api.github.com/",
             "https://uploads.github.com/",

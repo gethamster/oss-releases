@@ -566,12 +566,7 @@ impl Store {
             .query_map(params![tenant], |row| row.get::<_, String>(0))?
             .map(|row| Ok(serde_json::from_str::<Build>(&row?)?))
             .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
-        let mut configurations =
-            tx.prepare("SELECT record_json FROM managed_projects WHERE tenant_id=?1")?;
-        let configured = configurations
-            .query_map([tenant], |row| row.get::<_, String>(0))?
-            .map(|row| Ok(serde_json::from_str::<super::Project>(&row?)?))
-            .collect::<Result<Vec<_>, Box<dyn Error>>>()?;
+        let configured = super::projects::all_projects(&tx, tenant)?;
         for (build, _) in &records {
             if build.configuration.preparation.is_none() || self.accepts_managed_build(build)? {
                 continue;
@@ -595,7 +590,6 @@ impl Store {
         }
         drop(statement);
         drop(all_builds);
-        drop(configurations);
         // Persist retirement before touching files, so a crash cannot resurrect an
         // immutable receipt whose optional cache has already been deleted.
         tx.commit()?;

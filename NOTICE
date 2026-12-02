@@ -1,0 +1,10 @@
+Releases
+Copyright 2026 Wheel Go Fast Ltd. (Hamster).
+
+Hamster-authored work and modifications in this repository are licensed under
+the Apache License 2.0 with the Commons Clause License Condition v1.0 (see
+LICENSE).
+
+This repository contains no code copied from other projects. Its Rust
+dependencies, listed in Cargo.lock, are fetched at build time and keep their
+own licences and notices; the Commons Clause does not apply to them.

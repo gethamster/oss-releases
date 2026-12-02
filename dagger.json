@@ -1,1 +1,1 @@
-{"name":"releases-build","engineVersion":"v0.21.10","sdk":{"source":"python"},"source":".dagger"}
+{"name":"releases-build","engineVersion":"v0.21.10","sdk":{"source":"python"},"source":".dagger","releases":{"caches":"freshness-guarded"}}

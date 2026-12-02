@@ -41,12 +41,14 @@ pub use allocation::{ExecutionAssignment, ExecutionCapacity};
 mod leases;
 pub use leases::Claim;
 mod results;
-pub use results::{Artifact, Check, Outcome, Receipt};
+pub use results::{ABANDONED, Abandon, Artifact, Check, Outcome, Receipt};
 mod artifacts;
 pub use artifacts::ArtifactStore;
 mod reconcile;
 pub use reconcile::Project;
 mod projects;
+#[cfg(test)]
+pub(crate) use projects::{all_projects, readable_projects};
 mod recipe;
 pub use recipe::DaggerRecipe;
 mod runner;

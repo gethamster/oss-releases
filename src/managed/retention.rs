@@ -8,7 +8,7 @@
 //! downloads answer 410, and bytes no live build references are deleted.
 use super::{Action, ActionState, Build, Mode, Outcome, Phase, Project, Receipt, State};
 use crate::store::Store;
-use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use rusqlite::{Transaction, TransactionBehavior, params};
 use std::collections::BTreeSet;
 use std::error::Error;
 
@@ -55,15 +55,7 @@ impl Store {
         spool: &super::ArtifactStore,
     ) -> Result<usize, Box<dyn Error>> {
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
-        let configured: Option<Project> = tx
-            .query_row(
-                "SELECT record_json FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
-                params![tenant, project],
-                |row| row.get::<_, String>(0),
-            )
-            .optional()?
-            .map(|json| serde_json::from_str(&json))
-            .transpose()?;
+        let configured: Option<Project> = self.managed_project(tenant, project)?;
         let referenced = referenced_builds(&tx, tenant)?;
         let unfinished = unfinished_builds(&tx, tenant, project)?;
         let published = published_builds(&tx, tenant, project)?;
@@ -135,9 +127,7 @@ fn referenced_builds(
                 .map(|input| input.build_id),
         );
     }
-    let mut projects = tx.prepare("SELECT record_json FROM managed_projects WHERE tenant_id=?1")?;
-    for row in projects.query_map([tenant], |row| row.get::<_, String>(0))? {
-        let project: Project = serde_json::from_str(&row?)?;
+    for project in super::projects::all_projects(tx, tenant)? {
         referenced.extend(
             project
                 .artifact_inputs
@@ -370,9 +360,7 @@ pub(super) fn semantic_roots(
             }
         }
     }
-    let mut projects = tx.prepare("SELECT record_json FROM managed_projects WHERE tenant_id=?1")?;
-    for row in projects.query_map([tenant], |row| row.get::<_, String>(0))? {
-        let owner: Project = serde_json::from_str(&row?)?;
+    for owner in super::projects::all_projects(tx, tenant)? {
         for input in owner.artifact_inputs.into_values() {
             if input.project_id == project {
                 roots.extend(input.artifacts.into_iter().map(|artifact| artifact.sha256));

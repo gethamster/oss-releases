@@ -77,11 +77,7 @@ impl GitHubConfig {
             return Err("invalid GitHub connection".into());
         }
         if self.enabled {
-            let token = std::env::var(&self.credential_env)
-                .map_err(|_| "enabled GitHub connection credential missing")?;
-            if token.is_empty() || token.contains(['\n', '\r']) {
-                return Err("invalid GitHub credential".into());
-            }
+            crate::github_credential::check(&self.credential_env)?;
         }
         Ok(())
     }

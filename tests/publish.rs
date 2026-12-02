@@ -66,12 +66,12 @@ impl PublishOperations for MockCloud {
             Some("submit") => {
                 assert!(args.iter().any(|arg| arg == "--suppress-logs"));
                 assert!(args.iter().any(|arg| arg == "--service-account=projects/p/serviceAccounts/builder@p.iam.gserviceaccount.com"));
-                assert!(args.iter().any(|arg| arg
-                    == "--gcs-source-staging-dir=gs://horde-fleet-system-releases-builds/source"));
+                assert!(args.iter().any(
+                    |arg| arg == "--gcs-source-staging-dir=gs://example-releases-builds/source"
+                ));
                 assert!(
                     args.iter()
-                        .any(|arg| arg
-                            == "--gcs-log-dir=gs://horde-fleet-system-releases-builds/logs")
+                        .any(|arg| arg == "--gcs-log-dir=gs://example-releases-builds/logs")
                 );
                 let source = Path::new(&args[2]);
                 assert_eq!(
@@ -147,7 +147,7 @@ fn fixture() -> (tempfile::TempDir, PublishRequest) {
             project: "p".into(),
             location: "us-central1".into(),
             repository: "apps".into(),
-            build_bucket: "horde-fleet-system-releases-builds".into(),
+            build_bucket: "example-releases-builds".into(),
             builder_service_account: "projects/p/serviceAccounts/builder@p.iam.gserviceaccount.com"
                 .into(),
             submitter_service_account: "submitter@p.iam.gserviceaccount.com".into(),
