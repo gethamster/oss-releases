@@ -44,7 +44,7 @@ health check alone does not verify promotion. Smoke-test the affected path when
 behavior changes; guidance-only changes do not require an application release.
 
 Use the configured canonical Foundry repository and Source review workflow for
-contributor changes. Without Foundry access, follow CONTRIBUTING.md.
+contributor changes. Outside contributors follow CONTRIBUTING.md instead.
 GitHub Actions is not the verification or delivery authority.
 Keep GitHub support for customer source repositories; contributor review does not
 change that provider contract. Respect the user's endpoint: a review branch or
