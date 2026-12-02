@@ -5,6 +5,12 @@ Hamster-authored work and modifications in this repository are licensed under
 the Apache License 2.0 with the Commons Clause License Condition v1.0 (see
 LICENSE).
 
-This repository contains no code copied from other projects. Its Rust
-dependencies, listed in Cargo.lock, are fetched at build time and keep their
-own licences and notices; the Commons Clause does not apply to them.
+This repository contains no code copied from other projects, except:
+
+- shadcn/ui component references (.agents/skills/interface-design/assets/studio).
+  MIT License; see src/styles/shadcn-LICENSE.md there.
+- Rust guidance skills under .agents/skills (rust-port, rust-best-practices,
+  rust-review). MIT License; see each skill's LICENSE.
+
+Its Rust dependencies, listed in Cargo.lock, are fetched at build time and keep
+their own licences and notices; the Commons Clause does not apply to them.
