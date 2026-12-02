@@ -41,7 +41,7 @@ pub use allocation::{ExecutionAssignment, ExecutionCapacity};
 mod leases;
 pub use leases::Claim;
 mod results;
-pub use results::{Artifact, Check, Outcome, Receipt};
+pub use results::{ABANDONED, Abandon, Artifact, Check, Outcome, Receipt};
 mod artifacts;
 pub use artifacts::ArtifactStore;
 mod reconcile;
