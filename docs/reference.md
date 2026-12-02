@@ -291,6 +291,17 @@ argument declaration rejects a nonempty snapshot instead of silently ignoring it
 The component's own recipe accepts build variables and protects its cache and
 execution paths from being overridden.
 
+Dagger names every cache volume a module creates after the module's context
+directory. Loaded over the whole source, that is a new name, and empty volumes,
+for every commit. A recipe whose cache users never reuse stale output declares
+`"releases": {"caches": "freshness-guarded"}` in its `dagger.json`. The runner
+then loads its module from its recipe files only (`dagger.json`, its SDK source
+directory, its includes and local dependencies) plus the build's cache scope
+(tenant, project and branch), and passes default-path arguments such as `source`
+from the full source. Its volumes persist until the recipe changes, and no other
+tenant, project or branch can name them. An undeclared recipe keeps per-commit
+caches: cold, never stale.
+
 The component's own recipe declares `"releases": {"caches": "freshness-guarded"}`
 in `dagger.json`, so its Cargo home and target volumes persist between builds of
 one project and branch. Every cargo run goes through `scripts/cache-guard.sh`: it

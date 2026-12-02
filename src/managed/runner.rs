@@ -641,7 +641,9 @@ impl DaggerRunner {
             "secrets": secret_arguments, "output": output,
             "transfer": self.transfer,
             "source_inputs_argument": action.is_none().then(|| recipe.inputs_argument()).flatten(),
-            "timeout_ms": deadline.saturating_duration_since(Instant::now()).as_millis() as u64
+            "timeout_ms": deadline.saturating_duration_since(Instant::now()).as_millis() as u64,
+            "cache_scope": {"tenant_id": build.source.tenant_id, "project_id": build.source.project_id,
+                            "branch_ref": build.source.branch_ref}
         }))?;
         let native = self.engine.starts_with("native://");
         if native && (!secrets.is_empty() || action.is_some() || !files.is_empty()) {

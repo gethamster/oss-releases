@@ -1,6 +1,6 @@
 //! One bounded Rust SDK session inside the already isolated release worker.
 use dagger_sdk::{
-    Config, Directory, DirectoryAsModuleOpts, GitRefTreeOpts, Query, QueryGitOpts, Selection,
+    Config, Directory, GitRefTreeOpts, Query, QueryGitOpts, Selection,
     core::{cli_session::CliSession, graphql_client::DefaultGraphQLClient},
     logging::StdLogger,
 };
@@ -50,6 +50,7 @@ struct Request {
     transfer: Option<releases::managed::BuildTransfer>,
     #[serde(default)]
     source_inputs_argument: Option<String>,
+    cache_scope: crate::recipe_context::CacheScope,
 }
 
 fn camel(name: &str) -> String {
@@ -197,32 +198,38 @@ async fn invoke(client: &Query, request: Request) -> Result<(), Box<dyn Error>> 
 async fn prepare(client: &Query, request: &Request) -> Result<Selection, Box<dyn Error>> {
     let workdir = std::env::current_dir()?;
     let module_path = request.module.canonicalize()?;
-    let module = if let Some(transfer) = &request.transfer {
-        let source = git_directory(
-            client,
-            transfer
-                .sources
-                .get("source")
-                .ok_or("build source is missing")?,
-        )
-        .await?;
-        let relative = module_path
-            .strip_prefix(&workdir)?
-            .to_str()
-            .ok_or("module path is not UTF-8")?;
-        source
-            .without_directory(".git")
-            .as_module_opts(DirectoryAsModuleOpts {
-                source_root_path: Some(relative),
-            })
-    } else if let Ok(relative) = module_path.strip_prefix(&workdir) {
-        import_directory(client, &workdir)
-            .await?
-            .as_module_opts(DirectoryAsModuleOpts {
-                source_root_path: Some(relative.to_str().ok_or("module path is not UTF-8")?),
-            })
-    } else {
-        import_directory(client, &module_path).await?.as_module()
+    // A module in the build's source is loaded from its recipe files, so its cache
+    // volumes persist across commits within the build's cache scope.
+    let recipe = match (module_path.strip_prefix(&workdir), &request.transfer) {
+        (Ok(relative), transfer) => {
+            let relative = relative.to_str().ok_or("module path is not UTF-8")?;
+            let source = match transfer {
+                Some(transfer) => git_directory(
+                    client,
+                    transfer
+                        .sources
+                        .get("source")
+                        .ok_or("build source is missing")?,
+                )
+                .await?
+                .without_directory(".git"),
+                None => import_directory(client, &workdir).await?,
+            };
+            Some(crate::recipe_context::load(
+                client,
+                source,
+                &workdir,
+                &module_path,
+                relative,
+                &request.cache_scope,
+            )?)
+        }
+        (Err(error), Some(_)) => return Err(error.into()),
+        (Err(_), None) => None,
+    };
+    let module = match &recipe {
+        Some(recipe) => recipe.module.clone(),
+        None => import_directory(client, &module_path).await?.as_module(),
     };
     let name = module.name().await?;
     // The pinned SDK models Void as String, but the engine correctly returns
@@ -283,6 +290,24 @@ for entry in json.loads(os.environ['ARTIFACT_INPUTS']).values():
             .id()
             .await?;
         selection = selection.arg(&camel(name), secret);
+    }
+    if let Some(recipe) = &recipe {
+        let given = crate::recipe_context::given_names(
+            request
+                .arguments
+                .keys()
+                .chain(request.directories.keys())
+                .chain(request.files.keys())
+                .chain(request.secrets.keys())
+                .chain(request.source_inputs_argument.iter())
+                .chain(std::iter::once(&"artifacts".to_owned())),
+        );
+        for (name, id) in recipe
+            .default_arguments(client, &request.function, &given)
+            .await?
+        {
+            selection = selection.arg(&camel(&name), id);
+        }
     }
     Ok(selection)
 }

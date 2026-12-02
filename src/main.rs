@@ -22,6 +22,7 @@ mod managed_control;
 mod managed_project;
 mod managed_sync;
 mod managed_worker;
+mod recipe_context;
 mod setup_only;
 
 #[derive(Parser)]
