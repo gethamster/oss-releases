@@ -1,8 +1,8 @@
 # oss-releases
 
-Read and apply the [shared contributor guide](.agents/oss-delivery/AGENTS.md)
-from [oss-delivery](https://github.com/gethamster/oss-delivery), pinned at
-`d1028c95456a1dffc593bd9470d68931349b14af` in [.agents/oss-delivery/lock.json](.agents/oss-delivery/lock.json).
+Read and apply the [shared contributor guide](.agents/oss-delivery/AGENTS.md),
+copied here from the team's private oss-delivery repository at the revision in
+[lock.json](.agents/oss-delivery/lock.json).
 The complete pack is available locally in `.agents/skills/`; `.claude/skills/`
 contains regular-file entrypoints to the same instructions.
 
@@ -19,7 +19,7 @@ These notes and nested contributor files add repository facts and affected
 commands, not extra process gates. Product authorization and data boundaries
 remain part of correct behavior. Runtime-agent instructions describe agents
 running inside the product and do not override this contributor workflow.
-Update shared guidance in oss-delivery, then sync the pinned copy; do not fork
+Maintainers update shared guidance in oss-delivery, then sync the pinned copy; do not fork
 its managed files locally.
 
 ## Repository scope
@@ -44,7 +44,8 @@ health check alone does not verify promotion. Smoke-test the affected path when
 behavior changes; guidance-only changes do not require an application release.
 
 Use the configured canonical Foundry repository and Source review workflow for
-contributor changes. GitHub Actions is not the verification or delivery authority.
+contributor changes. Without Foundry access, follow CONTRIBUTING.md.
+GitHub Actions is not the verification or delivery authority.
 Keep GitHub support for customer source repositories; contributor review does not
 change that provider contract. Respect the user's endpoint: a review branch or
 Source submission does not authorize approval, merging, publication, or deployment.
