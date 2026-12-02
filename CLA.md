@@ -4,9 +4,9 @@
 
 This agreement is based on the Apache Software Foundation's Individual
 Contributor License Agreement v2.2, adapted so that Hamster may relicense
-contributions. You sign it once, through CLA Assistant, the first time you open a
-pull request to any Hamster repository; it then covers all your Contributions to
-Hamster's projects.
+contributions. You sign it once in each Hamster repository, through CLA Assistant,
+the first time you open a pull request there; it then covers all your
+Contributions to Hamster's projects.
 
 Thank you for your interest in Releases ("the Project"), maintained by
 Wheel Go Fast, Inc. ("Hamster", "we" or "us"). This agreement documents the rights you grant
