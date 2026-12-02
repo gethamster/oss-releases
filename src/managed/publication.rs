@@ -45,6 +45,38 @@ pub struct PublishedArtifact {
     pub version: Option<String>,
 }
 
+/// How an uploaded object was read back: `attempts` storage reads, of which
+/// `stalls` stopped delivering bytes and were started again.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FetchReport {
+    pub attempts: u32,
+    pub stalls: u32,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum FetchError {
+    /// Storage stopped delivering bytes and the budget ran out.
+    Stalled,
+    /// Storage refused or failed the read.
+    Unavailable,
+    /// The object is not the declared artifact.
+    Invalid(&'static str),
+    /// This host could not hold the bytes.
+    Local(&'static str),
+}
+
+impl std::fmt::Display for FetchError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Stalled => f.write_str("storage read stalled"),
+            Self::Unavailable => f.write_str("storage read failed"),
+            Self::Invalid(message) | Self::Local(message) => f.write_str(message),
+        }
+    }
+}
+
+impl Error for FetchError {}
+
 impl S3Destination {
     pub fn connect(&self) -> Result<S3Publisher, Box<dyn Error>> {
         let endpoint = url::Url::parse(&self.endpoint)?;
@@ -160,34 +192,78 @@ impl S3Publisher {
             .to_string())
     }
 
-    pub async fn retain_upload(
+    /// Read an uploaded object into a private temporary file, bounded so a
+    /// stalled storage read fails inside the caller's own deadline. Storage
+    /// reads sometimes stop sending bytes; the client timeout (five minutes)
+    /// outlasts the edge's cut of a waiting request, so a stall used to cost
+    /// the whole request. A read that delivers nothing for `stall` is dropped
+    /// and started again on a fresh request until `budget` runs out.
+    pub async fn fetch_upload(
         &self,
         key: &str,
-        tenant: &str,
-        project: &str,
         artifact: &Artifact,
-        spool: &ArtifactStore,
-    ) -> Result<(), Box<dyn Error>> {
-        let result = self.store.get(&Path::from(key)).await?;
-        if result.meta.size as u64 != artifact.size {
-            return Err("uploaded artifact size differs".into());
+        stall: std::time::Duration,
+        budget: std::time::Duration,
+        report: &mut FetchReport,
+    ) -> Result<std::fs::File, FetchError> {
+        let deadline = tokio::time::Instant::now() + budget;
+        loop {
+            report.attempts += 1;
+            match self.fetch_once(key, artifact, stall, deadline).await {
+                Ok(file) => return Ok(file),
+                Err(FetchError::Stalled) if tokio::time::Instant::now() < deadline => {
+                    report.stalls += 1;
+                }
+                Err(error) => return Err(error),
+            }
         }
-        let mut file = tempfile::tempfile()?;
+    }
+
+    async fn fetch_once(
+        &self,
+        key: &str,
+        artifact: &Artifact,
+        stall: std::time::Duration,
+        deadline: tokio::time::Instant,
+    ) -> Result<std::fs::File, FetchError> {
+        use tokio::io::AsyncWriteExt;
+        let within = || std::cmp::min(tokio::time::Instant::now() + stall, deadline);
+        let result = tokio::time::timeout_at(within(), self.store.get(&Path::from(key)))
+            .await
+            .map_err(|_| FetchError::Stalled)?
+            .map_err(|_| FetchError::Unavailable)?;
+        if result.meta.size as u64 != artifact.size {
+            return Err(FetchError::Invalid("uploaded artifact size differs"));
+        }
+        let mut file = tokio::fs::File::from_std(
+            tempfile::tempfile()
+                .map_err(|_| FetchError::Local("cannot create a temporary file"))?,
+        );
         let mut stream = result.into_stream();
         let mut size = 0u64;
-        while let Some(chunk) = stream.next().await {
-            use std::io::Write;
-            let chunk = chunk?;
+        while let Some(chunk) = tokio::time::timeout_at(within(), stream.next())
+            .await
+            .map_err(|_| FetchError::Stalled)?
+        {
+            let chunk = chunk.map_err(|_| FetchError::Unavailable)?;
             size += chunk.len() as u64;
             if size > artifact.size {
-                return Err("uploaded artifact exceeds declared size".into());
+                return Err(FetchError::Invalid(
+                    "uploaded artifact exceeds declared size",
+                ));
             }
-            file.write_all(&chunk)?;
+            file.write_all(&chunk)
+                .await
+                .map_err(|_| FetchError::Local("cannot write the temporary file"))?;
         }
+        if size != artifact.size {
+            return Err(FetchError::Invalid("uploaded artifact size differs"));
+        }
+        let mut file = file.into_std().await;
         use std::io::{Seek, SeekFrom};
-        file.seek(SeekFrom::Start(0))?;
-        spool.retain(tenant, project, artifact, file)?;
-        Ok(())
+        file.seek(SeekFrom::Start(0))
+            .map_err(|_| FetchError::Local("cannot rewind the temporary file"))?;
+        Ok(file)
     }
 
     pub fn destination_id(&self) -> &str {
@@ -462,6 +538,93 @@ impl S3Publisher {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serves one object. Reads before `stalled` send half the body and then
+    /// stop, as storage reads observed on 2 December did.
+    async fn stalling_storage(body: &'static [u8], stalled: usize) -> std::net::SocketAddr {
+        use tokio::io::{AsyncReadExt, AsyncWriteExt};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        tokio::spawn(async move {
+            for request in 0..usize::MAX {
+                let (mut socket, _) = listener.accept().await.unwrap();
+                tokio::spawn(async move {
+                    let mut buffer = vec![0; 16 * 1024];
+                    let _ = socket.read(&mut buffer).await;
+                    let head = format!(
+                        "HTTP/1.1 200 OK\r\ncontent-length: {}\r\netag: \"fixture\"\r\n\
+                         last-modified: Wed, 02 Dec 2026 19:26:20 GMT\r\n\r\n",
+                        body.len()
+                    );
+                    socket.write_all(head.as_bytes()).await.unwrap();
+                    if request < stalled {
+                        socket.write_all(&body[..body.len() / 2]).await.unwrap();
+                        tokio::time::sleep(std::time::Duration::from_secs(3600)).await;
+                    } else {
+                        socket.write_all(body).await.unwrap();
+                    }
+                });
+            }
+        });
+        address
+    }
+
+    fn fixture_publisher(address: std::net::SocketAddr) -> S3Publisher {
+        // SAFETY: these names are read only by this test's publishers.
+        unsafe {
+            std::env::set_var("RELEASES_TEST_FETCH_ACCESS", "fixture");
+            std::env::set_var("RELEASES_TEST_FETCH_SECRET", "fixture");
+        }
+        S3Destination {
+            endpoint: format!("http://{address}/"),
+            bucket: "builds".into(),
+            region: "auto".into(),
+            prefix: String::new(),
+            access_key_env: "RELEASES_TEST_FETCH_ACCESS".into(),
+            secret_key_env: "RELEASES_TEST_FETCH_SECRET".into(),
+        }
+        .connect()
+        .unwrap()
+    }
+
+    #[tokio::test]
+    async fn a_stalled_storage_read_restarts_within_its_budget() {
+        const BODY: &[u8] = b"retained artifact bytes";
+        let artifact = Artifact {
+            name: "image.tar".into(),
+            sha256: hex::encode(Sha256::digest(BODY)),
+            size: BODY.len() as u64,
+        };
+        let stall = std::time::Duration::from_millis(300);
+
+        let publisher = fixture_publisher(stalling_storage(BODY, 1).await);
+        let mut report = FetchReport::default();
+        let mut file = publisher
+            .fetch_upload("key", &artifact, stall, stall * 10, &mut report)
+            .await
+            .unwrap();
+        let mut bytes = Vec::new();
+        std::io::Read::read_to_end(&mut file, &mut bytes).unwrap();
+        assert_eq!(bytes, BODY);
+        assert_eq!(
+            report,
+            FetchReport {
+                attempts: 2,
+                stalls: 1
+            }
+        );
+
+        let publisher = fixture_publisher(stalling_storage(BODY, usize::MAX).await);
+        let mut report = FetchReport::default();
+        let started = std::time::Instant::now();
+        let error = publisher
+            .fetch_upload("key", &artifact, stall, stall * 3, &mut report)
+            .await
+            .unwrap_err();
+        assert_eq!(error, FetchError::Stalled);
+        assert!(started.elapsed() < stall * 5);
+        assert!(report.attempts >= 3);
+    }
 
     #[tokio::test]
     #[ignore = "requires an isolated S3 endpoint and bucket"]

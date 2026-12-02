@@ -43,7 +43,7 @@ pub use leases::Claim;
 mod results;
 pub use results::{ABANDONED, Abandon, Artifact, Check, Outcome, Receipt};
 mod artifacts;
-pub use artifacts::ArtifactStore;
+pub use artifacts::{ArtifactStore, RetainTimings};
 mod reconcile;
 pub use reconcile::Project;
 mod projects;
@@ -58,7 +58,7 @@ pub use destination::{Destination, Publisher};
 mod github;
 pub use github::{GithubDestination, GithubPublisher};
 mod publication;
-pub use publication::{PublishedArtifact, S3Destination, S3Publisher};
+pub use publication::{FetchError, FetchReport, PublishedArtifact, S3Destination, S3Publisher};
 mod publication_store;
 pub use publication_store::{Publication, PublicationState};
 
