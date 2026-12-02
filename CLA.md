@@ -9,7 +9,7 @@ pull request to any Hamster repository; it then covers all your Contributions to
 Hamster's projects.
 
 Thank you for your interest in Releases ("the Project"), maintained by
-Wheel Go Fast Ltd. ("Hamster", "we" or "us"). This agreement documents the rights you grant
+Wheel Go Fast, Inc. ("Hamster", "we" or "us"). This agreement documents the rights you grant
 to us in your Contributions. It is for your protection as a Contributor as well
 as ours. It does not change your rights to use your own Contributions for any
 other purpose.

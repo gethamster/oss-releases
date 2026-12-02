@@ -64,7 +64,7 @@ must be able to explain it.
 Before we can merge your first pull request, you sign our
 [Contributor License Agreement](CLA.md) (CLA). The agreement is based on the Apache
 Individual Contributor License Agreement. You keep the copyright in your work,
-and you grant Wheel Go Fast Ltd. ("Hamster") a licence to use it, including
+and you grant Wheel Go Fast, Inc. ("Hamster") a licence to use it, including
 the right to relicense it. To sign on behalf of a company, contact max@tryhamster.com.
 
 To sign, open your pull request. The CLA check adds a comment to it. Reply on the
