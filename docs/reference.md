@@ -400,6 +400,23 @@ unknown build answers 404. Worker and preparation-service credentials cannot
 abandon a build. Releases logs `managed build abandoned by operator:
 <tenant>/<project>/<id>`.
 
+Releases closes out a running build that can no longer finish. On each 30-second
+reconcile pass, a running build with no result, whose lease has expired, and
+that the project's current settings no longer accept is failed with one of these
+codes, and its receipt names the worker `releases`:
+
+- `expired_settings_changed`: the project now has another revision, mode or inputs.
+- `expired_project_disabled`: the project is disabled.
+- `expired_preparation_released`: its preparation request was released or replaced.
+- `expired_source_input_withdrawn`: a project that supplies a declared source
+  input is no longer enrolled or enabled.
+
+Its lease row goes in the same transaction, so it holds no provider slot and
+leaves the pending list. A build with a live lease is never closed out, whatever
+the settings say, and an expired build that the settings still accept is left
+for a controller to claim again. Releases logs `managed build closed out:
+<tenant>/<project>/<id>: <code>`.
+
 Transfer only `build.json` and `source.tar` to the isolated sandbox, then run:
 
 ```sh
