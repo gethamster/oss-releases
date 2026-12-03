@@ -305,11 +305,11 @@ fn publication_is_idempotent_and_preserves_exact_commits() {
     let job = f.job();
     assert_eq!(
         publish_remote(&f.project, scratch.path(), &job, &f.github, None).unwrap(),
-        (true, true, false)
+        (true, false, false)
     );
     assert_eq!(
         publish_remote(&f.project, scratch.path(), &job, &f.github, None).unwrap(),
-        (true, true, false)
+        (true, false, false)
     );
     let refs = heads(
         scratch.path(),
@@ -318,8 +318,7 @@ fn publication_is_idempotent_and_preserves_exact_commits() {
         &["refs/heads/*", "refs/tags/*"],
     )
     .unwrap();
-    assert_eq!(refs.len(), 2);
-    assert!(refs.iter().all(|(_, s)| s == &f.second));
+    assert_eq!(refs, vec![("refs/heads/main".to_owned(), f.second.clone())]);
 }
 #[test]
 fn concurrent_divergence_holds_then_later_descendant_resolves_old_publication() {
@@ -346,7 +345,7 @@ fn concurrent_divergence_holds_then_later_descendant_resolves_old_publication() 
     git(&f.work, &["push", &f.github, "HEAD:refs/heads/main"], None).unwrap();
     assert_eq!(
         publish_remote(&f.project, scratch.path(), &job, &f.github, None).unwrap(),
-        (false, true, true)
+        (false, false, true)
     );
     assert_eq!(
         heads(scratch.path(), &f.github, None, &["refs/heads/main"]).unwrap()[0].1,
@@ -371,22 +370,16 @@ fn concurrent_divergence_holds_then_later_descendant_resolves_old_publication() 
     git(&f.work, &["push", &f.github, "HEAD:refs/heads/main"], None).unwrap();
     assert_eq!(
         publish_remote(&f.project, scratch.path(), &job, &f.github, None).unwrap(),
-        (true, true, false)
+        (true, false, false)
     );
-    assert_eq!(
-        heads(
-            scratch.path(),
-            &f.github,
-            None,
-            &[&format!("refs/tags/releases/{}", job.release_id)]
-        )
-        .unwrap()[0]
-            .1,
-        f.second
+    assert!(
+        heads(scratch.path(), &f.github, None, &["refs/tags/*"])
+            .unwrap()
+            .is_empty()
     );
 }
 #[test]
-fn immutable_tag_conflict_and_missing_base_hold() {
+fn existing_release_tag_is_left_alone_and_missing_base_holds() {
     let f = Fixture::new();
     let scratch = f.scratch();
     let job = f.job();
@@ -399,7 +392,7 @@ fn immutable_tag_conflict_and_missing_base_hold() {
     .unwrap();
     assert_eq!(
         publish_remote(&f.project, scratch.path(), &job, &f.github, None).unwrap(),
-        (false, false, true)
+        (true, false, false)
     );
     assert_eq!(
         heads(scratch.path(), &f.github, None, &[&tag]).unwrap()[0].1,
@@ -415,7 +408,7 @@ fn immutable_tag_conflict_and_missing_base_hold() {
     .unwrap();
     assert_eq!(
         publish_remote(&f.project, scratch.path(), &other, &f.github, None).unwrap(),
-        (false, true, true)
+        (false, false, true)
     );
 }
 #[test]
@@ -569,7 +562,7 @@ fn lease_fences_commands_and_renews_unique_project_owner() {
 }
 
 #[test]
-fn remote_policy_rejection_is_safe_and_preserves_successful_tag() {
+fn remote_policy_rejection_is_safe_and_publishes_no_tag() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
     let scratch = f.scratch();
@@ -581,16 +574,10 @@ fn remote_policy_rejection_is_safe_and_preserves_successful_tag() {
     let err = publish_remote(&f.project, scratch.path(), &job, &f.github, None).unwrap_err();
     assert!(err.downcast_ref::<GitPolicyError>().is_some());
     assert!(!err.to_string().contains("secret"));
-    assert_eq!(
-        heads(
-            scratch.path(),
-            &f.github,
-            None,
-            &[&format!("refs/tags/releases/{}", job.release_id)]
-        )
-        .unwrap()[0]
-            .1,
-        f.second
+    assert!(
+        heads(scratch.path(), &f.github, None, &["refs/tags/*"])
+            .unwrap()
+            .is_empty()
     );
     assert_eq!(
         heads(scratch.path(), &f.github, None, &["refs/heads/main"]).unwrap()[0].1,
@@ -599,7 +586,7 @@ fn remote_policy_rejection_is_safe_and_preserves_successful_tag() {
     std::fs::remove_file(hook).unwrap();
     assert_eq!(
         publish_remote(&f.project, scratch.path(), &job, &f.github, None).unwrap(),
-        (true, true, false)
+        (true, false, false)
     );
 }
 
@@ -634,16 +621,10 @@ fn durable_worker_recovers_partial_refs_and_rechecks_held_jobs() {
             &[("refs/heads/main".into(), f.first.clone())],
         )
     };
-    tick_with(
-        &store,
-        &config,
-        |_| f.github.clone(),
-        imports,
-        |p, d, j| {
-            publish_remote(p, d, j, &f.github, None)?;
-            Err("lost push response".into())
-        },
-    )
+    tick_with(&store, &config, imports, |p, d, j| {
+        publish_remote(p, d, j, &f.github, None)?;
+        Err("lost push response".into())
+    })
     .unwrap();
     let status1 = status(&store, &f.project.tenant_id, &f.project.project_id).unwrap();
     assert_eq!(status1.publications[0].state, "retryable_failure");
@@ -655,14 +636,7 @@ fn durable_worker_recovers_partial_refs_and_rechecks_held_jobs() {
         &job.release_id,
     )
     .unwrap();
-    tick_with(
-        &store,
-        &config,
-        |_| f.github.clone(),
-        imports,
-        |_, _, _| Ok((false, true, true)),
-    )
-    .unwrap();
+    tick_with(&store, &config, imports, |_, _, _| Ok((false, true, true))).unwrap();
     assert_eq!(
         status(&store, &f.project.tenant_id, &f.project.project_id)
             .unwrap()
@@ -676,25 +650,17 @@ fn durable_worker_recovers_partial_refs_and_rechecks_held_jobs() {
         .unwrap();
     drop(store);
     let store = f.store();
-    tick_with(
-        &store,
-        &config,
-        |_| f.github.clone(),
-        imports,
-        |p, d, j| publish_remote(p, d, j, &f.github, None),
-    )
+    tick_with(&store, &config, imports, |p, d, j| {
+        publish_remote(p, d, j, &f.github, None)
+    })
     .unwrap();
     let ready = status(&store, &f.project.tenant_id, &f.project.project_id).unwrap();
     assert_eq!(ready.publications[0].state, "published");
-    assert!(ready.publications[0].tag_published);
+    assert!(!ready.publications[0].tag_published);
     assert!(ready.publications[0].branch_published);
-    tick_with(
-        &store,
-        &config,
-        |_| f.github.clone(),
-        imports,
-        |_, _, _| panic!("published jobs must not repeat"),
-    )
+    tick_with(&store, &config, imports, |_, _, _| {
+        panic!("published jobs must not repeat")
+    })
     .unwrap();
     assert!(
         retry(
@@ -719,7 +685,6 @@ fn durable_worker_recovers_partial_refs_and_rechecks_held_jobs() {
     tick_with(
         &store,
         &config,
-        |_| f.github.clone(),
         |_, _, _| panic!("active project claim must skip"),
         |_, _, _| panic!("active claim must skip"),
     )

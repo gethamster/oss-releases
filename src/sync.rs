@@ -704,30 +704,16 @@ fn publish_remote(
 ) -> Result<(bool, bool, bool)> {
     let g = p.github.as_ref().ok_or("missing GitHub config")?;
     let branch = format!("refs/heads/{}", g.base_branch);
-    let tag = format!("refs/tags/releases/{}", job.release_id);
     fetch(
         dir,
         &p.git_remote,
         &[&job.commit_sha],
         p.git_bearer_token_env.as_deref(),
     )?;
-    let refs = heads(dir, remote, github_token, &[&branch, &tag])?;
-    let tagged = refs.iter().find(|(r, _)| r == &tag).map(|(_, s)| s);
-    if tagged.is_some_and(|s| s != &job.commit_sha) {
-        return Ok((false, false, true));
-    }
-    let mut tag_done = tagged.is_some();
-    if !tag_done {
-        git(
-            dir,
-            &["push", remote, &format!("{}:{tag}", job.commit_sha)],
-            github_token,
-        )?;
-        tag_done = true;
-    }
+    let refs = heads(dir, remote, github_token, &[&branch])?;
     let head = refs.iter().find(|(r, _)| r == &branch).map(|(_, s)| s);
     if head.is_none() {
-        return Ok((false, tag_done, true));
+        return Ok((false, false, true));
     }
     if let Some(head) = head {
         fetch(dir, remote, &[head], github_token)?;
@@ -739,7 +725,7 @@ fn publish_remote(
             )
             .is_ok()
         {
-            return Ok((true, tag_done, false));
+            return Ok((true, false, false));
         }
         if git(
             dir,
@@ -748,7 +734,7 @@ fn publish_remote(
         )
         .is_err()
         {
-            return Ok((false, tag_done, true));
+            return Ok((false, false, true));
         }
     }
     git(
@@ -756,26 +742,13 @@ fn publish_remote(
         &["push", remote, &format!("{}:{branch}", job.commit_sha)],
         github_token,
     )?;
-    Ok((true, tag_done, false))
+    Ok((true, false, false))
 }
 pub fn tick(store: &Store, config: &Config) -> Result<()> {
-    tick_with(
-        store,
-        config,
-        |p| p.github.as_ref().unwrap().remote(),
-        import,
-        publish,
-    )
+    tick_with(store, config, import, publish)
 }
-fn tick_with<I, P, R>(
-    store: &Store,
-    config: &Config,
-    remote: R,
-    importer: I,
-    publisher: P,
-) -> Result<()>
+fn tick_with<I, P>(store: &Store, config: &Config, importer: I, publisher: P) -> Result<()>
 where
-    R: Fn(&ProjectConfig) -> String,
     I: Fn(&Store, &ProjectConfig, &Path) -> Result<()>,
     P: Fn(&ProjectConfig, &Path, &Publication) -> Result<(bool, bool, bool)>,
 {
@@ -807,7 +780,7 @@ where
                         b,
                         t,
                         if h {
-                            Some("GitHub ancestry or tag conflict")
+                            Some("GitHub ancestry conflict")
                         } else {
                             None
                         },
@@ -816,7 +789,7 @@ where
                         "held",
                         job.branch_published,
                         job.tag_published,
-                        Some("GitHub ancestry or tag conflict"),
+                        Some("GitHub ancestry conflict"),
                     ),
                     Err(_) => (
                         "retryable_failure",
@@ -827,20 +800,6 @@ where
                         ),
                     ),
                 };
-                let g = p.github.as_ref().unwrap();
-                let tag_ref = format!("refs/tags/releases/{}", job.release_id);
-                let tag = tag
-                    || heads(
-                        &dir,
-                        &remote(p),
-                        if remote(p).starts_with("https://github.com/") {
-                            Some(&g.credential_env)
-                        } else {
-                            None
-                        },
-                        &[&tag_ref],
-                    )
-                    .is_ok_and(|refs| refs.iter().any(|(_, sha)| sha == &job.commit_sha));
                 fence()?;
                 store.conn.execute_batch("BEGIN IMMEDIATE")?;
                 if let Err(e) = fence_connection(&store.conn) {
