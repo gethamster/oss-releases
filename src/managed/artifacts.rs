@@ -5,7 +5,19 @@ use std::{
     fs,
     io::{Read, Write},
     path::{Path, PathBuf},
+    time::{Duration, Instant},
 };
+
+/// Where `ArtifactStore::retain_timed` spent its time. `reused` means the
+/// verified bytes were already retained and nothing was written.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct RetainTimings {
+    pub reused: bool,
+    pub reading: Duration,
+    pub hashing: Duration,
+    pub writing: Duration,
+    pub syncing: Duration,
+}
 
 /// Service-owned durable spool, outside the build sandbox. Destinations retry
 /// from these verified bytes without running the build again.
@@ -56,10 +68,26 @@ impl ArtifactStore {
         artifact: &Artifact,
         input: impl Read,
     ) -> Result<PathBuf, Box<dyn Error>> {
+        self.retain_timed(tenant, project, artifact, input)
+            .map(|(path, _)| path)
+    }
+
+    /// `retain`, also reporting where the time went.
+    pub fn retain_timed(
+        &self,
+        tenant: &str,
+        project: &str,
+        artifact: &Artifact,
+        input: impl Read,
+    ) -> Result<(PathBuf, RetainTimings), Box<dyn Error>> {
         let path = self.location(tenant, project, artifact)?;
+        let mut timings = RetainTimings::default();
         if path.try_exists()? {
+            let started = Instant::now();
             self.verify(tenant, project, artifact)?;
-            return Ok(path);
+            timings.reused = true;
+            timings.hashing = started.elapsed();
+            return Ok((path, timings));
         }
         let directory = path.parent().ok_or("artifact directory missing")?;
         fs::create_dir_all(directory)?;
@@ -74,7 +102,9 @@ impl ArtifactStore {
         let mut size = 0;
         let mut buffer = [0; 65536];
         loop {
+            let started = Instant::now();
             let count = input.read(&mut buffer)?;
+            timings.reading += started.elapsed();
             if count == 0 {
                 break;
             }
@@ -82,12 +112,17 @@ impl ArtifactStore {
             if size > artifact.size {
                 return Err("artifact exceeds declared size".into());
             }
+            let started = Instant::now();
             hash.update(&buffer[..count]);
+            timings.hashing += started.elapsed();
+            let started = Instant::now();
             staged.write_all(&buffer[..count])?;
+            timings.writing += started.elapsed();
         }
         if size != artifact.size || hex::encode(hash.finalize()) != artifact.sha256 {
             return Err("artifact bytes do not match their identity".into());
         }
+        let started = Instant::now();
         staged.as_file().sync_all()?;
         match staged.persist_noclobber(&path) {
             Ok(_) => {
@@ -96,10 +131,12 @@ impl ArtifactStore {
             }
             Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
                 self.verify(tenant, project, artifact)?;
+                timings.reused = true;
             }
             Err(error) => return Err(error.error.into()),
         }
-        Ok(path)
+        timings.syncing = started.elapsed();
+        Ok((path, timings))
     }
 
     pub(super) fn prune_unrooted(

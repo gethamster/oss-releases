@@ -1006,8 +1006,22 @@ source bundles on the engine. Repository credentials remain in Releases.
 
 Dagger uploads outputs directly to object storage using object-specific signed
 PUT URLs. Releases verifies their sizes and SHA-256 digests before retaining
-them and accepting completion. Transient upload failures retry the same managed
-operation and reuse Dagger's completed build work. Capabilities expire with the
+them and accepting completion. `POST .../transfer/retain` reads the uploaded
+object back within 60 seconds, so it answers before an edge proxy cuts the
+waiting request (Cloudflare does at 100 seconds). A storage read that delivers
+no bytes for 15 seconds starts again; one still stalled when that time runs out
+returns 503. A retry whose artifact is already retained returns at once.
+Transient upload failures retry the same managed
+operation and reuse Dagger's completed build work.
+
+Releases writes one JSON line to its journal for each transfer request
+(`"event":"build_transfer"`): a request id, Cloudflare's `cf-ray` when present,
+the route, tenant, project, build, the artifact's name, size and digest, the
+milliseconds spent in each phase, and the outcome. Retain records `body`,
+`auth`, `reuse_check`, `fetch` (with attempts and stalls), `spool` and its
+reading, hashing, writing and syncing time, and `recheck`. A request the client
+abandons logs `"outcome":"interrupted"` with the phase it was in. Credentials
+and other request headers are never logged. Capabilities expire with the
 claim. Storage credentials remain in Releases. Publication and deployment
 actions obtain their input artifacts through signed GET URLs, preserving the
 existing artifact identities and action leases.
