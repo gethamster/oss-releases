@@ -7,17 +7,68 @@ use axum::{
     http::{HeaderMap, StatusCode},
     routing::post,
 };
-use futures_util::{StreamExt, stream};
 use hmac::{Hmac, Mac};
 use releases::{source::Provider, store::Store};
 use serde::Deserialize;
 use sha2::Sha256;
-use std::{collections::BTreeSet, sync::Arc};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    sync::{Arc, Mutex},
+};
 
 #[derive(Clone)]
 struct Webhook {
     api: Api,
     secret: Option<Arc<String>>,
+    wakes: Wakes,
+}
+
+/// Background reconciles started by notifications: one per project at a time.
+/// A wake for a project that is already reconciling asks for one more pass
+/// after it, so a change committed during a pass is never missed.
+#[derive(Clone, Default)]
+struct Wakes(Arc<Mutex<BTreeMap<Scope, bool>>>);
+
+impl Wakes {
+    /// Start a reconcile of `scope`, or ask the running one for another pass.
+    fn wake(&self, api: &Api, scope: Scope) {
+        {
+            let mut running = self.0.lock().unwrap_or_else(|poison| poison.into_inner());
+            if let Some(again) = running.get_mut(&scope) {
+                *again = true;
+                return;
+            }
+            running.insert(scope.clone(), false);
+        }
+        let (wakes, api) = (self.clone(), api.clone());
+        tokio::spawn(async move {
+            loop {
+                if observer::once(&api, &scope).await.is_err() {
+                    eprintln!(
+                        "managed source reconciliation failed for {}/{} after a source event; \
+                         the observer retries it",
+                        scope.tenant_id, scope.project_id
+                    );
+                }
+                let mut running = wakes.0.lock().unwrap_or_else(|poison| poison.into_inner());
+                match running.get_mut(&scope) {
+                    Some(again) if *again => *again = false,
+                    _ => {
+                        running.remove(&scope);
+                        return;
+                    }
+                }
+            }
+        });
+    }
+
+    #[cfg(test)]
+    fn idle(&self) -> bool {
+        self.0
+            .lock()
+            .unwrap_or_else(|poison| poison.into_inner())
+            .is_empty()
+    }
 }
 
 #[derive(Deserialize)]
@@ -36,12 +87,17 @@ struct Metadata {
 }
 
 pub(super) fn router(api: Api, secret: Option<String>) -> Router {
+    routes(api, secret, Wakes::default())
+}
+
+fn routes(api: Api, secret: Option<String>, wakes: Wakes) -> Router {
     Router::new()
         .route("/v1/source/events", post(receive))
         .layer(DefaultBodyLimit::max(2 * 1024 * 1024))
         .with_state(Webhook {
             api,
             secret: secret.map(Arc::new),
+            wakes,
         })
 }
 
@@ -73,7 +129,7 @@ async fn receive(
     State(webhook): State<Webhook>,
     headers: HeaderMap,
     body: Bytes,
-) -> Result<Json<serde_json::Value>, StatusCode> {
+) -> Result<(StatusCode, Json<serde_json::Value>), StatusCode> {
     let secret = webhook
         .secret
         .as_deref()
@@ -111,20 +167,20 @@ async fn receive(
     }
     drop(store);
     // Events select work only. Reconciliation reads current canonical refs and
-    // uses the existing admission and build-identity checks, including on retries.
+    // uses the existing admission and build-identity checks. It runs after the
+    // acknowledgement: Walgit's sink waits 10 seconds, and a repository with
+    // many projects takes longer than that to reconcile. A timed-out delivery
+    // is redelivered without end and later dropped from the bridge, so a slow
+    // reconcile must not hold the response. A failed pass is logged and the
+    // 30-second observer retries it.
     let count = scopes.len();
-    let results = stream::iter(scopes)
-        .map(|scope| {
-            let api = webhook.api.clone();
-            async move { observer::once(&api, &scope).await }
-        })
-        .buffer_unordered(4)
-        .collect::<Vec<_>>()
-        .await;
-    if results.iter().any(Result::is_err) {
-        return Err(StatusCode::BAD_GATEWAY);
+    for scope in scopes {
+        webhook.wakes.wake(&webhook.api, scope);
     }
-    Ok(Json(serde_json::json!({"reconciled_projects": count})))
+    Ok((
+        StatusCode::ACCEPTED,
+        Json(serde_json::json!({"scheduled_projects": count})),
+    ))
 }
 
 #[cfg(test)]
@@ -243,7 +299,17 @@ mod tests {
         let secret = "fixture-webhook-key".repeat(3);
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let endpoint = format!("http://{}/v1/source/events", listener.local_addr().unwrap());
-        let app = router(api, Some(secret.clone()));
+        let wakes = Wakes::default();
+        let app = routes(api, Some(secret.clone()), wakes.clone());
+        let settled = || async {
+            for _ in 0..500 {
+                if wakes.idle() {
+                    return;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            panic!("background reconcile did not finish");
+        };
         let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
         let body = serde_json::json!([{"action":"update", "ref_type":"branch",
             "ref_name":"refs/heads/main", "repo":"team/repo", "new":"untrusted-hint",
@@ -277,8 +343,9 @@ mod tests {
                 .send()
         });
         for response in futures_util::future::join_all(deliveries).await {
-            assert_eq!(response.unwrap().status(), StatusCode::OK);
+            assert_eq!(response.unwrap().status(), StatusCode::ACCEPTED);
         }
+        settled().await;
         let builds = store.recent_builds("tenant", "project", 10).unwrap();
         assert_eq!(builds.len(), 1);
         assert_eq!(builds[0].source.commit_sha, first);
@@ -293,10 +360,88 @@ mod tests {
             .send()
             .await
             .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
+        assert_eq!(response.status(), StatusCode::ACCEPTED);
+        settled().await;
         let builds = store.recent_builds("tenant", "project", 10).unwrap();
         assert_eq!(builds.len(), 2);
         assert_eq!(builds[0].source.commit_sha, latest);
+        server.abort();
+    }
+
+    /// Walgit's sink gives up after 10 seconds and redelivers the same range
+    /// until it is dropped. A source that does not answer must not hold the
+    /// acknowledgement.
+    #[tokio::test]
+    async fn slow_reconciles_do_not_hold_the_acknowledgement() {
+        let root = tempfile::tempdir().unwrap();
+        // Accepts connections into its backlog and never answers.
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let remote = format!("http://{}/team/repo.git", silent.local_addr().unwrap());
+        let api = Api {
+            database: root.path().join("releases.db"),
+            artifact_spool: None,
+            scopes: Arc::new(BTreeSet::from([Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            publication_scopes: Arc::default(),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("unused".into()),
+            preparation_token: None,
+        };
+        let store = Store::open(&api.database).unwrap();
+        let project = serde_json::from_value(serde_json::json!({
+            "source": {"provider":"our_git", "tenant_id":"tenant", "project_id":"project",
+                "repository_id":"repository", "remote":remote, "branch":"main",
+                "credential_env":null},
+            "mode":"build_only", "revision":1, "recipe":"release.json",
+            "platform":"linux/amd64", "required_checks":[]
+        }))
+        .unwrap();
+        store.configure_project(&project).unwrap();
+        let secret = "fixture-webhook-key".repeat(3);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let endpoint = format!("http://{}/v1/source/events", listener.local_addr().unwrap());
+        let wakes = Wakes::default();
+        let app = routes(api, Some(secret.clone()), wakes.clone());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let body = serde_json::json!([{"action":"update", "ref_type":"branch",
+            "ref_name":"refs/heads/main", "repo":"team/repo",
+            "_walgit":{"schema_version":1,"seq":"7"}}])
+        .to_string();
+        let mut mac = Hmac::<Sha256>::new_from_slice(secret.as_bytes()).unwrap();
+        mac.update(body.as_bytes());
+        let signature = format!("sha256={}", hex::encode(mac.finalize().into_bytes()));
+        let client = reqwest::Client::builder()
+            .timeout(std::time::Duration::from_secs(2))
+            .build()
+            .unwrap();
+        for _ in 0..2 {
+            let response = client
+                .post(&endpoint)
+                .header("x-walgit-signature", &signature)
+                .body(body.clone())
+                .send()
+                .await
+                .expect("the acknowledgement does not wait for the reconcile");
+            assert_eq!(response.status(), StatusCode::ACCEPTED);
+        }
+        assert!(
+            !wakes.idle(),
+            "the reconcile runs after the acknowledgement"
+        );
+        // Closing the silent source fails the pending read, which ends the pass.
+        drop(silent);
+        for _ in 0..1500 {
+            if wakes.idle() {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+        }
+        assert!(
+            wakes.idle(),
+            "the background reconcile ends once the source fails"
+        );
         server.abort();
     }
 }

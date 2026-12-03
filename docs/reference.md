@@ -215,9 +215,12 @@ at 2 MiB. Missing configuration returns 503 and invalid signatures return 401.
 Branch creation and updates reconcile only enrolled Our Git projects whose
 repository path and configured branch match. Source identities come from current
 canonical readback through the existing admission contract. Duplicate or delayed
-events reuse the existing build identity. A successful response acknowledges all
-matching reconciliations, while a failure returns 502 for bridge redelivery.
-The 30-second observer remains the recovery backstop for missed notifications.
+events reuse the existing build identity. A valid delivery returns 202 with
+`scheduled_projects` as soon as the matching projects are selected; their
+reconciles run afterwards, one at a time per project, and an event during a
+running reconcile asks for one more pass. Walgit's sink waits only 10 seconds,
+and a repository shared by many projects reconciles for longer than that. A
+failed reconcile is logged and the 30-second observer retries it.
 
 Managed releases are opt-in and independent of the promotion API below. A
 trusted operator can reconcile one project's selected release branch with:
