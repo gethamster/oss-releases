@@ -18,6 +18,7 @@ mod cache;
 mod credentials;
 mod github;
 mod store;
+pub use credentials::BrokerFailure;
 pub(crate) use store::schema;
 
 /// Maximum source archive and expanded tree size; transfers and extraction stream to disk.
