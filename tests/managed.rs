@@ -2015,3 +2015,287 @@ fn abandoning_leaves_finished_builds_alone_and_ends_queued_ones() {
             .is_none()
     );
 }
+
+fn enrolled(store: &Store, mode: &str, revision: u64) {
+    let project: releases::managed::Project = serde_json::from_value(serde_json::json!({
+        "source": {"provider":"our_git", "tenant_id":"tenant", "project_id":"project", "repository_id":"repo", "remote":"/unused", "branch":"main", "credential_env":null},
+        "mode":mode, "revision":revision, "recipe":"ci/dagger.json", "platform":"linux/amd64", "required_checks":["test"]
+    })).unwrap();
+    store.configure_project(&project).unwrap();
+}
+
+fn passed() -> Outcome {
+    Outcome::Succeeded {
+        checks: vec![releases::managed::Check {
+            name: "test".into(),
+            passed: true,
+            evidence_sha256: "d".repeat(64),
+        }],
+        artifacts: Vec::new(),
+    }
+}
+
+#[test]
+fn an_expired_build_the_settings_no_longer_accept_is_closed_out() {
+    use releases::managed::{CLOSED_BY_RELEASES, EXPIRED_SETTINGS_CHANGED, ExecutionCapacity};
+    let store = Store::open(":memory:").unwrap();
+    enrolled(&store, "build_only", 1);
+    let source_id = store.record_source(&source()).unwrap();
+    let stuck = store
+        .enqueue_build("tenant", "project", &source_id, configuration())
+        .unwrap();
+    let execution = ExecutionCapacity {
+        binding: "linux".into(),
+        capacity_key: "shared".into(),
+        concurrency: 1,
+    };
+    let claim = store
+        .claim_build_with_execution(
+            "tenant",
+            "project",
+            &stuck.id,
+            "w1",
+            10,
+            60,
+            Some(&execution),
+        )
+        .unwrap()
+        .unwrap();
+    // The settings move on while the worker runs, and the worker then dies.
+    enrolled(&store, "build_only", 2);
+    // One second before the lease ends the build is still the worker's.
+    assert!(
+        store
+            .close_unfinishable_builds("tenant", "project", 69)
+            .unwrap()
+            .is_empty()
+    );
+    // The lease ends at 70: no claim can take the build again, so it closes.
+    assert!(
+        store
+            .claim_build_with_execution(
+                "tenant",
+                "project",
+                &stuck.id,
+                "w2",
+                70,
+                60,
+                Some(&execution)
+            )
+            .unwrap()
+            .is_none()
+    );
+    let closed = store
+        .close_unfinishable_builds("tenant", "project", 70)
+        .unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(
+        (closed[0].id.as_str(), closed[0].code),
+        (stuck.id.as_str(), EXPIRED_SETTINGS_CHANGED)
+    );
+    let build = store
+        .find_build("tenant", "project", &stuck.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!((build.state, build.finished_at), (State::Failed, Some(70)));
+    let receipt = store
+        .build_result("tenant", "project", &stuck.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(receipt.worker, CLOSED_BY_RELEASES);
+    assert_eq!(
+        receipt.outcome,
+        Outcome::Failed {
+            code: EXPIRED_SETTINGS_CHANGED.into()
+        }
+    );
+    // The dead worker stays fenced and the build leaves the queue.
+    assert!(
+        !store
+            .renew_build("tenant", "project", &stuck.id, &claim.token, 71, 60)
+            .unwrap()
+    );
+    assert!(
+        store
+            .finish_build("tenant", "project", &stuck.id, &claim.token, 71, passed())
+            .is_err()
+    );
+    assert!(
+        store
+            .pending_builds("tenant", "project", 100)
+            .unwrap()
+            .is_empty()
+    );
+    // Repeating the pass changes nothing.
+    assert!(
+        store
+            .close_unfinishable_builds("tenant", "project", 200)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .build_result("tenant", "project", &stuck.id)
+            .unwrap()
+            .unwrap(),
+        receipt
+    );
+
+    // Its provider slot serves the new revision's build.
+    let mut config = configuration();
+    config.revision = 2;
+    let current = store
+        .enqueue_build("tenant", "project", &source_id, config)
+        .unwrap();
+    assert!(
+        store
+            .claim_build_with_execution(
+                "tenant",
+                "project",
+                &current.id,
+                "w2",
+                72,
+                60,
+                Some(&execution)
+            )
+            .unwrap()
+            .is_some()
+    );
+}
+
+#[test]
+fn a_live_build_is_never_closed_out_and_finishes_normally() {
+    let store = Store::open(":memory:").unwrap();
+    enrolled(&store, "build_only", 1);
+    let source_id = store.record_source(&source()).unwrap();
+    let running = store
+        .enqueue_build("tenant", "project", &source_id, configuration())
+        .unwrap();
+    let claim = store
+        .claim_build("tenant", "project", &running.id, "w1", 10, 60)
+        .unwrap()
+        .unwrap();
+    // Even settings that no longer accept the build leave a live lease alone.
+    enrolled(&store, "disabled", 2);
+    assert!(
+        store
+            .close_unfinishable_builds("tenant", "project", 50)
+            .unwrap()
+            .is_empty()
+    );
+    // A renewal keeps it live past the first expiry.
+    assert!(
+        store
+            .renew_build("tenant", "project", &running.id, &claim.token, 55, 60)
+            .unwrap()
+    );
+    assert!(
+        store
+            .close_unfinishable_builds("tenant", "project", 100)
+            .unwrap()
+            .is_empty()
+    );
+    let receipt = store
+        .finish_build(
+            "tenant",
+            "project",
+            &running.id,
+            &claim.token,
+            110,
+            passed(),
+        )
+        .unwrap();
+    assert_eq!(receipt.worker, "w1");
+    assert_eq!(receipt.outcome, passed());
+    assert!(
+        store
+            .close_unfinishable_builds("tenant", "project", 1000)
+            .unwrap()
+            .is_empty()
+    );
+    let build = store
+        .find_build("tenant", "project", &running.id)
+        .unwrap()
+        .unwrap();
+    assert_eq!(build.state, State::Succeeded);
+}
+
+#[test]
+fn after_a_restart_an_expired_build_still_accepted_is_claimed_again_not_closed() {
+    let store = Store::open(":memory:").unwrap();
+    enrolled(&store, "build_only", 1);
+    let source_id = store.record_source(&source()).unwrap();
+    let build = store
+        .enqueue_build("tenant", "project", &source_id, configuration())
+        .unwrap();
+    store
+        .claim_build("tenant", "project", &build.id, "before-restart", 10, 60)
+        .unwrap()
+        .unwrap();
+    // The controller restarted and its worker is gone; the settings did not change.
+    assert!(
+        store
+            .close_unfinishable_builds("tenant", "project", 500)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store.pending_builds("tenant", "project", 100).unwrap()[0].id,
+        build.id
+    );
+    let again = store
+        .claim_build("tenant", "project", &build.id, "after-restart", 500, 60)
+        .unwrap()
+        .unwrap();
+    store
+        .finish_build("tenant", "project", &build.id, &again.token, 510, passed())
+        .unwrap();
+    assert_eq!(
+        store
+            .find_build("tenant", "project", &build.id)
+            .unwrap()
+            .unwrap()
+            .state,
+        State::Succeeded
+    );
+}
+
+#[test]
+fn close_out_names_a_disabled_project_and_skips_a_project_with_no_record() {
+    use releases::managed::EXPIRED_PROJECT_DISABLED;
+    let store = Store::open(":memory:").unwrap();
+    let source_id = store.record_source(&source()).unwrap();
+    let build = store
+        .enqueue_build("tenant", "project", &source_id, configuration())
+        .unwrap();
+    store
+        .claim_build("tenant", "project", &build.id, "w1", 10, 60)
+        .unwrap()
+        .unwrap();
+    // Without a project record a claim still accepts the build.
+    assert!(
+        store
+            .close_unfinishable_builds("tenant", "project", 100)
+            .unwrap()
+            .is_empty()
+    );
+    enrolled(&store, "build_only", 1);
+    enrolled(&store, "disabled", 2);
+    let closed = store
+        .close_unfinishable_builds("tenant", "project", 100)
+        .unwrap();
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].code, EXPIRED_PROJECT_DISABLED);
+    // Other projects in the tenant are not touched by this project's pass.
+    assert!(
+        store
+            .close_unfinishable_builds("tenant", "other", 100)
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        store
+            .close_unfinishable_builds("tenant", "project", -1)
+            .is_err()
+    );
+}

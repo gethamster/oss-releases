@@ -311,7 +311,7 @@ impl Store {
         let Some(json) = json else {
             return Ok(Abandon::NotFound);
         };
-        let mut build: Build = serde_json::from_str(&json)?;
+        let build: Build = serde_json::from_str(&json)?;
         let prior: Option<String> = tx
             .query_row(
                 "SELECT record_json FROM managed_build_results WHERE build_id=?1",
@@ -329,35 +329,7 @@ impl Store {
         if !matches!(build.state, State::Queued | State::Running) {
             return Ok(Abandon::AlreadyFinished);
         }
-        build.state = State::Failed;
-        build.finished_at = Some(now);
-        let receipt = Receipt {
-            worker: "operator".into(),
-            completed_at: now,
-            outcome: abandoned(),
-            logs: Vec::new(),
-        };
-        tx.execute(
-            "INSERT INTO managed_build_results(build_id,token,record_json) VALUES(?1,?2,?3)",
-            params![
-                id,
-                uuid::Uuid::new_v4().to_string(),
-                serde_json::to_string(&receipt)?
-            ],
-        )?;
-        tx.execute(
-            "UPDATE managed_builds SET record_json=?2 WHERE id=?1",
-            params![id, serde_json::to_string(&build)?],
-        )?;
-        tx.execute("DELETE FROM managed_build_leases WHERE build_id=?1", [id])?;
-        crate::telemetry::managed::build_completed(
-            &tx,
-            &build,
-            &receipt.outcome,
-            None,
-            &Default::default(),
-            now,
-        );
+        let receipt = record_closure(&tx, build, "operator", ABANDONED, now)?;
         tx.commit()?;
         Ok(Abandon::Abandoned(receipt))
     }
@@ -375,4 +347,50 @@ impl Store {
         json.map(|json| serde_json::from_str(&json).map_err(Into::into))
             .transpose()
     }
+}
+
+/// Fail an unfinished build without a worker result, inside the caller's write
+/// transaction. A fresh token fences the old worker's late result, and its
+/// lease row goes, so the build holds no provider slot and leaves the queue.
+pub(super) fn record_closure(
+    tx: &Transaction<'_>,
+    mut build: Build,
+    worker: &str,
+    code: &str,
+    now: i64,
+) -> Result<Receipt, Box<dyn Error>> {
+    build.state = State::Failed;
+    build.finished_at = Some(now);
+    let receipt = Receipt {
+        worker: worker.into(),
+        completed_at: now,
+        outcome: Outcome::Failed { code: code.into() },
+        logs: Vec::new(),
+    };
+    receipt.outcome.validate(&build)?;
+    tx.execute(
+        "INSERT INTO managed_build_results(build_id,token,record_json) VALUES(?1,?2,?3)",
+        params![
+            build.id,
+            uuid::Uuid::new_v4().to_string(),
+            serde_json::to_string(&receipt)?
+        ],
+    )?;
+    tx.execute(
+        "UPDATE managed_builds SET record_json=?2 WHERE id=?1",
+        params![build.id, serde_json::to_string(&build)?],
+    )?;
+    tx.execute(
+        "DELETE FROM managed_build_leases WHERE build_id=?1",
+        [&build.id],
+    )?;
+    crate::telemetry::managed::build_completed(
+        tx,
+        &build,
+        &receipt.outcome,
+        None,
+        &Default::default(),
+        now,
+    );
+    Ok(receipt)
 }

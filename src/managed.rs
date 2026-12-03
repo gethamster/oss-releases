@@ -40,6 +40,11 @@ mod allocation;
 pub use allocation::{ExecutionAssignment, ExecutionCapacity};
 mod leases;
 pub use leases::Claim;
+mod expiry;
+pub use expiry::{
+    CLOSED_BY_RELEASES, ClosedBuild, EXPIRED_PREPARATION_RELEASED, EXPIRED_PROJECT_DISABLED,
+    EXPIRED_SETTINGS_CHANGED, EXPIRED_SOURCE_INPUT_WITHDRAWN,
+};
 mod results;
 pub use results::{ABANDONED, Abandon, Artifact, Check, Outcome, Receipt};
 mod artifacts;

@@ -36,6 +36,7 @@ pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> 
                 invalid.alert();
             }
         }
+        close_unfinishable(&store, &scope);
         let project = match store.managed_project(&scope.tenant_id, &scope.project_id) {
             Ok(Some(project)) => project,
             Ok(None) => return Ok(None),
@@ -56,6 +57,26 @@ pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> 
     })
     .await
     .map_err(|_| ())?
+}
+
+/// Fail running builds that can no longer finish, so they free their place in
+/// the queue and say why. A failure here never stops this project's reconcile.
+fn close_unfinishable(store: &Store, scope: &Scope) {
+    let (tenant, project) = (&scope.tenant_id, &scope.project_id);
+    match store.close_unfinishable_builds(tenant, project, chrono::Utc::now().timestamp()) {
+        Ok(closed) => {
+            for build in closed {
+                eprintln!(
+                    "managed build closed out: {tenant}/{project}/{}: {}",
+                    build.id, build.code
+                );
+            }
+        }
+        Err(error) => match error.downcast::<InvalidRecord>() {
+            Ok(invalid) => invalid.alert(),
+            Err(_) => eprintln!("managed build close-out failed for {tenant}/{project}"),
+        },
+    }
 }
 
 pub(super) async fn run(api: Api, mut stop: tokio::sync::watch::Receiver<bool>) {
