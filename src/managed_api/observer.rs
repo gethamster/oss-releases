@@ -7,16 +7,29 @@ use releases::{
 };
 use std::time::Duration;
 
-pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> {
+/// Why a reconcile pass failed, for the journal line that reports it. Errors
+/// here carry no upstream output (Git runs with its stderr discarded), and the
+/// text is bounded to one short line.
+fn reason(step: &str, error: &dyn std::error::Error) -> String {
+    let text: String = error
+        .to_string()
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .take(300)
+        .collect();
+    format!("{step}: {text}")
+}
+
+pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, String> {
     let path = api.database.clone();
     let api_spool = api.artifact_spool.clone();
     let scope = scope.clone();
     tokio::task::spawn_blocking(move || {
-        let store = Store::open(path).map_err(|_| ())?;
+        let store = Store::open(path).map_err(|e| reason("opening the store", e.as_ref()))?;
         if let Some(root) = &api_spool {
             let spool =
                 releases::managed::ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)
-                    .map_err(|_| ())?;
+                    .map_err(|e| reason("opening the artifact spool", e.as_ref()))?;
             let collected = (|| -> Result<(), Box<dyn std::error::Error>> {
                 store.prune_preparation_artifacts(
                     &scope.tenant_id,
@@ -32,7 +45,9 @@ pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> 
             // project record cannot be read it deletes nothing in its tenant,
             // and every other project still reconciles.
             if let Err(error) = collected {
-                let invalid = error.downcast::<InvalidRecord>().map_err(|_| ())?;
+                let invalid = error
+                    .downcast::<InvalidRecord>()
+                    .map_err(|e| reason("collecting artifacts", e.as_ref()))?;
                 invalid.alert();
             }
         }
@@ -41,10 +56,11 @@ pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> 
             Ok(Some(project)) => project,
             Ok(None) => return Ok(None),
             Err(error) => {
+                let text = reason("reading the project", error.as_ref());
                 if let Ok(invalid) = error.downcast::<InvalidRecord>() {
                     invalid.alert();
                 }
-                return Err(());
+                return Err(text);
             }
         };
         match project.reconcile(&store) {
@@ -52,11 +68,11 @@ pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, ()> 
             // A refused input is recorded as the project's hold and logged once
             // there. It is not a failed pass, and the next pass asks again.
             Err(error) if error.is::<releases::managed::Refused>() => Ok(None),
-            Err(_) => Err(()),
+            Err(error) => Err(reason("reconciling", error.as_ref())),
         }
     })
     .await
-    .map_err(|_| ())?
+    .map_err(|e| reason("running the pass", &e))?
 }
 
 /// Fail running builds that can no longer finish, so they free their place in
@@ -95,9 +111,9 @@ pub(super) async fn run(api: Api, mut stop: tokio::sync::watch::Receiver<bool>) 
             }
         };
         let batch = stream::iter(scopes.iter()).for_each_concurrent(4, |scope| async {
-            if once(&api, scope).await.is_err() {
+            if let Err(reason) = once(&api, scope).await {
                 eprintln!(
-                    "managed source reconciliation failed for {}/{}",
+                    "managed source reconciliation failed for {}/{}: {reason}",
                     scope.tenant_id, scope.project_id
                 );
             }
@@ -251,6 +267,39 @@ mod tests {
         git(&source, &["add", "."]);
         git(&source, &["commit", "--quiet", "-m", "more documentation"]);
         assert_eq!(once(&api, &scope).await.unwrap().unwrap().id, reverted.id);
+        // A recipe over the source path limit holds the project with the
+        // reason, instead of failing every pass without one.
+        let recipe = std::fs::read_to_string(source.join("release.json")).unwrap();
+        let too_many: Vec<String> = (0..33).map(|n| format!("input-{n}.txt")).collect();
+        std::fs::write(
+            source.join("release.json"),
+            recipe.replace(
+                r#"["component.txt"]"#,
+                &serde_json::to_string(&too_many).unwrap(),
+            ),
+        )
+        .unwrap();
+        git(&source, &["add", "."]);
+        git(
+            &source,
+            &["commit", "--quiet", "-m", "too many source paths"],
+        );
+        assert!(once(&api, &scope).await.unwrap().is_none());
+        let hold = store
+            .reconciliation_hold("tenant", "project")
+            .unwrap()
+            .unwrap();
+        assert!(hold.reason.contains("lists 33 entries"), "{}", hold.reason);
+        std::fs::write(source.join("release.json"), &recipe).unwrap();
+        git(&source, &["add", "."]);
+        git(&source, &["commit", "--quiet", "-m", "fewer source paths"]);
+        assert_eq!(once(&api, &scope).await.unwrap().unwrap().id, reverted.id);
+        assert!(
+            store
+                .reconciliation_hold("tenant", "project")
+                .unwrap()
+                .is_none()
+        );
         project.mode = Mode::Disabled;
         project.revision = 2;
         store.configure_project(&project).unwrap();

@@ -226,6 +226,19 @@ impl Project {
                 return Err(Box::new(super::Refused(reason)));
             }
         };
+        let source_paths = match recipe_source_paths(&recipe) {
+            Ok(paths) => paths,
+            Err(problem) => {
+                // The fingerprint refuses the same list. Hold with the reason
+                // instead of failing every pass without one.
+                let reason = format!(
+                    "The recipe `{}` cannot select its build inputs: {problem}.",
+                    self.recipe
+                );
+                store.hold_reconciliation(self, &snapshot.revision.commit_sha, &reason)?;
+                return Err(Box::new(super::Refused(reason)));
+            }
+        };
         let declared_source_inputs: BTreeSet<String> = declared.keys().cloned().collect();
         let mut source_inputs =
             self.resolved_source_inputs(store, &snapshot.revision, &declared_source_inputs)?;
@@ -250,11 +263,6 @@ impl Project {
                 return Err(error);
             }
         }
-        let source_paths: Vec<String> = recipe
-            .get("source_paths")
-            .map(|paths| serde_json::from_value(paths.clone()))
-            .transpose()?
-            .unwrap_or_default();
         let configuration = Configuration {
             preparation: None,
             mode: self.mode.clone(),
@@ -339,6 +347,20 @@ impl Project {
         transaction.commit()?;
         Ok(Some(build))
     }
+}
+
+/// The recipe's `source_paths`, checked as the fingerprint checks them. An
+/// absent or empty list means the build follows every commit.
+fn recipe_source_paths(recipe: &serde_json::Value) -> Result<Vec<String>, String> {
+    let Some(paths) = recipe.get("source_paths") else {
+        return Ok(Vec::new());
+    };
+    let paths: Vec<String> = serde_json::from_value(paths.clone())
+        .map_err(|_| "`source_paths` must be a list of strings".to_owned())?;
+    if !paths.is_empty() {
+        crate::source::check_source_paths(&paths)?;
+    }
+    Ok(paths)
 }
 
 impl Store {
