@@ -4,6 +4,7 @@ use axum::{
     Json,
     extract::{Path, State},
     http::{HeaderMap, StatusCode},
+    response::{IntoResponse, Response},
 };
 use releases::{
     managed::{Build, PreparationRequest, PreparationStatus},
@@ -26,13 +27,10 @@ fn store_failure(error: &(dyn std::error::Error + 'static)) -> StatusCode {
             rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
         )
     );
-    let message: String = error
-        .to_string()
-        .chars()
-        .filter(|c| !c.is_control())
-        .take(300)
-        .collect();
-    eprintln!("Releases preparation request was not stored: {message}");
+    eprintln!(
+        "Releases preparation request was not stored: {}",
+        bounded(error)
+    );
     if busy {
         StatusCode::SERVICE_UNAVAILABLE
     } else {
@@ -40,17 +38,71 @@ fn store_failure(error: &(dyn std::error::Error + 'static)) -> StatusCode {
     }
 }
 
+/// Bounded, single-line text of an error for a log line or a response body.
+/// Source errors are fixed reasons, broker statuses and request paths; none
+/// carries a credential or a URL query.
+fn bounded(error: &(dyn std::error::Error + 'static)) -> String {
+    error
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect()
+}
+
+/// A request that is not taken: a bare status, or a source that could not be
+/// verified now, which carries a JSON body naming why.
+pub(super) enum Refusal {
+    Status(StatusCode),
+    Source(serde_json::Value),
+}
+
+impl From<StatusCode> for Refusal {
+    fn from(status: StatusCode) -> Self {
+        Self::Status(status)
+    }
+}
+
+impl IntoResponse for Refusal {
+    fn into_response(self) -> Response {
+        match self {
+            Self::Status(status) => status.into_response(),
+            Self::Source(body) => (StatusCode::BAD_GATEWAY, Json(body)).into_response(),
+        }
+    }
+}
+
+/// The branch tip could not be read now. The reason is logged and returned,
+/// so an operator can tell an unrouted broker scope from a moved branch.
+fn source_failure(scope: &(String, String), error: &(dyn std::error::Error + 'static)) -> Refusal {
+    let reason = bounded(error);
+    eprintln!(
+        "Releases preparation for {}/{} could not verify its source: {reason}",
+        scope.0, scope.1
+    );
+    let broker_status = error
+        .downcast_ref::<releases::source::BrokerFailure>()
+        .and_then(|failure| failure.status);
+    Refusal::Source(serde_json::json!({
+        "error": "source_unverified",
+        "message": "The branch tip could not be verified now: the source or its credential broker was not reachable, or the branch has moved. The same request can be sent again later.",
+        "reason": reason,
+        "broker_status": broker_status,
+    }))
+}
+
 /// The status says whether the same request can be taken later.
 /// Never as sent: 400 (scope or credential binding), 413 (body too large) and
 /// 422 (unknown field, or a request that is not valid, decided before any
 /// source is read). Later: 502 (a source or its credential was not reachable,
-/// or the branch has moved), 503 (the store is busy) and 500 (the store failed).
+/// or the branch has moved, with a JSON body naming why), 503 (the store is
+/// busy) and 500 (the store failed).
 pub(super) async fn enqueue(
     State(api): State<Api>,
     headers: HeaderMap,
     Path(scope): Path<(String, String)>,
     Json(body): Json<serde_json::Value>,
-) -> Result<Json<Build>, StatusCode> {
+) -> Result<Json<Build>, Refusal> {
     api.authorize_preparation(&headers, &scope)?;
     let input: PreparationRequest =
         releases::managed::strict(body).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
@@ -66,20 +118,22 @@ pub(super) async fn enqueue(
             .values()
             .any(|s| s.source.credential_env.is_some() || s.source.credential_broker.is_none())
     {
-        return Err(StatusCode::BAD_REQUEST);
+        return Err(StatusCode::BAD_REQUEST.into());
     }
     tokio::task::spawn_blocking(move || {
         input
             .validate()
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
-        input.verify_source().map_err(|_| StatusCode::BAD_GATEWAY)?;
+        input
+            .verify_source()
+            .map_err(|error| source_failure(&scope, error.as_ref()))?;
         Store::open(api.database)
             .and_then(|store| store.enqueue_preparation(&input))
             .map(Json)
-            .map_err(|error| store_failure(error.as_ref()))
+            .map_err(|error| store_failure(error.as_ref()).into())
     })
     .await
-    .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+    .map_err(|_| Refusal::from(StatusCode::INTERNAL_SERVER_ERROR))?
 }
 
 pub(super) async fn current(
@@ -187,6 +241,29 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_broker_refusal_is_returned_with_its_status_and_reason() {
+        let failure = releases::source::BrokerFailure {
+            status: Some(404),
+            path: "/org-uuid/project-uuid/source-credential".into(),
+            reason: "source credential broker denied this source",
+        };
+        let scope = ("org-uuid".to_owned(), "project-uuid".to_owned());
+        let response = source_failure(&scope, &failure).into_response();
+        assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+        let bytes = axum::body::to_bytes(response.into_body(), 4096)
+            .await
+            .unwrap();
+        let body: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+        assert_eq!(body["error"], "source_unverified");
+        assert_eq!(body["broker_status"], 404);
+        assert_eq!(
+            body["reason"],
+            "source credential broker denied this source \
+             (HTTP 404 from /org-uuid/project-uuid/source-credential)"
+        );
+    }
+
+    #[tokio::test]
     async fn the_status_says_whether_the_same_request_can_be_taken_later() {
         let root = tempfile::tempdir().unwrap();
         let token = "p".repeat(40);
@@ -222,7 +299,18 @@ mod tests {
         let workspace = request(900);
         assert!(workspace.to_string().len() > 80 * 1024);
         assert_eq!(post(workspace).await, StatusCode::BAD_GATEWAY);
-        assert_eq!(post(request(1)).await, StatusCode::BAD_GATEWAY);
+        let refused = client
+            .post(&url)
+            .header("authorization", format!("Bearer {token}"))
+            .json(&request(1))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(refused.status(), StatusCode::BAD_GATEWAY);
+        let refused: serde_json::Value = refused.json().await.unwrap();
+        assert_eq!(refused["error"], "source_unverified");
+        assert!(!refused["reason"].as_str().unwrap().is_empty());
+        assert!(!refused.to_string().contains(&token));
 
         // Never taken as sent. The source is the same unreadable one, so each
         // of these was decided before any source was read.

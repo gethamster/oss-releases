@@ -517,7 +517,11 @@ later. It can never be taken as sent with 400 (the scope or the credential
 binding is wrong), 413 (the body is too large) or 422 (a field is unknown, or the
 request is not valid; this is decided before any source is read). It can be taken
 later with 502 (a source or its credential was not reachable, or the branch tip
-has moved), 503 (the store is busy) or 500 (the store failed).
+has moved), 503 (the store is busy) or 500 (the store failed). A 502 carries a
+JSON body `{error:"source_unverified",message,reason,broker_status}`: `reason`
+names the failure and, for a credential broker call, the broker's HTTP status and
+request path (never a query or credential); `broker_status` is that status or
+`null`. Releases logs the same reason with the tenant and project.
 
 `GET` on the same path returns current `{build,result,receipt_sha256}` entries.
 `DELETE` removes current bindings, optionally restricted by `repository_id` in
