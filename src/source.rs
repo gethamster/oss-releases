@@ -244,6 +244,41 @@ fn git(
     Ok(result.trim().to_owned())
 }
 
+/// The most entries a recipe's `source_paths` may list.
+pub const MAX_SOURCE_PATHS: usize = 32;
+
+/// Check a recipe's `source_paths` before they select a fingerprint. The error
+/// says which rule the list breaks, for the person who maintains the recipe.
+pub fn check_source_paths(paths: &[String]) -> Result<(), String> {
+    use std::path::Component;
+    if paths.is_empty() {
+        return Err("`source_paths` is empty; list at least one file or directory".into());
+    }
+    if paths.len() > MAX_SOURCE_PATHS {
+        return Err(format!(
+            "`source_paths` lists {} entries and at most {MAX_SOURCE_PATHS} are accepted; \
+             list a directory instead of several entries inside it",
+            paths.len()
+        ));
+    }
+    let literal = |path: &String| {
+        !path.is_empty()
+            && path.len() <= 1024
+            && !path.chars().any(char::is_control)
+            && !path.contains([':', '*', '?', '[', '\\'])
+            && Path::new(path)
+                .components()
+                .all(|part| matches!(part, Component::Normal(name) if name != ".git"))
+    };
+    if let Some(index) = paths.iter().position(|path| !literal(path)) {
+        return Err(format!(
+            "`source_paths` entry {} is not a relative literal file or directory path",
+            index + 1
+        ));
+    }
+    Ok(())
+}
+
 impl Source {
     /// Fingerprint exact Git trees and blobs selected by a component recipe.
     pub(crate) fn input_fingerprint(
@@ -252,21 +287,7 @@ impl Source {
         paths: &[String],
     ) -> Result<String, Box<dyn Error>> {
         use sha2::{Digest, Sha256};
-        use std::path::Component;
-        if paths.is_empty()
-            || paths.len() > 32
-            || paths.iter().any(|path| {
-                path.is_empty()
-                    || path.len() > 1024
-                    || path.chars().any(char::is_control)
-                    || path.contains([':', '*', '?', '[', '\\'])
-                    || !Path::new(path)
-                        .components()
-                        .all(|part| matches!(part, Component::Normal(name) if name != ".git"))
-            })
-        {
-            return Err("source paths must be bounded literal files or directories".into());
-        }
+        check_source_paths(paths)?;
         let mut args = vec!["ls-tree", "-z", "HEAD", "--"];
         args.extend(paths.iter().map(String::as_str));
         let entries = git(snapshot.path(), &args, self, false)?;

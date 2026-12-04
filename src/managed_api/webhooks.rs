@@ -43,10 +43,10 @@ impl Wakes {
         let (wakes, api) = (self.clone(), api.clone());
         tokio::spawn(async move {
             loop {
-                if observer::once(&api, &scope).await.is_err() {
+                if let Err(reason) = observer::once(&api, &scope).await {
                     eprintln!(
                         "managed source reconciliation failed for {}/{} after a source event; \
-                         the observer retries it",
+                         the observer retries it: {reason}",
                         scope.tenant_id, scope.project_id
                     );
                 }
