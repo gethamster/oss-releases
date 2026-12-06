@@ -15,6 +15,7 @@ use releases::{
 };
 use tokio::sync::Mutex;
 
+mod build_access;
 mod dagger_sdk_worker;
 mod managed_action_worker;
 mod managed_api;
@@ -84,6 +85,8 @@ enum Command {
         #[arg(long)]
         gate_fd: i32,
     },
+    /// Open an authenticated loopback tunnel to build-access for Hosted Dagger Builds.
+    BuildAccessForward(build_access::ForwardArgs),
     Promote {
         request: PathBuf,
     },
@@ -100,6 +103,9 @@ struct AppState {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
+    if let Command::BuildAccessForward(args) = cli.command {
+        return build_access::run(args).await;
+    }
     if matches!(cli.command, Command::DaggerSession) {
         let result = dagger_sdk_worker::run().await;
         if result
@@ -229,7 +235,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
     match cli.command {
-        Command::DaggerSession => unreachable!("SDK session exits before service configuration"),
+        Command::DaggerSession | Command::BuildAccessForward(_) => {
+            unreachable!("session/tunnel command exits before service configuration")
+        }
         Command::NativeExec { .. } => {
             unreachable!("native exec exits before service configuration")
         }

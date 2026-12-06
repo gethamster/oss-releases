@@ -151,17 +151,66 @@ fn compatible(candidate: &serde_json::Value, platform: &str) -> bool {
                 .is_some_and(|values| values.iter().any(|value| value.as_str() == Some(platform)))
         },
     );
-    let endpoint = if platform.starts_with("darwin/") {
-        "native"
-    } else {
-        "dagger"
+    if !platform_supported {
+        return false;
+    }
+    match candidate.get("transport").and_then(|value| value.as_str()) {
+        Some("build_access") => valid_build_access(candidate, platform),
+        None | Some("tailcat") => {
+            let endpoint = if platform.starts_with("darwin/") {
+                "native"
+            } else {
+                "dagger"
+            };
+            candidate
+                .get(endpoint)
+                .and_then(|value| value.get("port"))
+                .and_then(|port| port.as_u64())
+                .is_some_and(|port| (1..=65535).contains(&port))
+        }
+        Some(_) => false,
+    }
+}
+
+fn valid_build_access(candidate: &serde_json::Value, platform: &str) -> bool {
+    if !matches!(platform, "linux/amd64" | "linux/arm64") {
+        return false;
+    }
+    let Some(access) = candidate.get("build_access").and_then(|v| v.as_object()) else {
+        return false;
     };
-    platform_supported
-        && candidate
-            .get(endpoint)
-            .and_then(|value| value.get("port"))
+    let Some(raw_url) = access.get("url").and_then(|v| v.as_str()) else {
+        return false;
+    };
+    let Ok(url) = url::Url::parse(raw_url) else {
+        return false;
+    };
+    let allowed_origin = url.scheme() == "https"
+        || (url.scheme() == "http"
+            && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")));
+    if !allowed_origin
+        || url.host_str().is_none()
+        || !url.username().is_empty()
+        || url.password().is_some()
+        || !matches!(url.path(), "" | "/")
+        || url.query().is_some()
+        || url.fragment().is_some()
+    {
+        return false;
+    }
+    let audience_ok = access
+        .get("audience")
+        .and_then(|v| v.as_str())
+        .is_some_and(|aud| {
+            !aud.is_empty() && aud.len() <= 128 && !aud.chars().any(char::is_control)
+        });
+    let port_ok = candidate.get("dagger").is_none_or(|dagger| {
+        dagger
+            .get("port")
             .and_then(|port| port.as_u64())
             .is_some_and(|port| (1..=65535).contains(&port))
+    });
+    audience_ok && port_ok
 }
 
 fn broker_token<'a>(api: &'a Api, headers: &HeaderMap) -> &'a str {
@@ -220,5 +269,80 @@ mod tests {
             )
             .is_err()
         );
+    }
+
+    #[test]
+    fn build_access_candidate_validates_transport_and_platform() {
+        let connection = serde_json::json!({"connections":[
+            {
+                "binding": "hosted-dagger-builds:tenant-1:1",
+                "capacity_key": "hosted-dagger-builds:hash-1",
+                "concurrency": 4,
+                "platforms": ["linux/amd64"],
+                "transport": "build_access",
+                "build_access": {
+                    "url": "https://build-access.internal.tryhamster.io",
+                    "audience": "build-access",
+                    "tier": "standard"
+                },
+                "dagger": {"port": 1234}
+            },
+            {
+                "binding": "hosted-bad-scheme",
+                "platforms": ["linux/amd64"],
+                "transport": "build_access",
+                "build_access": {
+                    "url": "http://build-access.internal.tryhamster.io",
+                    "audience": "build-access"
+                }
+            },
+            {
+                "binding": "hosted-bad-path",
+                "platforms": ["linux/amd64"],
+                "transport": "build_access",
+                "build_access": {
+                    "url": "https://build-access.internal.tryhamster.io/v1",
+                    "audience": "build-access"
+                }
+            },
+            {
+                "binding": "hosted-darwin",
+                "platforms": ["darwin/arm64"],
+                "transport": "build_access",
+                "build_access": {
+                    "url": "https://build-access.internal.tryhamster.io",
+                    "audience": "build-access"
+                }
+            },
+            {
+                "binding": "unknown-transport",
+                "platforms": ["linux/amd64"],
+                "transport": "wireguard",
+                "dagger": {"port": 1234}
+            }
+        ]});
+
+        let mut headers = HeaderMap::new();
+        headers.insert(
+            "x-release-execution",
+            "hosted-dagger-builds:tenant-1:1".parse().unwrap(),
+        );
+        let capacity = selected_capacity(&headers, &connection, "linux/amd64")
+            .unwrap()
+            .unwrap();
+        assert_eq!(capacity.binding, "hosted-dagger-builds:tenant-1:1");
+        assert_eq!(capacity.capacity_key, "hosted-dagger-builds:hash-1");
+        assert_eq!(capacity.concurrency, 4);
+        assert!(selected_capacity(&headers, &connection, "linux/arm64").is_err());
+
+        for rejected in ["hosted-bad-scheme", "hosted-bad-path", "unknown-transport"] {
+            headers.insert("x-release-execution", rejected.parse().unwrap());
+            assert!(
+                selected_capacity(&headers, &connection, "linux/amd64").is_err(),
+                "{rejected}"
+            );
+        }
+        headers.insert("x-release-execution", "hosted-darwin".parse().unwrap());
+        assert!(selected_capacity(&headers, &connection, "darwin/arm64").is_err());
     }
 }
