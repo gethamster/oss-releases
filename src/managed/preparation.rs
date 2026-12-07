@@ -508,6 +508,8 @@ impl Store {
                 [id],
             )?;
             self.conn
+                .execute("DELETE FROM managed_check_results WHERE build_id=?1", [id])?;
+            self.conn
                 .execute("DELETE FROM managed_builds WHERE id=?1", [id])?;
         }
         Ok(ids.len())

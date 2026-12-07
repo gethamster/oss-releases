@@ -168,6 +168,46 @@ that exact build, keeping publication failures separate from build success.
 These responses do not include artifact bytes, repository credentials, or
 publication credentials.
 
+### Release check results
+
+A release check installs or runs a build for one deployment target and reports how
+it went. Its result is one record per build and deployment target, kept with the
+build and returned by `GET .../builds/{id}` as `build.check_results`, ordered by
+deployment target. A build that no check reported on has no `check_results` and
+reads as it did before. The record is level 1 of
+`contracts/v1/release-check-result.schema.json` in oss-system: `schema_version`,
+`tenant_id`, `project_id`, `build_id`, `deployment_target`, `status` (`running`,
+`passed`, `failed` or `held`), `step` (the failing or holding step, `null` while
+running or once passed), `runs`, `checker` and `updated_at`.
+
+The check sends one report when a run starts and one when it ends:
+`PUT /v1/managed/{tenant}/{project}/builds/{id}/check-results/{deployment_target}`
+with the scope's managed bearer and a body that is level 1 of
+`contracts/v1/release-check-report.schema.json`:
+
+```json
+{
+  "schema_version": 1,
+  "run_id": "release-check-2026-12-07T09:02:11Z",
+  "status": "failed",
+  "step": "native install: first start",
+  "checker": "release-check"
+}
+```
+
+`step` is required with `failed` and `held`, and absent or `null` with `running`
+and `passed`. `run_id` names the run. A report with the `run_id` the record
+already holds updates that run and counts once, so a report can be sent again
+after an uncertain answer. A report with another `run_id` is a rerun: it replaces
+the status and step and raises `runs`. A build has one record per deployment
+target, never a second verdict. The response is 200 with the record. A body that
+is not level 1 returns 400, a build the scope does not have returns 404, and
+neither changes a record. The preparation bearer cannot report.
+
+A check result is a fact about a build, like a controller observation. It does
+not change the build's state, its publication, or any hold. The Studio that owns
+the project reads it with the build.
+
 To publish successful builds automatically, supply
 `--publications /private/publication-targets.json` to `managed-serve`. The file
 is an array of `{ "tenant_id": "...", "project_id": "...", "destination": ... }`,

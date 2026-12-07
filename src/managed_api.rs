@@ -15,6 +15,7 @@ use serde::{Deserialize, Serialize};
 use std::{collections::BTreeSet, error::Error, net::SocketAddr, path::PathBuf, sync::Arc};
 mod actions;
 mod artifacts;
+mod check_results;
 mod claims;
 mod completion;
 mod execution;
@@ -194,6 +195,10 @@ fn router(api: Api) -> Router {
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/observations",
             axum::routing::post(observations::record),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/check-results/{target}",
+            axum::routing::put(check_results::record),
         )
         .route(
             "/v1/managed/{tenant}/{project}/preparations",
@@ -470,6 +475,15 @@ async fn build(
     let execution = store
         .execution_assignment("build", &id)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // A release check's results on this build, one per deployment target
+    // (`releases-check-results`). A build no check reported on reads as it did before.
+    let checks = store
+        .build_check_results(&tenant, &project, &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut build = serde_json::to_value(build).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if !checks.is_empty() {
+        build["check_results"] = serde_json::json!(checks);
+    }
     Ok(Json(
         serde_json::json!({"build":build,"result":result,"publications":publications,"actions":actions,"execution":execution}),
     ))
