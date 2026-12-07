@@ -234,6 +234,15 @@ impl Store {
                 ],
             )
         };
+        // A record made before runs were kept holds a run that no list names: list it before
+        // it can be replaced, so its late report is known as seen. Opening the database must
+        // not write, so this is done here and not in `schema`.
+        if let Some((run, _)) = &held {
+            tx.execute(
+                "INSERT OR IGNORE INTO managed_check_runs(build_id,deployment_target,run_id) VALUES(?1,?2,?3)",
+                params![build.id, target, run],
+            )?;
+        }
         match held {
             None => {
                 tx.execute(
@@ -319,7 +328,12 @@ mod tests {
 
     fn store_with_build() -> (tempfile::TempDir, Store, Build) {
         let root = tempfile::tempdir().unwrap();
-        let store = Store::open(root.path().join("releases.db")).unwrap();
+        let (store, build) = store_with_build_at(root.path());
+        (root, store, build)
+    }
+
+    fn store_with_build_at(root: &std::path::Path) -> (Store, Build) {
+        let store = Store::open(root.join("releases.db")).unwrap();
         let source_id = store
             .record_source(&MergedRevision {
                 schema_version: 1,
@@ -357,7 +371,7 @@ mod tests {
                 },
             )
             .unwrap();
-        (root, store, build)
+        (store, build)
     }
 
     fn report(run: &str, status: CheckStatus, step: Option<&str>) -> CheckReport {
@@ -533,6 +547,51 @@ mod tests {
         assert_eq!((third.status, third.runs), (CheckStatus::Held, 3));
         let corrected = send("run-3", CheckStatus::Failed, Some("host never came up"));
         assert_eq!((corrected.status, corrected.runs), (CheckStatus::Failed, 3));
+    }
+
+    /// A record written before Releases kept which runs it has seen holds a run that no list
+    /// names. The next report lists it, so its late report after a rerun changes nothing.
+    #[test]
+    fn a_run_recorded_before_runs_were_kept_is_known_as_seen() {
+        let root = tempfile::tempdir().unwrap();
+        let path = root.path().join("releases.db");
+        let (store, build) = store_with_build_at(root.path());
+        store
+            .record_check_result(
+                SCOPE,
+                &build,
+                TARGET,
+                &report("run-1", CheckStatus::Failed, Some("first start")),
+            )
+            .unwrap();
+        // As the earlier release left it: the record, and no list of runs.
+        store
+            .conn
+            .execute("DELETE FROM managed_check_runs", [])
+            .unwrap();
+        drop(store);
+        let store = Store::open(&path).unwrap();
+        let passed = store
+            .record_check_result(
+                SCOPE,
+                &build,
+                TARGET,
+                &report("run-2", CheckStatus::Passed, None),
+            )
+            .unwrap();
+        assert_eq!((passed.status, passed.runs), (CheckStatus::Passed, 2));
+        let late = store
+            .record_check_result(
+                SCOPE,
+                &build,
+                TARGET,
+                &report("run-1", CheckStatus::Failed, Some("first start")),
+            )
+            .unwrap();
+        assert_eq!(
+            late, passed,
+            "the earlier run is known, so its late report changes nothing"
+        );
     }
 
     #[test]
