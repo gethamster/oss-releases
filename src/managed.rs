@@ -66,6 +66,8 @@ mod publication;
 pub use publication::{FetchError, FetchReport, PublishedArtifact, S3Destination, S3Publisher};
 mod publication_store;
 pub use publication_store::{Publication, PublicationState};
+mod check_results;
+pub use check_results::{CheckReport, CheckResult, CheckStatus, valid_target};
 
 /// Parse a request body or operator file, rejecting every field its type does
 /// not know, at any depth. Project configuration, source identities and build
@@ -284,6 +286,7 @@ pub struct Build {
 pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     crate::telemetry::managed::schema(connection)?;
     declared_inputs::schema(connection)?;
+    check_results::schema(connection)?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS managed_preparations (
         tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, slot TEXT NOT NULL,
