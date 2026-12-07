@@ -354,6 +354,18 @@ default 1), supported `platforms`, and its configured execution endpoints.
 are unavailable. Controllers try compatible ready connections in order and
 send the chosen binding in `x-release-execution` on the existing claim request.
 
+### Thread holds
+
+`GET /v1/managed/{tenant}/{project}/holds` returns the holds in force on that scope,
+as the Studio that owns the project serves them: level 1 of oss-system's
+`contracts/v1/release-holds-read.schema.json` (`releases-release-holds`). Each hold
+names a `track`, `release` (a build) or `rollout` of the scope, who placed it from
+which thread, why, what ends it, and `expires_at`, a backstop. Releases keeps no
+holds itself and takes none from a request body: it reads them through the source
+broker and returns a read only when it is level 1 for exactly the requested scope
+(otherwise 502). A controller that fails to read keeps the holds of its last good
+read until each one's own expiry.
+
 Releases authorizes that binding against the current project connections and
 stored build platform. Build and action leases consume the same provider slots
 across projects. Aliases for one host use the lowest slot limit in the project
@@ -1058,3 +1070,7 @@ endpoint and its credentials inside the existing private Releases boundary.
 The feature must be enabled on application and dependency-preparation services
 before exposing project selection in Studio. Old installations omit the flag
 and preserve their configured local execution behavior.
+
+`RELEASES_THREAD_HOLDS=true` turns on the thread hold relay through the same
+broker, which must route the `holds` action to the owning Studio. Without it,
+`GET .../holds` answers 404 and controllers keep their earlier behaviour.
