@@ -6,10 +6,11 @@
 //! build's records as `check_results`. What a check sends is level 1 of
 //! `contracts/v1/release-check-report.schema.json` there. A later run on the same build and target updates that
 //! record and raises `runs`: a rerun, never a second verdict. A check names each run
-//! (`run_id`), so sending one run's result again, or its verdict after its `running`, counts
-//! once, and a report that arrives late, after its run's verdict or after a newer run Releases
-//! has heard from, changes nothing. Reports carry no order: a run first heard of after a newer
-//! one counts as a rerun, and of one run's two verdicts the last to arrive stands.
+//! (`run_id`), so sending one run's result again counts once. A late `running` does not replace
+//! its own run's verdict, and a report of a run the record has moved past changes nothing.
+//! Reports carry no order, so Releases knows only the runs it has heard from: a run first heard
+//! of after a newer one counts as a rerun and replaces it, and when one run sends two verdicts,
+//! the one that arrives last stands.
 //!
 //! A result is a fact about a build, like a controller observation: it changes nothing about
 //! the build's outcome, its publication or any hold. The Studio that owns the project reads it
@@ -185,10 +186,12 @@ impl Store {
     /// `runs` 1. A report of the run the record holds updates it in place. A report of a run
     /// not seen before is a rerun: it replaces the status and step and raises `runs`.
     ///
-    /// A late report never undoes a newer one. Reports can arrive again or out of order after
-    /// an uncertain answer, so a `running` report does not replace its own run's verdict, and
-    /// a report of a run the record has moved past changes nothing: the record, and `runs`,
-    /// stay as the newest run left them. Either way the answer is the record as it stands.
+    /// Reports can arrive again or out of order after an uncertain answer. A `running` report
+    /// does not replace its own run's verdict, and a report of a run the record has moved past
+    /// changes nothing: the record, and `runs`, stay as they are. Reports carry no order, so a
+    /// run first heard of after a newer one counts as a rerun and replaces it, and when one run
+    /// sends two verdicts, the one that arrives last stands. Either way the answer is the record
+    /// as it stands.
     pub fn record_check_result(
         &self,
         (tenant, project): (&str, &str),
