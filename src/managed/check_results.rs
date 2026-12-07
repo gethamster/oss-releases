@@ -7,7 +7,8 @@
 //! `contracts/v1/release-check-report.schema.json` there. A later run on the same build and target updates that
 //! record and raises `runs`: a rerun, never a second verdict. A check names each run
 //! (`run_id`), so sending one run's result again, or its verdict after its `running`, counts
-//! once.
+//! once, and a report that arrives late, after its run's verdict or after a newer run, changes
+//! nothing.
 //!
 //! A result is a fact about a build, like a controller observation: it changes nothing about
 //! the build's outcome, its publication or any hold. The Studio that owns the project reads it
@@ -31,6 +32,10 @@ pub(super) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
         status TEXT NOT NULL, step TEXT, runs INTEGER NOT NULL,
         checker TEXT NOT NULL, run_id TEXT NOT NULL, updated_at TEXT NOT NULL,
         PRIMARY KEY(build_id,deployment_target)
+    );
+    CREATE TABLE IF NOT EXISTS managed_check_runs (
+        build_id TEXT NOT NULL, deployment_target TEXT NOT NULL, run_id TEXT NOT NULL,
+        PRIMARY KEY(build_id,deployment_target,run_id)
     );",
     )?;
     Ok(())
@@ -83,7 +88,7 @@ pub struct CheckReport {
 }
 
 fn name(value: &str) -> bool {
-    !value.is_empty() && value.len() <= NAME_MAX && !value.chars().any(char::is_control)
+    !value.trim().is_empty() && value.len() <= NAME_MAX && !value.chars().any(char::is_control)
 }
 
 /// Whether `target` can name a deployment target in a route.
@@ -174,10 +179,15 @@ fn record(
 }
 
 impl Store {
-    /// Records a check's report on `build` of the scope it was read under, for `target`, and returns the build's one record for
-    /// that target. The first report makes the record with `runs` 1. A report of the run the
-    /// record already holds updates it in place; a report of another run is a rerun: it
-    /// replaces the status and step and raises `runs`.
+    /// Records a check's report on `build` of the scope it was read under, for `target`, and
+    /// returns the build's one record for that target. The first report makes the record with
+    /// `runs` 1. A report of the run the record holds updates it in place. A report of a run
+    /// not seen before is a rerun: it replaces the status and step and raises `runs`.
+    ///
+    /// A late report never undoes a newer one. Reports can arrive again or out of order after
+    /// an uncertain answer, so a `running` report does not replace its own run's verdict, and
+    /// a report of a run the record has moved past changes nothing: the record, and `runs`,
+    /// stay as the newest run left them. Either way the answer is the record as it stands.
     pub fn record_check_result(
         &self,
         (tenant, project): (&str, &str),
@@ -195,24 +205,69 @@ impl Store {
             .filter(|step| !step.is_empty());
         let now = chrono::Utc::now().to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
         let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let held: Option<(String, String)> = tx
+            .query_row(
+                "SELECT run_id,status FROM managed_check_results WHERE build_id=?1 AND deployment_target=?2",
+                params![build.id, target],
+                |row| Ok((row.get(0)?, row.get(1)?)),
+            )
+            .optional()?;
+        let seen: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM managed_check_runs WHERE build_id=?1 AND deployment_target=?2 AND run_id=?3)",
+            params![build.id, target, report.run_id],
+            |row| row.get(0),
+        )?;
+        let update = |runs: &str| {
+            tx.execute(
+                &format!(
+                    "UPDATE managed_check_results SET status=?3,step=?4,checker=?5,run_id=?6,updated_at=?7,runs={runs}
+                     WHERE build_id=?1 AND deployment_target=?2"
+                ),
+                params![
+                    build.id,
+                    target,
+                    report.status.as_str(),
+                    step,
+                    report.checker,
+                    report.run_id,
+                    now
+                ],
+            )
+        };
+        match held {
+            None => {
+                tx.execute(
+                    "INSERT INTO managed_check_results(build_id,deployment_target,tenant_id,project_id,status,step,runs,checker,run_id,updated_at)
+                     VALUES(?1,?2,?3,?4,?5,?6,1,?7,?8,?9)",
+                    params![
+                        build.id,
+                        target,
+                        tenant,
+                        project,
+                        report.status.as_str(),
+                        step,
+                        report.checker,
+                        report.run_id,
+                        now
+                    ],
+                )?;
+            }
+            // The run the record holds: its verdict stands against a late `running`.
+            Some((run, status)) if run == report.run_id => {
+                if report.status != CheckStatus::Running || status == "running" {
+                    update("runs")?;
+                }
+            }
+            // A run the record moved past: its late report changes nothing.
+            Some(_) if seen => {}
+            // A run not seen before: a rerun.
+            Some(_) => {
+                update("runs+1")?;
+            }
+        }
         tx.execute(
-            "INSERT INTO managed_check_results(build_id,deployment_target,tenant_id,project_id,status,step,runs,checker,run_id,updated_at)
-             VALUES(?1,?2,?3,?4,?5,?6,1,?7,?8,?9)
-             ON CONFLICT(build_id,deployment_target) DO UPDATE SET
-               runs=runs+(run_id<>excluded.run_id),
-               status=excluded.status,step=excluded.step,checker=excluded.checker,
-               run_id=excluded.run_id,updated_at=excluded.updated_at",
-            params![
-                build.id,
-                target,
-                tenant,
-                project,
-                report.status.as_str(),
-                step,
-                report.checker,
-                report.run_id,
-                now
-            ],
+            "INSERT OR IGNORE INTO managed_check_runs(build_id,deployment_target,run_id) VALUES(?1,?2,?3)",
+            params![build.id, target, report.run_id],
         )?;
         let stored = tx.query_row(
             &format!("SELECT {COLUMNS} FROM managed_check_results WHERE build_id=?1 AND deployment_target=?2"),
@@ -438,6 +493,48 @@ mod tests {
         );
     }
 
+    /// Edwin's two sequences: reports that arrive late, after an uncertain answer or out of
+    /// order, never undo a newer one.
+    #[test]
+    fn a_late_report_never_overwrites_a_newer_verdict_or_counts_as_a_run() {
+        let (_root, store, build) = store_with_build();
+        let send = |run: &str, status, step: Option<&str>| {
+            store
+                .record_check_result(SCOPE, &build, TARGET, &report(run, status, step))
+                .unwrap()
+        };
+        let step = Some("native install: first start");
+        send("run-1", CheckStatus::Running, None);
+        let failed = send("run-1", CheckStatus::Failed, step);
+        // The run's own `running`, delivered again after its verdict, does not reset it.
+        let late_running = send("run-1", CheckStatus::Running, None);
+        assert_eq!(late_running, failed, "the verdict stands");
+        // A rerun passes.
+        send("run-2", CheckStatus::Running, None);
+        let passed = send("run-2", CheckStatus::Passed, None);
+        assert_eq!((passed.status, passed.runs), (CheckStatus::Passed, 2));
+        // A delayed retry of the first run's failure arrives after it: nothing changes, and it
+        // is not a third run.
+        let late_failed = send("run-1", CheckStatus::Failed, step);
+        assert_eq!(late_failed, passed, "the newer run's verdict stands");
+        assert_eq!(late_failed.runs, 2);
+        let late_running = send("run-1", CheckStatus::Running, None);
+        assert_eq!(late_running, passed);
+        // The newer run's own `running`, late, does not reset its verdict either.
+        assert_eq!(send("run-2", CheckStatus::Running, None), passed);
+        assert_eq!(
+            store
+                .build_check_results("tenant", "project", &build.id)
+                .unwrap(),
+            std::slice::from_ref(&passed)
+        );
+        // A run not seen before is still a rerun, and a run can correct its own verdict.
+        let third = send("run-3", CheckStatus::Held, Some("waits for a host"));
+        assert_eq!((third.status, third.runs), (CheckStatus::Held, 3));
+        let corrected = send("run-3", CheckStatus::Failed, Some("host never came up"));
+        assert_eq!((corrected.status, corrected.runs), (CheckStatus::Failed, 3));
+    }
+
     #[test]
     fn the_record_is_level_one_of_the_contract_field_for_field() {
         let (_root, store, build) = store_with_build();
@@ -507,6 +604,12 @@ mod tests {
         assert!(!report("run-1", CheckStatus::Passed, Some("first start")).valid());
         assert!(!report("run-1", CheckStatus::Running, Some("first start")).valid());
         assert!(!report("", CheckStatus::Running, None).valid());
+        // A name of only spaces names nothing.
+        assert!(!report("   ", CheckStatus::Running, None).valid());
+        let mut blank = report("run-1", CheckStatus::Running, None);
+        blank.checker = " \t ".into();
+        assert!(!blank.valid());
+        assert!(!valid_target("   "));
         assert!(!report(&"r".repeat(129), CheckStatus::Running, None).valid());
         assert!(!report("run-1", CheckStatus::Failed, Some(&"s".repeat(481))).valid());
         let mut other_level = report("run-1", CheckStatus::Running, None);

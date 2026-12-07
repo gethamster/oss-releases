@@ -194,6 +194,33 @@ mod tests {
                 StatusCode::BAD_REQUEST
             );
         }
+        // A run_id of only spaces, or such a deployment target, names nothing.
+        assert_eq!(
+            report(
+                "tenant/project",
+                &build.id,
+                target,
+                Some(&operator),
+                body("   ", "running", None)
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
+        assert_eq!(
+            report(
+                "tenant/project",
+                &build.id,
+                "%20%20",
+                Some(&operator),
+                body("run-1", "running", None)
+            )
+            .await
+            .unwrap()
+            .status(),
+            StatusCode::BAD_REQUEST
+        );
         let unknown = json!({"schema_version": 1, "run_id": "run-1", "status": "running", "checker": "c", "verdict": "ok"});
         assert!(
             report(
@@ -280,6 +307,16 @@ mod tests {
             json!([passed]),
             "one record, never a second verdict"
         );
+        // A delayed retry of the first run's failure, and a late `running` of the second run,
+        // answer 200 with the record as it stands and change nothing.
+        for late in [failed.clone(), body("run-2", "running", None)] {
+            let answered = report("tenant/project", &build.id, target, Some(&operator), late)
+                .await
+                .unwrap();
+            assert_eq!(answered.status(), StatusCode::OK);
+            assert_eq!(answered.json::<serde_json::Value>().await.unwrap(), passed);
+        }
+        assert_eq!(detail().await["build"]["check_results"], json!([passed]));
         server.abort();
     }
 }
