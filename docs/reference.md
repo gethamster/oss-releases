@@ -354,6 +354,18 @@ default 1), supported `platforms`, and its configured execution endpoints.
 are unavailable. Controllers try compatible ready connections in order and
 send the chosen binding in `x-release-execution` on the existing claim request.
 
+Releases authorizes that binding against the current project connections and
+stored build platform. Build and action leases consume the same provider slots
+across projects. Aliases for one host use the lowest slot limit in the project
+connection list; operators keep that limit consistent across projects. A full
+provider returns a null claim so the controller can try
+the next one. Post-build actions use the executor platform, independently of
+the retained artifact platform. Repeating a live operation recovers its original
+assignment and token even after connection settings change. Expired work can
+move to another provider, and the old token remains fenced. Build and action
+details expose nonsecret `execution` identity and its `expires_at` lease time;
+the assignment remains visible after completion without changing build identity.
+
 ### Thread holds
 
 `GET /v1/managed/{tenant}/{project}/holds` returns the holds in force on that scope,
@@ -366,18 +378,6 @@ broker and returns a read only when it is level 1 for exactly the requested scop
 Any failure to read the owning Studio, including a broker without the `holds`
 route, answers 502, never 404. A controller that fails to read keeps the holds of its last good
 read until each one's own expiry.
-
-Releases authorizes that binding against the current project connections and
-stored build platform. Build and action leases consume the same provider slots
-across projects. Aliases for one host use the lowest slot limit in the project
-connection list; operators keep that limit consistent across projects. A full
-provider returns a null claim so the controller can try
-the next one. Post-build actions use the executor platform, independently of
-the retained artifact platform. Repeating a live operation recovers its original
-assignment and token even after connection settings change. Expired work can
-move to another provider, and the old token remains fenced. Build and action
-details expose nonsecret `execution` identity and its `expires_at` lease time;
-the assignment remains visible after completion without changing build identity.
 
 ### Managed worker handoff
 
