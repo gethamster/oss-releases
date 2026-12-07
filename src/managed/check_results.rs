@@ -36,11 +36,7 @@ pub(super) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     CREATE TABLE IF NOT EXISTS managed_check_runs (
         build_id TEXT NOT NULL, deployment_target TEXT NOT NULL, run_id TEXT NOT NULL,
         PRIMARY KEY(build_id,deployment_target,run_id)
-    );
-    -- A record made before runs were kept holds a run that is not listed yet: list it, so
-    -- that run is known as seen once a newer run replaces it.
-    INSERT OR IGNORE INTO managed_check_runs(build_id,deployment_target,run_id)
-      SELECT build_id,deployment_target,run_id FROM managed_check_results;",
+    );",
     )?;
     Ok(())
 }
@@ -238,6 +234,15 @@ impl Store {
                 ],
             )
         };
+        // A record made before runs were kept holds a run that no list names: list it before
+        // it can be replaced, so its late report is known as seen. Opening the database must
+        // not write, so this is done here and not in `schema`.
+        if let Some((run, _)) = &held {
+            tx.execute(
+                "INSERT OR IGNORE INTO managed_check_runs(build_id,deployment_target,run_id) VALUES(?1,?2,?3)",
+                params![build.id, target, run],
+            )?;
+        }
         match held {
             None => {
                 tx.execute(
@@ -545,7 +550,7 @@ mod tests {
     }
 
     /// A record written before Releases kept which runs it has seen holds a run that no list
-    /// names. Opening the database lists it, so its late report after a rerun changes nothing.
+    /// names. The next report lists it, so its late report after a rerun changes nothing.
     #[test]
     fn a_run_recorded_before_runs_were_kept_is_known_as_seen() {
         let root = tempfile::tempdir().unwrap();
