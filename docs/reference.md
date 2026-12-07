@@ -198,8 +198,12 @@ with the scope's managed bearer and a body that is level 1 of
 `step` is required with `failed` and `held`, and absent or `null` with `running`
 and `passed`. `run_id` names the run. A report with the `run_id` the record
 already holds updates that run and counts once, so a report can be sent again
-after an uncertain answer. A report with another `run_id` is a rerun: it replaces
-the status and step and raises `runs`. A build has one record per deployment
+after an uncertain answer. A report with a `run_id` not seen before on that build
+and target is a rerun: it replaces the status and step and raises `runs`. A late
+report never undoes a newer one: `running` does not replace its own run's verdict,
+and a report of a run the record has moved past changes nothing and does not raise
+`runs`. Each answers 200 with the record as it stands. A `run_id`, `checker` or
+deployment target of only spaces is refused. A build has one record per deployment
 target, never a second verdict. The response is 200 with the record. A body that
 is not level 1 returns 400, a build the scope does not have returns 404, and
 neither changes a record. The preparation bearer cannot report.
