@@ -16,13 +16,37 @@ pub(super) async fn read(
     headers: HeaderMap,
     Path((tenant, project)): Path<(String, String)>,
 ) -> Result<impl axum::response::IntoResponse, StatusCode> {
-    api.authorize_preparation(&headers, &(tenant.clone(), project.clone()))?;
-    if std::env::var("RELEASES_THREAD_HOLDS").as_deref() != Ok("true") {
+    let relay = Relay {
+        enabled: std::env::var("RELEASES_THREAD_HOLDS").as_deref() == Ok("true"),
+        broker: std::env::var("RELEASES_SOURCE_BROKER_URL").ok(),
+    };
+    relayed(&api, &headers, tenant, project, relay).await
+}
+
+/// The operator's settings for the relay: whether it is on, and the broker it reads through.
+struct Relay {
+    enabled: bool,
+    broker: Option<String>,
+}
+
+async fn relayed(
+    api: &Api,
+    headers: &HeaderMap,
+    tenant: String,
+    project: String,
+    relay: Relay,
+) -> Result<impl axum::response::IntoResponse + use<>, StatusCode> {
+    api.authorize_preparation(headers, &(tenant.clone(), project.clone()))?;
+    if !relay.enabled {
         return Err(StatusCode::NOT_FOUND);
     }
-    let token = execution::broker_token(&api, &headers).to_owned();
+    // Any failure to read the owning Studio is a bad gateway, never a 404 a controller could
+    // take for "relay off" and drop the holds of its last good read.
+    let broker = relay.broker.ok_or(StatusCode::BAD_GATEWAY)?;
+    let token = execution::broker_token(api, headers).to_owned();
     let value = tokio::task::spawn_blocking(move || {
-        let read = execution::broker_get(&tenant, &project, "holds", &token, LIMIT)?;
+        let read = execution::broker_get(&broker, &tenant, &project, "holds", &token, LIMIT)
+            .map_err(|_| StatusCode::BAD_GATEWAY)?;
         checked(read, &tenant, &project)
     })
     .await
@@ -116,32 +140,33 @@ mod tests {
             token: Arc::new("t".repeat(40)),
             preparation_token: None,
         };
-        let call = |token: &str, project: &str| {
+        let broker_url = format!("http://{address}");
+        let call = |token: &str, project: &str, enabled: bool, broker: Option<String>| {
             let mut headers = HeaderMap::new();
             headers.insert("authorization", format!("Bearer {token}").parse().unwrap());
-            super::read(
-                State(api.clone()),
-                headers,
-                Path(("tenant".into(), project.into())),
-            )
+            let api = api.clone();
+            let relay = Relay { enabled, broker };
+            let project = project.to_owned();
+            async move { relayed(&api, &headers, "tenant".into(), project, relay).await }
         };
-        // SAFETY: only this test sets these variables.
-        unsafe { std::env::set_var("RELEASES_SOURCE_BROKER_URL", format!("http://{address}")) };
-        unsafe { std::env::remove_var("RELEASES_THREAD_HOLDS") };
+        let on = Some(broker_url.clone());
+        let token = "t".repeat(40);
         assert_eq!(
-            call(&"t".repeat(40), "p").await.err(),
+            call(&token, "p", false, on.clone()).await.err(),
             Some(StatusCode::NOT_FOUND)
         );
-        unsafe { std::env::set_var("RELEASES_THREAD_HOLDS", "true") };
         assert_eq!(
-            call(&"x".repeat(40), "p").await.err(),
+            call(&"x".repeat(40), "p", true, on.clone()).await.err(),
             Some(StatusCode::UNAUTHORIZED)
         );
         assert_eq!(
-            call(&"t".repeat(40), "other").await.err(),
+            call(&token, "other", true, on.clone()).await.err(),
             Some(StatusCode::FORBIDDEN)
         );
-        let response = call(&"t".repeat(40), "p").await.unwrap().into_response();
+        let response = call(&token, "p", true, on.clone())
+            .await
+            .unwrap()
+            .into_response();
         assert_eq!(response.status(), StatusCode::OK);
         let body = axum::body::to_bytes(response.into_body(), LIMIT)
             .await
@@ -150,10 +175,19 @@ mod tests {
         assert_eq!(body["holds"][0]["target"]["track"], "general-release");
         assert_eq!(
             *seen.lock().unwrap(),
-            [format!("tenant/p Bearer {}", "t".repeat(40))],
+            [format!("tenant/p Bearer {token}")],
             "one broker read, with Releases' own credential"
         );
-        unsafe { std::env::remove_var("RELEASES_THREAD_HOLDS") };
+        // A broker without the holds route, or none at all, is a bad gateway, never "off".
+        let missing = Some(format!("http://{address}/missing"));
+        assert_eq!(
+            call(&token, "p", true, missing).await.err(),
+            Some(StatusCode::BAD_GATEWAY)
+        );
+        assert_eq!(
+            call(&token, "p", true, None).await.err(),
+            Some(StatusCode::BAD_GATEWAY)
+        );
     }
 
     #[test]

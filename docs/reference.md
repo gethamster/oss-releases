@@ -362,8 +362,9 @@ as the Studio that owns the project serves them: level 1 of oss-system's
 names a `track`, `release` (a build) or `rollout` of the scope, who placed it from
 which thread, why, what ends it, and `expires_at`, a backstop. Releases keeps no
 holds itself and takes none from a request body: it reads them through the source
-broker and returns a read only when it is level 1 for exactly the requested scope
-(otherwise 502). A controller that fails to read keeps the holds of its last good
+broker and returns a read only when it is level 1 for exactly the requested scope.
+Any failure to read the owning Studio, including a broker without the `holds`
+route, answers 502, never 404. A controller that fails to read keeps the holds of its last good
 read until each one's own expiry.
 
 Releases authorizes that binding against the current project connections and

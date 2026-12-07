@@ -10,21 +10,22 @@ pub(super) fn resolve(
     if std::env::var("RELEASES_BUILD_CONNECTIONS").as_deref() != Ok("true") {
         return Ok(serde_json::Value::Null);
     }
-    broker_get(tenant, project, "execution", token, 131_072)
+    let base =
+        std::env::var("RELEASES_SOURCE_BROKER_URL").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    broker_get(&base, tenant, project, "execution", token, 131_072)
 }
 
 /// One read of the owning Studio's managed-releases `action` for this scope, through the
-/// source broker with the given credential, as JSON of at most `limit` bytes.
+/// source broker at `base` with the given credential, as JSON of at most `limit` bytes.
 pub(super) fn broker_get(
+    base: &str,
     tenant: &str,
     project: &str,
     action: &str,
     token: &str,
     limit: usize,
 ) -> Result<serde_json::Value, StatusCode> {
-    let base =
-        std::env::var("RELEASES_SOURCE_BROKER_URL").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut url = url::Url::parse(&base).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let mut url = url::Url::parse(base).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if !(url.scheme() == "https"
         || url.scheme() == "http"
             && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
