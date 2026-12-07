@@ -18,6 +18,7 @@ mod artifacts;
 mod claims;
 mod completion;
 mod execution;
+mod holds;
 mod observations;
 mod observer;
 mod preparation;
@@ -242,6 +243,7 @@ fn router(api: Api) -> Router {
             "/v1/managed/{tenant}/{project}/execution",
             get(execution::connection),
         )
+        .route("/v1/managed/{tenant}/{project}/holds", get(holds::read))
         .route(
             "/v1/managed/{tenant}/{project}/capabilities",
             get(capabilities),

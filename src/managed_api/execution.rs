@@ -12,7 +12,20 @@ pub(super) fn resolve(
     }
     let base =
         std::env::var("RELEASES_SOURCE_BROKER_URL").map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
-    let mut url = url::Url::parse(&base).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    broker_get(&base, tenant, project, "execution", token, 131_072)
+}
+
+/// One read of the owning Studio's managed-releases `action` for this scope, through the
+/// source broker at `base` with the given credential, as JSON of at most `limit` bytes.
+pub(super) fn broker_get(
+    base: &str,
+    tenant: &str,
+    project: &str,
+    action: &str,
+    token: &str,
+    limit: usize,
+) -> Result<serde_json::Value, StatusCode> {
+    let mut url = url::Url::parse(base).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if !(url.scheme() == "https"
         || url.scheme() == "http"
             && matches!(url.host_str(), Some("127.0.0.1" | "localhost" | "[::1]")))
@@ -26,7 +39,7 @@ pub(super) fn resolve(
     url.path_segments_mut()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .pop_if_empty()
-        .extend([tenant, project, "execution"]);
+        .extend([tenant, project, action]);
     let response = reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
@@ -42,10 +55,10 @@ pub(super) fn resolve(
     }
     let mut bytes = Vec::new();
     response
-        .take(131_073)
+        .take(limit as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| StatusCode::BAD_GATEWAY)?;
-    if bytes.len() > 131_072 {
+    if bytes.len() > limit {
         return Err(StatusCode::BAD_GATEWAY);
     }
     serde_json::from_slice(&bytes).map_err(|_| StatusCode::BAD_GATEWAY)
@@ -213,7 +226,7 @@ fn valid_build_access(candidate: &serde_json::Value, platform: &str) -> bool {
     audience_ok && port_ok
 }
 
-fn broker_token<'a>(api: &'a Api, headers: &HeaderMap) -> &'a str {
+pub(super) fn broker_token<'a>(api: &'a Api, headers: &HeaderMap) -> &'a str {
     if api.is_preparation_service(headers) {
         api.preparation_token
             .as_deref()
