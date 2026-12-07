@@ -199,14 +199,17 @@ with the scope's managed bearer and a body that is level 1 of
 and `passed`. `run_id` names the run. A report with the `run_id` the record
 already holds updates that run and counts once, so a report can be sent again
 after an uncertain answer. A report with a `run_id` not seen before on that build
-and target is a rerun: it replaces the status and step and raises `runs`. A late
-report never undoes a newer one: `running` does not replace its own run's verdict,
-and a report of a run the record has moved past changes nothing and does not raise
-`runs`. Each answers 200 with the record as it stands. A `run_id`, `checker` or
+and target is a rerun: it replaces the status and step and raises `runs`. `running`
+does not replace its own run's verdict, and a report of a run the record has moved
+past changes nothing and does not raise `runs`. Reports carry no order, so Releases
+knows only the runs it has heard from: a run whose first report arrives after a
+newer run's counts as a rerun and replaces it, and when one run sends two verdicts,
+the one that arrives last stands. Each answers 200 with the record as it stands. A `run_id`, `checker` or
 deployment target of only spaces is refused. A build has one record per deployment
 target, never a second verdict. The response is 200 with the record. A body that
-is not level 1 returns 400, a build the scope does not have returns 404, and
-neither changes a record. The preparation bearer cannot report.
+breaks a level 1 rule returns 400, or 422 when a field or status is unknown, a
+required field is missing or a value has the wrong type. A build the scope does
+not have returns 404. None of these changes a record. The preparation bearer cannot report.
 
 A check result is a fact about a build, like a controller observation. It does
 not change the build's state, its publication, or any hold. The Studio that owns

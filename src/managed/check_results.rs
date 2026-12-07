@@ -7,8 +7,9 @@
 //! `contracts/v1/release-check-report.schema.json` there. A later run on the same build and target updates that
 //! record and raises `runs`: a rerun, never a second verdict. A check names each run
 //! (`run_id`), so sending one run's result again, or its verdict after its `running`, counts
-//! once, and a report that arrives late, after its run's verdict or after a newer run, changes
-//! nothing.
+//! once, and a report that arrives late, after its run's verdict or after a newer run Releases
+//! has heard from, changes nothing. Reports carry no order: a run first heard of after a newer
+//! one counts as a rerun, and of one run's two verdicts the last to arrive stands.
 //!
 //! A result is a fact about a build, like a controller observation: it changes nothing about
 //! the build's outcome, its publication or any hold. The Studio that owns the project reads it
