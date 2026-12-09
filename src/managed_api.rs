@@ -546,13 +546,16 @@ fn configuration_not_stored(
     scope: &(String, String),
     error: &(dyn std::error::Error + 'static),
 ) -> (StatusCode, String) {
-    let busy = matches!(
-        error.downcast_ref::<rusqlite::Error>(),
-        Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(
-            failure.code,
-            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+    // The busy error may be wrapped by a store helper, so look through its whole cause chain.
+    let busy = std::iter::successors(Some(error), |&error| error.source()).any(|error| {
+        matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(
+                failure.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
         )
-    );
+    });
     let reason: String = error
         .to_string()
         .chars()
@@ -1316,6 +1319,40 @@ mod tests {
             serde_json::from_str(&read.text().await.unwrap()).unwrap();
         assert_eq!(persisted, project);
         server.abort();
+    }
+
+    #[test]
+    fn a_busy_error_wrapped_by_another_error_is_still_busy() {
+        #[derive(Debug)]
+        struct Wrapped(rusqlite::Error);
+        impl std::fmt::Display for Wrapped {
+            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                write!(f, "storing the project: {}", self.0)
+            }
+        }
+        impl std::error::Error for Wrapped {
+            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+                Some(&self.0)
+            }
+        }
+        let locked = || {
+            rusqlite::Error::SqliteFailure(
+                rusqlite::ffi::Error::new(rusqlite::ffi::SQLITE_BUSY),
+                Some("database is locked".into()),
+            )
+        };
+        let scope = ("tenant".to_string(), "project".to_string());
+        let (direct, _) = configuration_not_stored(&scope, &locked());
+        let (wrapped, reason) = configuration_not_stored(&scope, &Wrapped(locked()));
+        assert_eq!(direct, StatusCode::SERVICE_UNAVAILABLE);
+        assert_eq!(wrapped, StatusCode::SERVICE_UNAVAILABLE);
+        assert!(reason.contains("storing the project"), "{reason}");
+        let refused: Box<dyn std::error::Error> =
+            "project configuration changed; use a newer revision".into();
+        assert_eq!(
+            configuration_not_stored(&scope, refused.as_ref()).0,
+            StatusCode::CONFLICT
+        );
     }
 
     #[tokio::test(flavor = "multi_thread")]
