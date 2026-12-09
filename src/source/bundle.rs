@@ -1,5 +1,5 @@
 //! Transfer Git objects while excluding repository configuration and credentials.
-use super::{MAX_SOURCE_BYTES, MergedRevision, Provider, Snapshot, Source, git};
+use super::{MAX_SOURCE_BYTES, MergedRevision, Provider, Snapshot, Source, git, spawn};
 use std::{
     error::Error,
     fs::File,
@@ -100,10 +100,12 @@ impl Snapshot {
             return Err("standalone source bundles require complete reachable history".into());
         }
         let mut output = tempfile::tempfile()?;
-        let mut command = Command::new("git");
+        // An absolute program keeps posix_spawn: no copy of this process (spawn.rs).
+        let path = std::env::var_os("PATH").unwrap_or_default();
+        let mut command = Command::new(spawn::executable("git", Some(&path)));
         command
             .env_clear()
-            .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+            .env("PATH", &path)
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_CONFIG_SYSTEM", "/dev/null")
             .args([
@@ -123,6 +125,7 @@ impl Snapshot {
             use std::os::unix::process::CommandExt;
             command.process_group(0);
         }
+        let _slot = spawn::git_slot();
         let mut child = command.spawn()?;
         let deadline = Instant::now() + Duration::from_secs(300);
         loop {

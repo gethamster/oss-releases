@@ -100,8 +100,32 @@ struct AppState {
     config: Config,
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
+/// glibc gives each thread its own malloc arena (up to eight per core) and keeps
+/// freed memory inside it. On 9 December 2026 the service held 3.2 GB in 105
+/// arenas of 64 MiB, one per thread, and every fork had to copy those page
+/// tables. A few shared arenas are plenty for this I/O-bound server. Set before
+/// the runtime starts its threads, so none of them creates an arena of its own.
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+const MALLOC_ARENAS: i32 = 4;
+
+fn limit_malloc_arenas() {
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    // SAFETY: mallopt only sets an allocator parameter; it is called before any
+    // other thread of this process exists.
+    unsafe {
+        libc::mallopt(libc::M_ARENA_MAX, MALLOC_ARENAS);
+    }
+}
+
+fn main() -> Result<(), Box<dyn std::error::Error>> {
+    limit_malloc_arenas();
+    tokio::runtime::Builder::new_multi_thread()
+        .enable_all()
+        .build()?
+        .block_on(run())
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
     if let Command::BuildAccessForward(args) = cli.command {
         return build_access::run(args).await;

@@ -17,6 +17,7 @@ mod bundle;
 mod cache;
 mod credentials;
 mod github;
+mod spawn;
 mod store;
 pub use credentials::BrokerFailure;
 pub(crate) use store::schema;
@@ -165,10 +166,12 @@ fn git(
     source: &Source,
     authenticate: bool,
 ) -> Result<String, Box<dyn Error>> {
-    let mut command = Command::new("git");
+    // An absolute program keeps posix_spawn: no copy of this process (spawn.rs).
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut command = Command::new(spawn::executable("git", Some(&path)));
     command
         .env_clear()
-        .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+        .env("PATH", &path)
         .args([
             "-c",
             "core.hooksPath=/dev/null",
@@ -207,6 +210,7 @@ fn git(
     }
     let mut output = tempfile::tempfile()?;
     command.stdout(Stdio::from(output.try_clone()?));
+    let _slot = spawn::git_slot();
     let mut child = command.spawn()?;
     // Restoring a large verified archive indexes its files on worker storage.
     // Keep remote requests short while allowing bounded local tree operations.
