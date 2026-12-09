@@ -537,15 +537,54 @@ async fn hold(
     ))
 }
 
+/// A configuration the store did not save. A newer stored revision or a project it
+/// refuses stays the caller's conflict (409), as before. A database another writer
+/// held past the busy timeout is not: 503 with the reason, so a caller can tell a
+/// busy service from a conflict and try again (9 Dec 2026: the Mac release check
+/// read a locked database as a conflict). Every refusal is logged with its reason.
+fn configuration_not_stored(
+    scope: &(String, String),
+    error: &(dyn std::error::Error + 'static),
+) -> (StatusCode, String) {
+    let busy = matches!(
+        error.downcast_ref::<rusqlite::Error>(),
+        Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(
+            failure.code,
+            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+        )
+    );
+    let reason: String = error
+        .to_string()
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    eprintln!(
+        "managed configuration of {}/{} was not stored ({}): {reason}",
+        scope.0,
+        scope.1,
+        if busy { "database busy" } else { "refused" }
+    );
+    if busy {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("the Releases database is busy; try the configuration again: {reason}"),
+        )
+    } else {
+        (StatusCode::CONFLICT, reason)
+    }
+}
+
 async fn configure(
     State(api): State<Api>,
     headers: HeaderMap,
     Path(scope): Path<(String, String)>,
     Json(body): Json<serde_json::Value>,
-) -> Result<StatusCode, StatusCode> {
-    api.authorize(&headers, &scope)?;
+) -> Result<StatusCode, (StatusCode, String)> {
+    let plain = |status: StatusCode| (status, String::new());
+    api.authorize(&headers, &scope).map_err(plain)?;
     let project: Project =
-        releases::managed::strict(body).map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        releases::managed::strict(body).map_err(|_| plain(StatusCode::UNPROCESSABLE_ENTITY))?;
     if matches!(
         project.mode,
         releases::managed::Mode::Publish | releases::managed::Mode::Deploy
@@ -555,15 +594,15 @@ async fn configure(
             project_id: scope.1.clone(),
         })
     {
-        return Err(StatusCode::CONFLICT);
+        return Err(plain(StatusCode::CONFLICT));
     }
     if project.source.tenant_id != scope.0 || project.source.project_id != scope.1 {
-        return Err(StatusCode::FORBIDDEN);
+        return Err(plain(StatusCode::FORBIDDEN));
     }
-    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let store = Store::open(&api.database).map_err(|_| plain(StatusCode::INTERNAL_SERVER_ERROR))?;
     store
         .configure_project(&project)
-        .map_err(|_| StatusCode::CONFLICT)?;
+        .map_err(|error| configuration_not_stored(&scope, error.as_ref()))?;
     Ok(StatusCode::NO_CONTENT)
 }
 
@@ -1276,6 +1315,64 @@ mod tests {
         let persisted: serde_json::Value =
             serde_json::from_str(&read.text().await.unwrap()).unwrap();
         assert_eq!(persisted, project);
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_database_is_503_with_its_reason_and_a_stale_revision_stays_409() {
+        let root = tempfile::tempdir().unwrap();
+        let api = Api {
+            publication_scopes: Arc::default(),
+            database: root.path().join("releases.db"),
+            artifact_spool: Some(root.path().join("artifacts")),
+            scopes: Arc::new(BTreeSet::from([Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("t".repeat(40)),
+            preparation_token: None,
+        };
+        Store::open(&api.database).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = format!(
+            "http://{}/v1/managed/tenant/project/configuration",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(axum::serve(listener, router(api.clone())).into_future());
+        let client = reqwest::Client::new();
+        let auth = format!("Bearer {}", api.token);
+        let project = |revision: u64| {
+            json!({"source":{
+                "provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo",
+                "remote":"/not-read-by-settings","branch":"main","credential_env":null
+            },"mode":"disabled","revision":revision,"recipe":"release.json","platform":"linux/amd64","required_checks":["test"]})
+        };
+        let put = |revision: u64| {
+            client
+                .put(&path)
+                .header("authorization", &auth)
+                .json(&project(revision))
+                .send()
+        };
+        assert_eq!(put(1).await.unwrap().status(), StatusCode::NO_CONTENT);
+        // Another writer holds the database past the store's busy timeout.
+        let holder = rusqlite::Connection::open(&api.database).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        let busy = put(2).await.unwrap();
+        assert_eq!(busy.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let reason = busy.text().await.unwrap();
+        assert!(
+            reason.starts_with("the Releases database is busy"),
+            "{reason}"
+        );
+        assert!(reason.contains("database is locked"), "{reason}");
+        holder.execute_batch("ROLLBACK").unwrap();
+        // Once it is free the same write is stored, and an older revision is still a conflict.
+        assert_eq!(put(2).await.unwrap().status(), StatusCode::NO_CONTENT);
+        let stale = put(1).await.unwrap();
+        assert_eq!(stale.status(), StatusCode::CONFLICT);
+        assert!(stale.text().await.unwrap().contains("use a newer revision"));
         server.abort();
     }
 
