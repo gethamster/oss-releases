@@ -20,13 +20,7 @@ pub(super) const MAX_REQUEST_BYTES: usize = 2 * releases::managed::MAX_PREPARATI
 /// the database, 500 for anything else. The text is bounded and comes from
 /// SQLite or record decoding, never from request headers.
 fn store_failure(error: &(dyn std::error::Error + 'static)) -> StatusCode {
-    let busy = matches!(
-        error.downcast_ref::<rusqlite::Error>(),
-        Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(
-            failure.code,
-            rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-        )
-    );
+    let busy = super::database_busy(error);
     eprintln!(
         "Releases preparation request was not stored: {}",
         bounded(error)

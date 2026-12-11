@@ -537,6 +537,20 @@ async fn hold(
     ))
 }
 
+/// True when SQLite refused because another writer held the database past the busy
+/// timeout. A store helper may wrap that error, so this looks through the whole cause chain.
+fn database_busy(error: &(dyn std::error::Error + 'static)) -> bool {
+    std::iter::successors(Some(error), |&error| error.source()).any(|error| {
+        matches!(
+            error.downcast_ref::<rusqlite::Error>(),
+            Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(
+                failure.code,
+                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
+            )
+        )
+    })
+}
+
 /// A configuration the store did not save. A newer stored revision or a project it
 /// refuses stays the caller's conflict (409), as before. A database another writer
 /// held past the busy timeout is not: 503 with the reason, so a caller can tell a
@@ -546,16 +560,7 @@ fn configuration_not_stored(
     scope: &(String, String),
     error: &(dyn std::error::Error + 'static),
 ) -> (StatusCode, String) {
-    // The busy error may be wrapped by a store helper, so look through its whole cause chain.
-    let busy = std::iter::successors(Some(error), |&error| error.source()).any(|error| {
-        matches!(
-            error.downcast_ref::<rusqlite::Error>(),
-            Some(rusqlite::Error::SqliteFailure(failure, _)) if matches!(
-                failure.code,
-                rusqlite::ErrorCode::DatabaseBusy | rusqlite::ErrorCode::DatabaseLocked
-            )
-        )
-    });
+    let busy = database_busy(error);
     let reason: String = error
         .to_string()
         .chars()

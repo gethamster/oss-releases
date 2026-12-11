@@ -145,7 +145,16 @@ pub(super) async fn renew(
             chrono::Utc::now().timestamp(),
             input.lease_seconds.into(),
         )
-        .map_err(|_| StatusCode::CONFLICT)?;
+        .map_err(|error| {
+            // The controller drops a lease on 409. A busy database is not a lost lease: answer
+            // 503 so the controller retries the renewal.
+            if database_busy(error.as_ref()) {
+                internal("actions.renew")(error);
+                StatusCode::SERVICE_UNAVAILABLE
+            } else {
+                StatusCode::CONFLICT
+            }
+        })?;
     Ok(StatusCode::NO_CONTENT)
 }
 pub(super) async fn secrets(
@@ -304,6 +313,52 @@ mod tests {
                 .unwrap();
             assert_eq!(response.status(), expected);
         }
+        server.abort();
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_busy_database_answers_renew_with_503_and_a_dead_lease_stays_409() {
+        let root = tempfile::tempdir().unwrap();
+        let api = Api {
+            preparation_token: None,
+            database: root.path().join("releases.db"),
+            artifact_spool: None,
+            scopes: Arc::new(BTreeSet::from([Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            publication_scopes: Arc::default(),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("isolated-action-http-fixture".into()),
+        };
+        Store::open(&api.database).unwrap();
+        let database = api.database.clone();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = tokio::spawn(async move {
+            axum::serve(listener, super::super::router(api))
+                .await
+                .unwrap()
+        });
+        let client = reqwest::Client::new();
+        let renew = || {
+            client
+                .post(format!(
+                    "http://{address}/v1/managed/tenant/project/actions/{}/renew",
+                    "a".repeat(64)
+                ))
+                .header("authorization", "Bearer isolated-action-http-fixture")
+                .json(&serde_json::json!({"token": "synthetic"}))
+                .send()
+        };
+        let holder = rusqlite::Connection::open(&database).unwrap();
+        holder.execute_batch("BEGIN IMMEDIATE").unwrap();
+        assert_eq!(
+            renew().await.unwrap().status(),
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+        holder.execute_batch("ROLLBACK").unwrap();
+        assert_eq!(renew().await.unwrap().status(), StatusCode::CONFLICT);
         server.abort();
     }
 }
