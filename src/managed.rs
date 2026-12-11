@@ -51,7 +51,9 @@ mod artifacts;
 pub use artifacts::{ArtifactStore, RetainTimings};
 mod reconcile;
 pub use reconcile::Project;
+mod configuration_events;
 mod projects;
+pub use configuration_events::Actor;
 #[cfg(test)]
 pub(crate) use projects::{all_projects, readable_projects};
 mod recipe;
@@ -287,6 +289,7 @@ pub(crate) fn schema(connection: &Connection) -> Result<(), Box<dyn Error>> {
     crate::telemetry::managed::schema(connection)?;
     declared_inputs::schema(connection)?;
     check_results::schema(connection)?;
+    connection.execute_batch(configuration_events::SCHEMA)?;
     connection.execute_batch(
         "CREATE TABLE IF NOT EXISTS managed_preparations (
         tenant_id TEXT NOT NULL, project_id TEXT NOT NULL, slot TEXT NOT NULL,

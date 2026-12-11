@@ -257,6 +257,10 @@ fn router(api: Api) -> Router {
             "/v1/managed/{tenant}/{project}/configuration",
             get(configuration).put(configure),
         )
+        .route(
+            "/v1/managed/{tenant}/{project}/configuration/events",
+            get(configuration_events),
+        )
         .route("/v1/managed/{tenant}/{project}/hold", get(hold))
         .route("/v1/managed/{tenant}/{project}/builds", get(builds))
         .route("/v1/managed/{tenant}/{project}/builds/{id}", get(build))
@@ -608,10 +612,41 @@ async fn configure(
         return Err(plain(StatusCode::FORBIDDEN));
     }
     let store = Store::open(&api.database).map_err(|_| plain(StatusCode::INTERNAL_SERVER_ERROR))?;
+    let name = headers
+        .get(ACTOR_HEADER)
+        .and_then(|value| value.to_str().ok());
     store
-        .configure_project(&project)
+        .configure_project_by(
+            &project,
+            &releases::managed::Actor::api_token(&api.token, name),
+        )
         .map_err(|error| configuration_not_stored(&scope, error.as_ref()))?;
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// A caller of the configuration API may name itself (an operator, a tool) in
+/// this header; the change is recorded with that name next to its token.
+pub(crate) const ACTOR_HEADER: &str = "x-releases-actor";
+
+#[derive(serde::Deserialize)]
+struct EventsQuery {
+    limit: Option<u32>,
+}
+
+/// The project's newest configuration changes (at most 100), newest first: who
+/// wrote each revision, when, and every changed field before and after.
+async fn configuration_events(
+    State(api): State<Api>,
+    headers: HeaderMap,
+    Path(scope): Path<(String, String)>,
+    axum::extract::Query(query): axum::extract::Query<EventsQuery>,
+) -> Result<Json<serde_json::Value>, StatusCode> {
+    api.authorize(&headers, &scope)?;
+    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let events = store
+        .configuration_events(&scope.0, &scope.1, query.limit.unwrap_or(20))
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(Json(serde_json::json!({ "events": events })))
 }
 
 /// A settings file of the service. Its error names the file: an install that asks
@@ -1358,6 +1393,126 @@ mod tests {
             configuration_not_stored(&scope, refused.as_ref()).0,
             StatusCode::CONFLICT
         );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn each_configuration_change_is_kept_with_its_actor_time_and_fields() {
+        let root = tempfile::tempdir().unwrap();
+        let api = Api {
+            publication_scopes: Arc::default(),
+            database: root.path().join("releases.db"),
+            artifact_spool: None,
+            scopes: Arc::new(BTreeSet::from([Scope {
+                tenant_id: "tenant".into(),
+                project_id: "project".into(),
+            }])),
+            enrollment_tenants: Arc::default(),
+            token: Arc::new("t".repeat(40)),
+            preparation_token: None,
+        };
+        Store::open(&api.database).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let path = format!(
+            "http://{}/v1/managed/tenant/project/configuration",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(axum::serve(listener, router(api.clone())).into_future());
+        let client = reqwest::Client::new();
+        let auth = format!("Bearer {}", api.token);
+        let project = |revision: u64, mode: &str| {
+            json!({"source":{
+                "provider":"our_git","tenant_id":"tenant","project_id":"project","repository_id":"repo",
+                "remote":"/not-read-by-settings","branch":"main","credential_env":null
+            },"mode":mode,"revision":revision,"recipe":"release.json","platform":"linux/amd64",
+              "required_checks":["test"],"publication":{"variables":{"TARGET":"r2"},
+              "secrets":{"PUBLISH_KEY":{"id":"7f0c3a52-5d1e-4c1b-9a43-2f1b8e0d6a10","revision":3}}}})
+        };
+        let put = |body: serde_json::Value, name: Option<&'static str>| {
+            let request = client.put(&path).header("authorization", &auth).json(&body);
+            match name {
+                Some(name) => request.header(ACTOR_HEADER, name),
+                None => request,
+            }
+            .send()
+        };
+        assert_eq!(
+            put(project(1, "publish"), None).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        // The same revision again is no change and is not recorded.
+        assert_eq!(
+            put(project(1, "publish"), None).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        let mut second = project(2, "build_only");
+        second["publication"]["secrets"]["PUBLISH_KEY"]["revision"] = json!(4);
+        assert_eq!(
+            put(second, Some("operator@host")).await.unwrap().status(),
+            StatusCode::NO_CONTENT
+        );
+        // A refused write is not a change.
+        assert_eq!(
+            put(project(1, "deploy"), None).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        let events: serde_json::Value = client
+            .get(format!("{path}/events"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        let events = events["events"].as_array().unwrap();
+        assert_eq!(events.len(), 2, "{events:?}");
+        let (newest, first) = (&events[0], &events[1]);
+        let token = releases::managed::Actor::api_token(&api.token, None);
+        let releases::managed::Actor::ApiToken { token, .. } = token else {
+            unreachable!()
+        };
+        assert_eq!(
+            newest["actor"],
+            json!({"kind":"api_token","token":token,"name":"operator@host"})
+        );
+        assert_eq!(newest["old_revision"], 1);
+        assert_eq!(newest["new_revision"], 2);
+        assert_eq!(newest["old_mode"], "publish");
+        assert_eq!(newest["configuration"]["mode"], "build_only");
+        assert_eq!(
+            newest["configuration"]["publication"]["secrets"]["PUBLISH_KEY"],
+            json!({"id":"7f0c3a52-5d1e-4c1b-9a43-2f1b8e0d6a10","revision":4})
+        );
+        assert_eq!(
+            newest["changes"],
+            json!([
+                {"path":"/mode","before":"publish","after":"build_only"},
+                {"path":"/publication/secrets/PUBLISH_KEY/revision","before":3,"after":4},
+                {"path":"/revision","before":1,"after":2},
+            ])
+        );
+        assert!(
+            chrono::DateTime::parse_from_rfc3339(newest["recorded_at"].as_str().unwrap()).is_ok()
+        );
+        assert_eq!(first["old_revision"], serde_json::Value::Null);
+        assert_eq!(first["new_revision"], 1);
+        assert_eq!(first["actor"]["name"], serde_json::Value::Null);
+        assert!(
+            !serde_json::to_string(&events)
+                .unwrap()
+                .contains(api.token.as_str())
+        );
+        // Another project's changes are not listed, and the list needs the token.
+        let other = client
+            .get(format!("{path}/events").replace("/project/", "/other/"))
+            .header("authorization", &auth)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(other.status(), StatusCode::FORBIDDEN);
+        let anonymous = client.get(format!("{path}/events")).send().await.unwrap();
+        assert_eq!(anonymous.status(), StatusCode::UNAUTHORIZED);
+        server.abort();
     }
 
     #[tokio::test(flavor = "multi_thread")]

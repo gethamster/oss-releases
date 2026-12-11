@@ -88,6 +88,7 @@ pub(crate) fn set_mode(
     let response = client
         .put(&url)
         .bearer_auth(token)
+        .header(crate::managed_api::ACTOR_HEADER, operator())
         .json(&configuration)
         .send()?;
     match response.status() {
@@ -104,6 +105,27 @@ pub(crate) fn set_mode(
         "from_mode": from,
         "revision": configuration["revision"],
     }))
+}
+
+/// Who runs this command, for the change record: the user (the one behind sudo)
+/// and the host.
+fn operator() -> String {
+    let user = ["SUDO_USER", "USER", "LOGNAME"]
+        .iter()
+        .find_map(|name| std::env::var(name).ok())
+        .unwrap_or_else(|| "unknown".into());
+    let host = std::fs::read_to_string("/etc/hostname")
+        .map(|host| host.trim().to_string())
+        .unwrap_or_default();
+    let who = if host.is_empty() {
+        user
+    } else {
+        format!("{user}@{host}")
+    };
+    format!("{who} (releases managed-project set-mode)")
+        .chars()
+        .filter(|c| !c.is_control())
+        .collect()
 }
 
 /// The configuration with `mode` at the next revision, and the mode it had.
