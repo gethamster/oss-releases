@@ -1,5 +1,5 @@
 //! Authorized project configuration is durable and rejects stale writers.
-use super::Project;
+use super::{Actor, Project};
 use crate::store::{InvalidRecord, Store, decode};
 use rusqlite::Connection;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params, types::Value};
@@ -8,7 +8,18 @@ use std::error::Error;
 impl Store {
     /// Retain trusted configuration. Changed settings require a higher revision;
     /// replaying the same revision must preserve every configured field.
+    /// The change, if any, is recorded as made by this process.
     pub fn configure_project(&self, project: &Project) -> Result<(), Box<dyn Error>> {
+        self.configure_project_by(project, &Actor::this_process())
+    }
+
+    /// [`Store::configure_project`] by ACTOR: a new revision is kept with who
+    /// wrote it, when, and what changed, in the same transaction.
+    pub fn configure_project_by(
+        &self,
+        project: &Project,
+        actor: &Actor,
+    ) -> Result<(), Box<dyn Error>> {
         project.source.validate()?;
 
         super::validate_source_inputs(&project.source.tenant_id, &project.source_inputs)?;
@@ -37,8 +48,9 @@ impl Store {
             "SELECT revision,record_json FROM managed_projects WHERE tenant_id=?1 AND project_id=?2",
             params![source.tenant_id, source.project_id], |row| Ok((row.get(0)?, row.get(1)?)),
         ).optional()?;
-        if let Some((stored_revision, stored)) = prior {
-            let same = matches!(&stored, Value::Text(stored) if *stored == json);
+        if let Some((stored_revision, stored)) = &prior {
+            let stored_revision = *stored_revision;
+            let same = matches!(stored, Value::Text(stored) if *stored == json);
             if stored_revision > revision || (stored_revision == revision && !same) {
                 return Err("project configuration changed; use a newer revision".into());
             }
@@ -46,6 +58,11 @@ impl Store {
                 return Ok(());
             }
         }
+        let prior = prior.map(|(revision, stored)| match stored {
+            Value::Text(text) => (revision, Some(text)),
+            _ => (revision, None),
+        });
+        super::configuration_events::record(&tx, project, &json, prior, actor)?;
         tx.execute(
             "INSERT INTO managed_projects(tenant_id,project_id,revision,record_json) VALUES(?1,?2,?3,?4)
             ON CONFLICT(tenant_id,project_id) DO UPDATE SET revision=excluded.revision,record_json=excluded.record_json",

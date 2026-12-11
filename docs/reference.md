@@ -142,6 +142,21 @@ It reads the configuration, writes it back with that mode at the next revision,
 and prints the previous and new mode. The API's validation applies, and a
 concurrent change returns 409; run it again to use the newest revision.
 
+Every stored change of a project's configuration (a new revision from the API,
+`set-mode`, or a command that writes the database such as `managed-claim`) is
+kept in `managed_configuration_events`, in the same transaction as the change,
+and logged as one `managed configuration of <tenant>/<project> changed by ...`
+line. A replayed revision or a refused write is not a change. Each event has the
+actor (`api_token` with the token's `sha256:` fingerprint, never the token, and
+the caller's optional `x-releases-actor` header, which `set-mode` fills with the
+operator and host; or `process` with the command and operating-system user),
+`recorded_at`, `old_revision` and `new_revision`, `old_mode`, the new `mode`,
+`publication` and `deployment` bindings and secret references (id and revision)
+under `configuration`, and `changes`: each changed field's JSON path with its
+value `before` and `after`. Fields named like credentials are redacted.
+`GET /v1/managed/{tenant}/{project}/configuration/events?limit=20` (at most
+100, same authorization) lists them newest first.
+
 The same authorization applies to `GET /v1/managed/{tenant}/{project}/builds`,
 which returns recent builds in reverse submission order. `limit` defaults to
 20 and must be between 1 and 100. Controllers use `?pending=true` to obtain the
