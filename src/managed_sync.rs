@@ -17,6 +17,7 @@ pub struct Sync {
     config: PathBuf,
     #[arg(long)]
     database: PathBuf,
+    /// Run one live synchronization cycle, including eligible GitHub pushes, then exit.
     #[arg(long)]
     once: bool,
 }
