@@ -47,16 +47,12 @@ impl ArtifactStore {
         if tenant.is_empty()
             || project.is_empty()
             || artifact.size > self.max_bytes
-            || artifact.sha256.len() != 64
-            || !artifact
-                .sha256
-                .bytes()
-                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
+            || !artifact.digest.valid()
         {
             return Err("invalid artifact identity or size".into());
         }
         let scope = hex::encode(Sha256::digest(serde_json::to_vec(&(tenant, project))?));
-        Ok(self.root.join(scope).join(&artifact.sha256))
+        Ok(self.root.join(scope).join(artifact.digest.hex()))
     }
 
     /// Atomically retain exact bytes. Existing content must verify before reuse;
@@ -98,7 +94,7 @@ impl ArtifactStore {
                 .checked_add(1)
                 .ok_or("artifact size overflow")?,
         );
-        let mut hash = Sha256::new();
+        let mut hash = artifact.digest.hasher();
         let mut size = 0;
         let mut buffer = [0; 65536];
         loop {
@@ -119,7 +115,7 @@ impl ArtifactStore {
             staged.write_all(&buffer[..count])?;
             timings.writing += started.elapsed();
         }
-        if size != artifact.size || hex::encode(hash.finalize()) != artifact.sha256 {
+        if size != artifact.size || hex::encode(hash.finish()) != artifact.digest.hex() {
             return Err("artifact bytes do not match their identity".into());
         }
         let started = Instant::now();
@@ -161,7 +157,7 @@ impl ArtifactStore {
             let entry = entry?;
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
-            if name.len() != 64
+            if !matches!(name.len(), 64 | 96)
                 || !name
                     .bytes()
                     .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -209,7 +205,7 @@ impl ArtifactStore {
             return Err("retained artifact size or file type changed".into());
         }
         let mut input = fs::File::open(&path)?;
-        let mut hash = Sha256::new();
+        let mut hash = artifact.digest.hasher();
         let mut buffer = [0; 65536];
         loop {
             let count = input.read(&mut buffer)?;
@@ -218,7 +214,7 @@ impl ArtifactStore {
             }
             hash.update(&buffer[..count]);
         }
-        if hex::encode(hash.finalize()) != artifact.sha256 {
+        if hex::encode(hash.finish()) != artifact.digest.hex() {
             return Err("retained artifact digest changed".into());
         }
         Ok(path)

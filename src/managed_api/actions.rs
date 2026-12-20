@@ -225,7 +225,7 @@ pub(super) async fn upload(
     .map_err(internal("actions.upload"))?;
     let artifact = Artifact {
         name: "action.log".into(),
-        sha256: digest,
+        digest: releases::managed::ContentDigest::Sha256(digest),
         size: body.len() as u64,
     };
     spool

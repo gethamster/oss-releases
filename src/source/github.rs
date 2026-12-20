@@ -156,6 +156,36 @@ fn read_merge(source: &Source, revision: &MergedRevision, api: &Url) -> Result<O
 impl Source {
     /// Check the owning source approval contract for an exact revision.
     pub fn permits_revision(&self, store: &Store, revision: &MergedRevision) -> Result<bool> {
+        self.check_scope(revision)?;
+        if matches!(self.provider, Provider::OurGit) {
+            revision.validate()?;
+            return match self.credential_broker {
+                Some(super::CredentialBroker::Studio) => {
+                    super::credentials::approved(self, revision, false)
+                }
+                None => Ok(true), // Independently configured hosts own their approval policy.
+            };
+        }
+        self.permits_github_revision_at(store, revision, &Url::parse("https://api.github.com/")?)
+    }
+
+    /// Registered machines require a matching accepted Source submission.
+    /// Ordinary merge evidence may include imports or outside pull requests.
+    pub fn permits_registered_runner(&self, revision: &MergedRevision) -> Result<bool> {
+        self.check_scope(revision)?;
+        revision.validate()?;
+        if !matches!(self.provider, Provider::OurGit)
+            || !matches!(
+                self.credential_broker,
+                Some(super::CredentialBroker::Studio)
+            )
+        {
+            return Ok(false);
+        }
+        super::credentials::approved(self, revision, true)
+    }
+
+    fn check_scope(&self, revision: &MergedRevision) -> Result<()> {
         if revision.tenant_id != self.tenant_id
             || revision.project_id != self.project_id
             || revision.repository_id != self.repository_id
@@ -163,16 +193,7 @@ impl Source {
         {
             return Err("merge evidence does not belong to this source".into());
         }
-        if matches!(self.provider, Provider::OurGit) {
-            revision.validate()?;
-            return match self.credential_broker {
-                Some(super::CredentialBroker::Studio) => {
-                    super::credentials::approved(self, revision)
-                }
-                None => Ok(true), // Independently configured hosts own their approval policy.
-            };
-        }
-        self.permits_github_revision_at(store, revision, &Url::parse("https://api.github.com/")?)
+        Ok(())
     }
 
     fn permits_github_revision_at(

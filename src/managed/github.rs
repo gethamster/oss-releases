@@ -206,7 +206,7 @@ impl GithubPublisher {
                 }
             })
             .collect();
-        let name = format!("{}-{suffix}", artifact.sha256);
+        let name = format!("{}-{suffix}", artifact.digest.hex());
         let mut existing = self
             .assets()
             .await?
@@ -246,10 +246,10 @@ impl GithubPublisher {
         if asset.id == 0
             || asset.state != "uploaded"
             || asset.size != artifact.size
-            || asset
-                .digest
-                .as_deref()
-                .is_some_and(|digest| digest != format!("sha256:{}", artifact.sha256))
+            || asset.digest.as_deref().is_some_and(|digest| {
+                matches!(artifact.digest, super::ContentDigest::Sha256(_))
+                    && digest != format!("sha256:{}", artifact.digest.hex())
+            })
         {
             return Err("GitHub asset conflicts with expected artifact".into());
         }
@@ -292,17 +292,19 @@ impl GithubPublisher {
             return Err("cannot download GitHub asset for verification".into());
         }
         let bytes = bounded(response, artifact.size).await?;
+        let mut hash = artifact.digest.hasher();
+        hash.update(&bytes);
         if bytes.len() as u64 != artifact.size
-            || hex::encode(Sha256::digest(&bytes)) != artifact.sha256
+            || hex::encode(hash.finish()) != artifact.digest.hex()
         {
             return Err("GitHub asset bytes differ from expected artifact".into());
         }
         Ok(PublishedArtifact {
             destination_id: self.id.clone(),
             key: format!("{}/{}", self.path(), asset.id),
-            sha256: artifact.sha256.clone(),
+            digest: artifact.digest.clone(),
             size: artifact.size,
-            etag: format!("sha256:{}", artifact.sha256),
+            etag: format!("{}:{}", artifact.digest.algorithm(), artifact.digest.hex()),
             version: Some(asset.id.to_string()),
         })
     }
@@ -396,7 +398,7 @@ mod tests {
         let artifact = Artifact {
             name: "dist/example.bin".into(),
             size: 3,
-            sha256: hex::encode(Sha256::digest(b"abc")),
+            digest: crate::managed::ContentDigest::Sha256(hex::encode(Sha256::digest(b"abc"))),
         };
         spool
             .retain("tenant", "project", &artifact, &b"abc"[..])
@@ -411,7 +413,7 @@ mod tests {
             .publish("tenant", "project", &artifact, &spool)
             .await
             .unwrap();
-        assert_eq!(result.sha256, artifact.sha256);
+        assert_eq!(result.digest.hex(), artifact.digest.hex());
         assert_eq!(result.version.as_deref(), Some("12"));
         assert_eq!(state.lock().unwrap().posts, 1);
         state.lock().unwrap().bytes = b"bad".to_vec();
@@ -477,7 +479,7 @@ mod tests {
                     checks: vec![super::super::Check {
                         name: "unit".into(),
                         passed: true,
-                        evidence_sha256: "d".repeat(64),
+                        evidence: crate::managed::ContentDigest::Sha256("d".repeat(64)),
                     }],
                     artifacts: vec![artifact.clone()],
                 },

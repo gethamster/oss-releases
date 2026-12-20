@@ -36,10 +36,25 @@ impl Store {
         if now < 0 {
             return Err("invalid claim observation time".into());
         }
+        Ok(self
+            .build_dispatch(tenant, project, id, token, now)?
+            .is_some())
+    }
+
+    /// Resolve the operation and expiry from the same live, scoped lease.
+    pub fn build_dispatch(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        now: i64,
+    ) -> Result<Option<(String, i64)>, Box<dyn Error>> {
         Ok(self.conn.query_row(
-            "SELECT EXISTS(SELECT 1 FROM managed_build_leases l JOIN managed_builds b ON b.id=l.build_id WHERE b.tenant_id=?1 AND b.project_id=?2 AND b.id=?3 AND l.token=?4 AND l.expires_at>?5)",
-            params![tenant,project,id,token,now],|row|row.get(0),
-        )?)
+            "SELECT l.worker,l.expires_at FROM managed_build_leases l JOIN managed_builds b ON b.id=l.build_id
+             WHERE b.tenant_id=?1 AND b.project_id=?2 AND b.id=?3 AND l.token=?4 AND l.expires_at>?5",
+            params![tenant,project,id,token,now], |row| Ok((row.get(0)?,row.get(1)?)),
+        ).optional()?)
     }
 
     /// Claim queued work or recover expired work atomically across dispatchers.
@@ -107,6 +122,17 @@ impl Store {
                 |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
             )
             .optional()?;
+        let registered = execution.is_some_and(|e| e.binding.starts_with("runner:"));
+        // Never downgrade a registered build to a local or tunnel dispatch.
+        // An expired operation cannot identify another signed job.
+        if assignment.as_ref().is_some_and(|a| a.registered_runner())
+            && (!registered
+                || prior
+                    .as_ref()
+                    .is_some_and(|(owner, _, end)| owner == worker && *end <= now))
+        {
+            return Ok(None);
+        }
         if let Some((owner, token, expires_at)) = prior
             && expires_at > now
         {
@@ -114,7 +140,9 @@ impl Store {
                 return Ok(None);
             }
             let assignment = if assignment.is_none() && execution.is_some() {
-                if !super::allocation::reserve(&tx, "build", id, execution, now)? {
+                // An old unbound token may have ordinary storage access.
+                // A registered job always starts with its own fresh lease.
+                if registered || !super::allocation::reserve(&tx, "build", id, execution, now)? {
                     return Ok(None);
                 }
                 execution.map(|selected| selected.assignment(expires_at))
@@ -172,12 +200,48 @@ impl Store {
         now: i64,
         seconds: i64,
     ) -> Result<bool, Box<dyn Error>> {
+        self.renew_dispatched_build(tenant, project, id, token, now, seconds, None)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn renew_dispatched_build(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        now: i64,
+        seconds: i64,
+        runner_binding: Option<&str>,
+    ) -> Result<bool, Box<dyn Error>> {
+        let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+        let assignment = self
+            .execution_assignment("build", id)?
+            .filter(|a| a.registered_runner());
+        if assignment.as_ref().map(|a| a.binding.as_str()) != runner_binding {
+            return Ok(false);
+        }
+        let now = if assignment.is_some() {
+            chrono::Utc::now().timestamp()
+        } else {
+            now
+        };
+        if assignment.is_some() {
+            let Some(build) = self.find_build(tenant, project, id)? else {
+                return Ok(false);
+            };
+            if !self.accepts_managed_build(&build)? {
+                return Ok(false);
+            }
+        }
         let expires_at = expiry(now, seconds)?;
-        Ok(self.conn.execute(
+        let renewed = tx.execute(
             "UPDATE managed_build_leases SET expires_at=MAX(expires_at,?1)
             WHERE build_id=?2 AND token=?3 AND expires_at>?4
             AND EXISTS(SELECT 1 FROM managed_builds WHERE id=?2 AND tenant_id=?5 AND project_id=?6)",
             params![expires_at,id,token,now,tenant,project],
-        )? == 1)
+        )? == 1;
+        tx.commit()?;
+        Ok(renewed)
     }
 }

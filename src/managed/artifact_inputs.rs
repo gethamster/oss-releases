@@ -56,7 +56,7 @@ pub(super) fn validate(inputs: &BTreeMap<String, ArtifactInput>) -> Result<(), B
                     .components()
                     .all(|p| matches!(p, Component::Normal(_)))
                 || !names.insert(&artifact.name)
-                || !digest(&artifact.sha256)
+                || !artifact.digest.valid()
                 || total > MAX_ARTIFACT_BYTES
             {
                 return Err("invalid, duplicate, or oversized retained artifact".into());
@@ -191,7 +191,7 @@ pub(super) fn stage(
             fs::create_dir_all(target.parent().ok_or("missing artifact parent")?)?;
             let mut incoming = fs::File::open(source)?;
             let mut outgoing = fs::File::create(target)?;
-            let mut hash = sha2::Sha256::new();
+            let mut hash = artifact.digest.hasher();
             let mut total = 0u64;
             let mut buffer = [0; 65_536];
             loop {
@@ -208,7 +208,7 @@ pub(super) fn stage(
                 hash.update(&buffer[..count]);
                 outgoing.write_all(&buffer[..count])?;
             }
-            if total != artifact.size || hex::encode(hash.finalize()) != artifact.sha256 {
+            if total != artifact.size || hex::encode(hash.finish()) != artifact.digest.hex() {
                 return Err("artifact input bytes differ from their frozen digest".into());
             }
         }

@@ -106,7 +106,11 @@ fn endpoint(source: &Source, base: &str, authorization: &str, action: &str) -> R
     Ok(url)
 }
 
-pub(super) fn approved(source: &Source, revision: &MergedRevision) -> Result<bool> {
+pub(super) fn approved(
+    source: &Source,
+    revision: &MergedRevision,
+    registered_runner: bool,
+) -> Result<bool> {
     let base = std::env::var("RELEASES_SOURCE_BROKER_URL")
         .map_err(|_| "source approval broker is not configured")?;
     let authorization = std::env::var("RELEASES_API_TOKEN")
@@ -114,11 +118,20 @@ pub(super) fn approved(source: &Source, revision: &MergedRevision) -> Result<boo
     let url = endpoint(source, &base, &authorization, "source-approval")?;
     let mut auth = header::HeaderValue::from_str(&format!("Bearer {authorization}"))?;
     auth.set_sensitive(true);
-    let response = Client::builder().timeout(Duration::from_secs(20))
-        .redirect(reqwest::redirect::Policy::none()).no_proxy().build()?
-        .post(url.clone()).header(header::AUTHORIZATION, auth)
-        .json(&json!({"repository_id":source.repository_id,"remote":source.remote,"branch":source.branch,"commit_sha":revision.commit_sha,"tree_sha":revision.tree_sha}))
-        .send().map_err(|_| BrokerFailure::boxed(&url, None, "source approval broker unavailable"))?;
+    let mut request = json!({"repository_id":source.repository_id,"remote":source.remote,"branch":source.branch,"commit_sha":revision.commit_sha,"tree_sha":revision.tree_sha});
+    if registered_runner {
+        request["registered_runner"] = json!(true);
+    }
+    let response = Client::builder()
+        .timeout(Duration::from_secs(20))
+        .redirect(reqwest::redirect::Policy::none())
+        .no_proxy()
+        .build()?
+        .post(url.clone())
+        .header(header::AUTHORIZATION, auth)
+        .json(&request)
+        .send()
+        .map_err(|_| BrokerFailure::boxed(&url, None, "source approval broker unavailable"))?;
     if response.status() != reqwest::StatusCode::OK {
         return Err(BrokerFailure::boxed(
             &url,

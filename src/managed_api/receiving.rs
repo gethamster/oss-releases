@@ -7,10 +7,9 @@ use axum::{
 };
 use futures_util::StreamExt;
 use releases::{
-    managed::{Artifact, ArtifactStore},
+    managed::{Artifact, ArtifactStore, ContentDigest},
     store::Store,
 };
-use sha2::{Digest, Sha256};
 use std::{
     io::{Seek, SeekFrom},
     time::Duration,
@@ -24,7 +23,10 @@ pub(super) async fn upload(
     body: Body,
 ) -> Result<StatusCode, StatusCode> {
     api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
-    let root = api.artifact_spool.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
+    let root = api
+        .artifact_spool
+        .clone()
+        .ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
     let token = headers
         .get("x-release-claim")
         .and_then(|h| h.to_str().ok())
@@ -39,15 +41,19 @@ pub(super) async fn upload(
     if size > releases::managed::MAX_ARTIFACT_BYTES {
         return Err(StatusCode::PAYLOAD_TOO_LARGE);
     }
-    if digest.len() != 64
-        || !digest
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
-    {
+    let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let registered = store
+        .execution_assignment("build", &id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .is_some_and(|a| a.registered_runner());
+    let digest = if registered {
+        ContentDigest::Sha384(digest)
+    } else {
+        ContentDigest::Sha256(digest)
+    };
+    if !digest.valid() {
         return Err(StatusCode::BAD_REQUEST);
     }
-    let database = api.database;
-    let store = Store::open(&database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     if !store
         .has_live_build_claim(
             &tenant,
@@ -68,7 +74,7 @@ pub(super) async fn upload(
     let receive = async {
         let mut stream = body.into_data_stream();
         let mut count = 0u64;
-        let mut hash = Sha256::new();
+        let mut hash = digest.hasher();
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| StatusCode::BAD_REQUEST)?;
             count = count
@@ -82,7 +88,7 @@ pub(super) async fn upload(
                 .await
                 .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         }
-        if count != size || hex::encode(hash.finalize()) != digest {
+        if count != size || hex::encode(hash.finish()) != digest.hex() {
             return Err(StatusCode::UNPROCESSABLE_ENTITY);
         }
         file.flush()
@@ -94,7 +100,7 @@ pub(super) async fn upload(
         .map_err(|_| StatusCode::REQUEST_TIMEOUT)??;
     let mut file = file.into_std().await;
     tokio::task::spawn_blocking(move || {
-        let store = Store::open(database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         if !store
             .has_live_build_claim(
                 &tenant,
@@ -107,11 +113,12 @@ pub(super) async fn upload(
         {
             return Err(StatusCode::CONFLICT);
         }
+        super::runner::revalidate(&api, &store, &headers, &tenant, &project, &id, Some(&token))?;
         file.seek(SeekFrom::Start(0))
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
         let artifact = Artifact {
-            name: digest.clone(),
-            sha256: digest,
+            name: digest.hex().to_owned(),
+            digest,
             size,
         };
         ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)

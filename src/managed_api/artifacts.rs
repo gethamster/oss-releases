@@ -32,7 +32,7 @@ pub(super) async fn download(
         let logs = store
             .build_action_logs(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        let artifact = match logs.into_iter().find(|log| log.sha256 == digest) {
+        let artifact = match logs.into_iter().find(|log| log.digest.hex() == digest) {
             Some(log) => log,
             None => build_record(&store, &tenant, &project, &id, &digest)?,
         };
@@ -50,8 +50,11 @@ pub(super) async fn download(
         .status(StatusCode::OK)
         .header("content-type", "application/octet-stream")
         .header("content-length", artifact.size.to_string())
-        .header("etag", format!("\"{}\"", artifact.sha256))
-        .header("x-content-sha256", artifact.sha256)
+        .header("etag", format!("\"{}\"", artifact.digest.hex()))
+        .header(
+            format!("x-content-{}", artifact.digest.algorithm()),
+            artifact.digest.hex(),
+        )
         .body(file_body(file))
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
 }
@@ -76,7 +79,11 @@ fn build_record(
 fn download_record(receipt: Receipt, digest: &str, retired: bool) -> Result<Artifact, StatusCode> {
     // Logs remain immutable evidence for either outcome; they never authorize
     // dependency restoration or publication of a failed build's outputs.
-    if let Some(log) = receipt.logs.into_iter().find(|log| log.sha256 == digest) {
+    if let Some(log) = receipt
+        .logs
+        .into_iter()
+        .find(|log| log.digest.hex() == digest)
+    {
         return Ok(log);
     }
     if retired {
@@ -87,7 +94,7 @@ fn download_record(receipt: Receipt, digest: &str, retired: bool) -> Result<Arti
     };
     artifacts
         .into_iter()
-        .find(|artifact| artifact.sha256 == digest)
+        .find(|artifact| artifact.digest.hex() == digest)
         .ok_or(StatusCode::NOT_FOUND)
 }
 
@@ -114,7 +121,7 @@ mod tests {
     fn failed_and_retired_jobs_expose_only_their_verified_logs() {
         let log = Artifact {
             name: "logs/build.log".into(),
-            sha256: "a".repeat(64),
+            digest: releases::managed::ContentDigest::Sha256("a".repeat(64)),
             size: 3,
         };
         let receipt = Receipt {
@@ -126,11 +133,11 @@ mod tests {
             logs: vec![log.clone()],
         };
         assert_eq!(
-            download_record(receipt.clone(), &log.sha256, false).unwrap(),
+            download_record(receipt.clone(), log.digest.hex(), false).unwrap(),
             log
         );
         assert_eq!(
-            download_record(receipt.clone(), &log.sha256, true).unwrap(),
+            download_record(receipt.clone(), log.digest.hex(), true).unwrap(),
             log
         );
         assert_eq!(
@@ -146,6 +153,9 @@ mod tests {
             },
             logs: vec![log.clone()],
         };
-        assert_eq!(download_record(success, &log.sha256, false).unwrap(), log);
+        assert_eq!(
+            download_record(success, log.digest.hex(), false).unwrap(),
+            log
+        );
     }
 }

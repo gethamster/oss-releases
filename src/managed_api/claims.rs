@@ -60,11 +60,25 @@ pub(super) async fn claim(
             && (claim.execution.is_some()
                 || super::execution::matches_assignment(&headers, claim.execution.as_ref()))
         {
-            return if super::execution::matches_assignment(&headers, claim.execution.as_ref()) {
-                Ok(Some(claim))
-            } else {
-                Err(StatusCode::CONFLICT)
-            };
+            if !super::execution::matches_assignment(&headers, claim.execution.as_ref()) {
+                return Err(StatusCode::CONFLICT);
+            }
+            if claim
+                .execution
+                .as_ref()
+                .is_some_and(|a| a.registered_runner())
+            {
+                super::runner::revalidate(
+                    &api,
+                    &store,
+                    &headers,
+                    &tenant,
+                    &project,
+                    &id,
+                    Some(&claim.token),
+                )?;
+            }
+            return Ok(Some(claim));
         }
         // A pre-allocation lease has no provider identity. Authorize and
         // reserve its selected provider below without rotating its token.
@@ -74,13 +88,22 @@ pub(super) async fn claim(
         else {
             return Ok(None);
         };
-        let execution = super::execution::authorize_claim(
+        if headers
+            .get("x-release-execution")
+            .is_some_and(|v| v.as_bytes().starts_with(b"runner:"))
+        {
+            super::runner::authorize_sources(&api, &store, &build)?;
+        }
+        let execution = match super::execution::authorize_claim(
             &api,
             &headers,
             &tenant,
             &project,
             &build.configuration.platform,
-        )?;
+        ) {
+            Err(StatusCode::TOO_MANY_REQUESTS) => return Ok(None),
+            result => result?,
+        };
         store
             .claim_build_with_execution(
                 &tenant,
@@ -116,15 +139,25 @@ pub(super) async fn renew(
         .map_err(|_| StatusCode::BAD_REQUEST)?
         .to_string();
     let renewed = tokio::task::spawn_blocking(move || {
-        let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let job = super::runner::revalidate(
+            &api,
+            &store,
+            &headers,
+            &tenant,
+            &project,
+            &id,
+            Some(&token),
+        )?;
         store
-            .renew_build(
+            .renew_dispatched_build(
                 &tenant,
                 &project,
                 &id,
                 &token,
                 chrono::Utc::now().timestamp(),
                 i64::from(input.lease_seconds),
+                job.as_ref().map(|j| j.binding.as_str()),
             )
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)
     })

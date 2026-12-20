@@ -254,11 +254,12 @@ service environment and never enter build requests or sandbox workers.
 
 To let build-only projects retrieve output, also set
 `--artifact-spool /private/artifacts`. Authenticated callers can then download
-`GET /v1/managed/{tenant}/{project}/builds/{id}/artifacts/{sha256}`. Only artifacts
+`GET /v1/managed/{tenant}/{project}/builds/{id}/artifacts/{digest}`. Only artifacts
 in a successful build result are available as dependency outputs. Verified log
 records are also downloadable for successful or failed jobs, including superseded
 preparations; this does not make failed outputs eligible for restoration. The server verifies retained bytes
-before streaming and supplies their size, an ETag, and `x-content-sha256`.
+before streaming and supplies their size, an ETag, and the matching
+`x-content-sha256` or `x-content-sha384` header.
 Publication credentials and a configured destination are not required.
 
 The service reconciles configured projects every 30 seconds, with at most four
@@ -450,11 +451,49 @@ across projects. Aliases for one host use the lowest slot limit in the project
 connection list; operators keep that limit consistent across projects. A full
 provider returns a null claim so the controller can try
 the next one. Post-build actions use the executor platform, independently of
-the retained artifact platform. Repeating a live operation recovers its original
+the retained artifact platform. For tunnels and hosted Dagger, repeating a
+live operation recovers its original
 assignment and token even after connection settings change. Expired work can
 move to another provider, and the old token remains fenced. Build and action
 details expose nonsecret `execution` identity and its `expires_at` lease time;
 the assignment remains visible after completion without changing build identity.
+
+#### Registered Mac builds
+
+Studio offers a `registered_runner` connection for an active runner with a
+project release grant. The binding is `runner:<runner_id>:<revision>` and the
+shared capacity key is `runner:<runner_id>`. A new claim needs a free slot,
+matching Darwin platform and `allow_releases: true`. One live operation can
+resume its original lease while the machine is busy. After expiry, claim with
+a fresh operation UUID. A previously registered build cannot switch to a
+tunnel or local execution.
+
+Releases checks the current grant and asks Studio for explicit
+`registered_runner: true` source approval for the frozen repository, branch,
+commit and tree of each input. Only accepted Our Git submissions qualify.
+Preparations, imports without accepted submissions, outside pull requests,
+and sources without Studio approval cannot run on a registered Mac.
+
+The trusted controller supplies `x-release-execution` throughout. After claim,
+send `x-release-claim` on source and bundle reads, runner requests, artifact
+uploads and completion. Renewal carries the token in its usual JSON body.
+Keep both the controller credential and lease token off the Mac. Registered
+assignments use the controller for transfer and cannot request direct storage
+access or build secrets.
+
+`POST .../builds/{id}/runner` takes a JSON request with `type` set to
+`offer`, `input`, `poll`, `output` or `cancel` (8 MiB maximum per request or
+response). Releases forwards the request to the scoped Studio broker with the
+stored build, binding, operation UUID, Unix expiry and source commit. Studio
+signs jobs and verifies Mac results with P-384/SHA-384. The controller verifies
+the signed result before submitting output. Releases rechecks authorization
+and verifies retained bytes before recording completion.
+
+For these assignments, artifacts and logs carry `sha384`, and checks carry
+`evidence_sha384`. Use the 96 lowercase hexadecimal characters of the SHA-384
+digest in the upload URL. Missing, mixed and weaker digests are refused. A
+revoked or expired lease cannot submit results. After an uncertain completion,
+read the existing build receipt before attempting further work.
 
 ### Thread holds
 
@@ -578,7 +617,7 @@ source using its own credential reference; Git control files and credentials
 are excluded from the transfer. The worker independently verifies the tree.
 
 Controllers return each artifact or log with
-`PUT .../builds/{id}/artifacts/{sha256}`, the service bearer, an
+`PUT .../builds/{id}/artifacts/{digest}`, the service bearer, an
 `x-release-claim` header containing the current fencing token, and an exact
 `Content-Length`. Artifact and source transfers are limited to 2 GiB and five minutes. Source export and extraction stream through private files, and the worker verifies the complete Git tree. The service
 verifies the size and digest and returns 204 only after immutable retention.
@@ -590,7 +629,8 @@ After transferring every referenced artifact and log, send the worker's
 `result.json` to `POST .../builds/{id}/complete` with the same service bearer and
 `x-release-claim`. The service verifies the build identity, required checks and
 retained bytes before recording the result. A replay returns the original
-receipt; an invalid result or stale fence returns 409. Execution reports are
+receipt for ordinary assignments. Registered completion requires a live lease.
+An invalid result or stale fence returns 409. Execution reports are
 limited to 65 logs of at most 4 MiB each and 2 GiB of output artifacts.
 Publication remains a separate operation and reuses these retained bytes.
 
@@ -1042,7 +1082,8 @@ to 2 GiB. A missing or mismatched input fails before recipe execution.
 ### Retained component inputs
 
 A project's optional `artifact_inputs` maps names to `project_id`, `build_id`,
-`receipt_sha256`, and selected artifact records (`name`, `sha256`, `size`). The
+`receipt_sha256`, and selected artifact records (`name`, `size` and either
+`sha256` or `sha384` as recorded by the producing build). The
 referenced build must have succeeded in the same tenant, and every selected
 record must match its immutable result. References to unfinished builds, other
 tenants, changed receipts, or changed bytes are rejected. The references are

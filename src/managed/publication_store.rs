@@ -193,7 +193,7 @@ impl Store {
         else {
             return Err("build did not succeed".into());
         };
-        let counts = |items: Vec<(String, u64)>| {
+        let counts = |items: Vec<(super::ContentDigest, u64)>| {
             let mut counts = BTreeMap::new();
             for key in items {
                 *counts.entry(key).or_insert(0u32) += 1;
@@ -203,11 +203,11 @@ impl Store {
         if artifacts
             .iter()
             .any(|a| a.destination_id != record.destination_id)
-            || counts(expected.into_iter().map(|a| (a.sha256, a.size)).collect())
+            || counts(expected.into_iter().map(|a| (a.digest, a.size)).collect())
                 != counts(
                     artifacts
                         .iter()
-                        .map(|a| (a.sha256.clone(), a.size))
+                        .map(|a| (a.digest.clone(), a.size))
                         .collect(),
                 )
         {

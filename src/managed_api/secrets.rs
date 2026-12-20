@@ -27,6 +27,13 @@ pub(super) async fn resolve(
         {
             return Err(StatusCode::FORBIDDEN);
         }
+        if store
+            .execution_assignment("build", &id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .is_some_and(|a| a.registered_runner())
+        {
+            return Err(StatusCode::FORBIDDEN);
+        }
         let build = store
             .find_build(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
