@@ -1,0 +1,373 @@
+//! Exercise the managed service with a scoped Studio broker and a real SQLite
+//! store. Keep the process environment and lease clock independent of other tests.
+use axum::{
+    Json, Router,
+    http::HeaderMap,
+    routing::{get, post},
+};
+use releases::{managed::Project, store::Store};
+use reqwest::{Client, StatusCode};
+use serde_json::{Value, json};
+use sha2::{Digest, Sha384};
+use std::{
+    process::{Child, Command},
+    sync::{Arc, Mutex},
+    time::Duration,
+};
+use uuid::Uuid;
+
+struct Server(Child);
+impl Drop for Server {
+    fn drop(&mut self) {
+        let _ = self.0.kill();
+        let _ = self.0.wait();
+    }
+}
+
+fn enqueue(store: &Store, project: &str, provider: &str, broker: Value, commit: char) -> String {
+    let config = json!({"mode":"build_only","revision":1,"repository_id":"repo","branch":"main",
+        "recipe":"release.json","recipe_sha256":"c".repeat(64),"platform":"darwin/arm64","required_checks":["build"]});
+    let mut settings = config.clone();
+    settings["source"] = json!({"tenant_id":"t","project_id":project,"repository_id":"repo","branch":"main",
+        "remote":"https://source.invalid/project","provider":provider,"credential_broker":broker});
+    store
+        .configure_project(&serde_json::from_value::<Project>(settings).unwrap())
+        .unwrap();
+    let revision = serde_json::from_value(json!({"schema_version":1,"tenant_id":"t","project_id":project,
+        "repository_id":"repo","branch_ref":"refs/heads/main","commit_sha":commit.to_string().repeat(40),"tree_sha":"b".repeat(40)})).unwrap();
+    let source = store.record_source(&revision).unwrap();
+    store
+        .enqueue_build(
+            "t",
+            project,
+            &source,
+            serde_json::from_value(config).unwrap(),
+        )
+        .unwrap()
+        .id
+}
+
+async fn start_broker(grant: Arc<Mutex<Value>>, approval: Arc<Mutex<Value>>) -> String {
+    let broker = Router::new()
+        .route(
+            "/t/p/execution",
+            get(
+                move || async move { Json(json!({"connections":[grant.lock().unwrap().clone()]})) },
+            ),
+        )
+        .route(
+            "/t/other/execution",
+            get(|| async { Json(json!({"connections":[]})) }),
+        )
+        .route(
+            "/t/{project}/source-approval",
+            post(move |Json(body): Json<Value>| async move {
+                assert_eq!(body["registered_runner"], true);
+                assert_eq!(body["tree_sha"], "b".repeat(40));
+                Json(approval.lock().unwrap().clone())
+            }),
+        )
+        .route(
+            "/t/p/runner",
+            post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                assert!(!headers.contains_key("x-release-claim"));
+                assert!(!headers.contains_key("x-release-execution"));
+                Json(body)
+            }),
+        );
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let broker_url = format!("http://{}", listener.local_addr().unwrap());
+    tokio::spawn(async move { axum::serve(listener, broker).await.unwrap() });
+    broker_url
+}
+
+#[tokio::test]
+async fn registered_runner_requires_current_grant_approved_source_and_live_lease() {
+    let runner = Uuid::new_v4();
+    let binding = format!("runner:{runner}:1");
+    let candidate = json!({"runner_id":runner.to_string(),"binding":binding,"capacity_key":format!("runner:{runner}"),
+        "transport":"registered_runner","platforms":["darwin/arm64"],"concurrency":1,"free_slots":1,"allow_releases":true});
+    let grant = Arc::new(Mutex::new(candidate.clone()));
+    let approval = Arc::new(Mutex::new(json!({"approved":true})));
+    let broker_url = start_broker(grant.clone(), approval.clone()).await;
+    let tmp = tempfile::tempdir().unwrap();
+    let root = tmp.path();
+    let database = root.join("db");
+    let scopes = ["p", "other", "outside", "unknown"]
+        .map(|project| json!({"tenant_id":"t","project_id":project}));
+    std::fs::write(root.join("scopes"), serde_json::to_vec(&scopes).unwrap()).unwrap();
+    let addr = std::net::TcpListener::bind("127.0.0.1:0")
+        .unwrap()
+        .local_addr()
+        .unwrap();
+    let auth = Uuid::new_v4().to_string();
+    let mut server = Server(
+        Command::new(env!("CARGO_BIN_EXE_releases"))
+            .env_clear()
+            .env("TOKIO_WORKER_THREADS", "2")
+            .env("RELEASES_API_TOKEN", &auth)
+            .env("RELEASES_SOURCE_BROKER_URL", broker_url)
+            .env("RELEASES_BUILD_CONNECTIONS", "true")
+            .current_dir(root)
+            .args([
+                "managed-serve",
+                "--database",
+                "db",
+                "--scopes",
+                "scopes",
+                "--bind",
+                &addr.to_string(),
+                "--artifact-spool",
+                "artifacts",
+            ])
+            .spawn()
+            .unwrap(),
+    );
+    let base = format!("http://{addr}/v1/managed/t");
+    let client = Client::builder()
+        .no_proxy()
+        .timeout(Duration::from_secs(5))
+        .build()
+        .unwrap();
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(15);
+    while client
+        .get(format!("{base}/p/execution"))
+        .bearer_auth(&auth)
+        .send()
+        .await
+        .is_err()
+    {
+        assert!(server.0.try_wait().unwrap().is_none() && tokio::time::Instant::now() < deadline);
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    let store = Store::open(&database).unwrap();
+    let claim = |project: &str, id: &str, operation: Uuid| {
+        client
+            .post(format!("{base}/{project}/builds/{id}/claim"))
+            .bearer_auth(&auth)
+            .header("x-release-execution", &binding)
+            .json(&json!({"operation_id":operation.to_string(),"lease_seconds":90}))
+            .send()
+    };
+    for (project, provider, broker) in [
+        ("outside", "github", json!("studio")),
+        ("unknown", "our_git", Value::Null),
+        ("other", "our_git", json!("studio")),
+    ] {
+        let id = enqueue(&store, project, provider, broker, 'd');
+        assert!(
+            claim(project, &id, Uuid::new_v4())
+                .await
+                .unwrap()
+                .status()
+                .is_client_error()
+        );
+    }
+    let ids = ['a', 'c'].map(|c| enqueue(&store, "p", "our_git", json!("studio"), c));
+    let ops = [Uuid::new_v4(), Uuid::new_v4()];
+    for denied in [json!({"approved":false}), json!({})] {
+        *approval.lock().unwrap() = denied;
+        assert!(
+            !claim("p", &ids[0], ops[0])
+                .await
+                .unwrap()
+                .status()
+                .is_success()
+        );
+    }
+    *approval.lock().unwrap() = json!({"approved":true});
+    grant.lock().unwrap()["free_slots"] = json!(0);
+    assert_eq!(
+        claim("p", &ids[0], ops[0])
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap(),
+        Value::Null
+    );
+    *grant.lock().unwrap() = candidate.clone();
+    let (left, right) = tokio::join!(claim("p", &ids[0], ops[0]), claim("p", &ids[1], ops[1]));
+    let claims = [
+        left.unwrap().json::<Value>().await.unwrap(),
+        right.unwrap().json::<Value>().await.unwrap(),
+    ];
+    assert_eq!(claims.iter().filter(|c| !c.is_null()).count(), 1);
+    let i = usize::from(claims[0].is_null());
+    let id = &ids[i];
+    let op = ops[i];
+    let token = claims[i]["token"].as_str().unwrap();
+    let url = format!("{base}/p/builds/{id}");
+    let post = |action: &str, body: Value| {
+        client
+            .post(format!("{url}/{action}"))
+            .bearer_auth(&auth)
+            .header("x-release-execution", &binding)
+            .header("x-release-claim", token)
+            .json(&body)
+            .send()
+    };
+    let renew = || post("renew", json!({"token":token,"lease_seconds":180}));
+    let poll = || post("runner", json!({"type":"poll"}));
+    grant.lock().unwrap()["free_slots"] = json!(0);
+    let resumed = claim("p", id, op)
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert!(resumed["token"] == token && resumed["expires_at"] == claims[i]["expires_at"]);
+    let renewed = renew().await.unwrap().status();
+    assert_eq!(renewed, StatusCode::NO_CONTENT);
+    let job = poll().await.unwrap().json::<Value>().await.unwrap();
+    assert_eq!(job["operation_id"], op.to_string());
+    assert_eq!(job["binding"], binding);
+    assert_eq!(job["build_id"], *id);
+    assert_eq!(job["source"], claims[i]["build"]["source"]["commit_sha"]);
+    assert!(job["expires_at"].as_i64() > resumed["expires_at"].as_i64());
+    assert!(!job.to_string().contains(token));
+    let digest = hex::encode(Sha384::digest(b"mac"));
+    let upload = |hash: &str, data: &'static str| {
+        client
+            .put(format!("{url}/artifacts/{hash}"))
+            .bearer_auth(&auth)
+            .header("x-release-claim", token)
+            .header("x-release-execution", &binding)
+            .body(data)
+            .send()
+    };
+    assert_eq!(
+        upload(&"a".repeat(64), "mac").await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
+    let tampered = upload(&digest, "bad").await.unwrap().status();
+    assert_eq!(tampered, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(
+        upload(&digest, "mac").await.unwrap().status(),
+        StatusCode::NO_CONTENT
+    );
+    let result = json!({"build_id":id,"outcome":{"status":"succeeded","artifacts":[{"name":"mac","size":3,"sha384":digest}],
+        "checks":[{"name":"build","passed":true,"evidence_sha384":digest}]},"logs":[{"name":"log","size":3,"sha384":digest}]});
+    let mut mixed = result.clone();
+    mixed["logs"][0]["sha256"] = json!("a".repeat(64));
+    assert!(
+        post("complete", mixed)
+            .await
+            .unwrap()
+            .status()
+            .is_client_error()
+    );
+    *approval.lock().unwrap() = json!({"approved":false});
+    assert_eq!(
+        claim("p", id, op).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
+    assert_eq!(poll().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(renew().await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        post("complete", result.clone()).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    *approval.lock().unwrap() = json!({"approved":true});
+    for (field, bad) in [
+        ("allow_releases", json!(false)),
+        ("binding", json!(format!("runner:{runner}:2"))),
+        ("capacity_key", json!("other")),
+        ("runner_id", json!(Uuid::new_v4().to_string())),
+        ("platforms", json!(["linux/amd64"])),
+        ("transport", json!("tailcat")),
+    ] {
+        let mut changed = candidate.clone();
+        changed[field] = bad;
+        changed["native"] = json!({"port":22});
+        *grant.lock().unwrap() = changed;
+        assert_eq!(
+            claim("p", id, op).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+        assert_eq!(renew().await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(poll().await.unwrap().status(), StatusCode::CONFLICT);
+        assert_eq!(
+            post("complete", result.clone()).await.unwrap().status(),
+            StatusCode::CONFLICT
+        );
+    }
+    *grant.lock().unwrap() = candidate;
+    let expire = |id: &str| {
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute(
+                "UPDATE managed_build_leases SET expires_at=0 WHERE build_id=?1",
+                [id],
+            )
+            .unwrap()
+    };
+    assert_eq!(expire(id), 1);
+    assert_eq!(renew().await.unwrap().status(), StatusCode::CONFLICT);
+    let expired = post("complete", result.clone()).await.unwrap().status();
+    assert_eq!(expired, StatusCode::CONFLICT);
+    assert!(
+        claim("p", id, op)
+            .await
+            .unwrap()
+            .json::<Value>()
+            .await
+            .unwrap()
+            .is_null()
+    );
+    assert!(
+        store
+            .claim_build("t", "p", id, "local", chrono::Utc::now().timestamp(), 60)
+            .unwrap()
+            .is_none()
+    );
+    let fresh = claim("p", id, Uuid::new_v4())
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let new_token = fresh["token"].as_str().unwrap();
+    assert!(new_token != token);
+    assert_eq!(
+        post("complete", result.clone()).await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let complete = || {
+        client
+            .post(format!("{url}/complete"))
+            .bearer_auth(&auth)
+            .header("x-release-claim", new_token)
+            .json(&result)
+    };
+    assert_eq!(
+        complete().send().await.unwrap().status(),
+        StatusCode::CONFLICT
+    );
+    let receipt = complete()
+        .header("x-release-execution", &binding)
+        .send()
+        .await
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    assert_eq!(receipt["outcome"], result["outcome"]);
+    let spool = releases::managed::ArtifactStore::open(root.join("artifacts"), 1024).unwrap();
+    store.prune_unreceipted_artifacts("t", "p", &spool).unwrap();
+    let download = client
+        .get(format!("{url}/artifacts/{digest}"))
+        .bearer_auth(&auth)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(download.headers()["x-content-sha384"], digest);
+    println!(
+        "renew {renewed}, tampered upload {tampered}, expired completion {expired}, download {} with x-content-sha384 {}",
+        download.status(),
+        digest
+    );
+    assert_eq!(download.bytes().await.unwrap().as_ref(), b"mac");
+}

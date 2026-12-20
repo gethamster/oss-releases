@@ -60,7 +60,7 @@ fn configuration(sequence: usize) -> Configuration {
 fn artifact(bytes: &[u8]) -> Artifact {
     Artifact {
         name: "binary".into(),
-        sha256: hex::encode(Sha256::digest(bytes)),
+        digest: releases::managed::ContentDigest::Sha256(hex::encode(Sha256::digest(bytes))),
         size: bytes.len() as u64,
     }
 }

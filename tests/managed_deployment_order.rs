@@ -94,7 +94,7 @@ fn publish(store: &Store, build: &Build) -> Action {
         state: ActionState::Succeeded,
         logs: vec![Artifact {
             name: "publication.log".into(),
-            sha256: "a".repeat(64),
+            digest: releases::managed::ContentDigest::Sha256("a".repeat(64)),
             size: 0,
         }],
         ..claim.action
@@ -139,7 +139,7 @@ fn newer_build_publishes_and_deploys_before_retrying_old_publication() {
                 failure_code: Some("execution_failed".into()),
                 logs: vec![Artifact {
                     name: "publication.log".into(),
-                    sha256: "f".repeat(64),
+                    digest: releases::managed::ContentDigest::Sha256("f".repeat(64)),
                     size: 0,
                 }],
                 ..claim.action
@@ -219,7 +219,7 @@ fn deployment_follows_reconciled_source_and_serializes_live_claims() {
         state: ActionState::Succeeded,
         logs: vec![Artifact {
             name: "deployment.log".into(),
-            sha256: "c".repeat(64),
+            digest: releases::managed::ContentDigest::Sha256("c".repeat(64)),
             size: 0,
         }],
         ..old_claim.action

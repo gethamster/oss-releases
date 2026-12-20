@@ -13,7 +13,8 @@ use std::{
 #[serde(deny_unknown_fields)]
 pub struct Artifact {
     pub name: String,
-    pub sha256: String,
+    #[serde(flatten)]
+    pub digest: super::ContentDigest,
     pub size: u64,
 }
 
@@ -22,7 +23,8 @@ pub struct Artifact {
 pub struct Check {
     pub name: String,
     pub passed: bool,
-    pub evidence_sha256: String,
+    #[serde(flatten, with = "super::digest::evidence")]
+    pub evidence: super::ContentDigest,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
@@ -68,17 +70,11 @@ fn abandoned() -> Outcome {
 }
 
 struct Evidence {
+    runner_binding: Option<String>,
     outcome: Outcome,
     logs: Vec<Artifact>,
     diagnostics: Option<crate::telemetry::managed::Diagnostic>,
     timings: crate::telemetry::managed::Timings,
-}
-
-fn digest(value: &str) -> bool {
-    value.len() == 64
-        && value
-            .bytes()
-            .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
 }
 
 impl Outcome {
@@ -106,7 +102,7 @@ impl Outcome {
                     || names.len() != checks.len()
                     || checks
                         .iter()
-                        .any(|check| !check.passed || !digest(&check.evidence_sha256))
+                        .any(|check| !check.passed || !check.evidence.valid())
                 {
                     return Err("required build checks did not pass with evidence".into());
                 }
@@ -119,7 +115,7 @@ impl Outcome {
                             || !Path::new(&artifact.name)
                                 .components()
                                 .all(|p| matches!(p, Component::Normal(_)))
-                            || !digest(&artifact.sha256)
+                            || !artifact.digest.valid()
                             || !names.insert(&artifact.name)
                     })
                 {
@@ -149,6 +145,7 @@ impl Store {
             token,
             now,
             Evidence {
+                runner_binding: None,
                 outcome,
                 logs: Vec::new(),
                 diagnostics: None,
@@ -185,10 +182,38 @@ impl Store {
         execution: Execution,
         spool: &ArtifactStore,
     ) -> Result<Receipt, Box<dyn Error>> {
+        self.finish_dispatched_execution(tenant, project, id, token, execution, spool, || Ok(None))
+    }
+
+    /// Verify potentially large outputs before checking the grant one last
+    /// time. The transaction then compares the binding and current lease.
+    #[allow(clippy::too_many_arguments)]
+    pub fn finish_dispatched_execution(
+        &self,
+        tenant: &str,
+        project: &str,
+        id: &str,
+        token: &str,
+        execution: Execution,
+        spool: &ArtifactStore,
+        revalidate: impl FnOnce() -> Result<Option<String>, Box<dyn Error>>,
+    ) -> Result<Receipt, Box<dyn Error>> {
         let build = self
             .find_build(tenant, project, id)?
             .ok_or("claimed build is not recorded in this project")?;
+        let registered = self
+            .execution_assignment("build", id)?
+            .is_some_and(|a| a.registered_runner());
+        let valid_digest =
+            |a: &Artifact| matches!(a.digest, super::ContentDigest::Sha384(_)) == registered;
+        if !execution.logs.iter().all(valid_digest)
+            || matches!(&execution.outcome, Outcome::Succeeded { artifacts, checks } if !artifacts.iter().all(valid_digest)
+                || checks.iter().any(|c| matches!(c.evidence, super::ContentDigest::Sha384(_)) != registered))
+        {
+            return Err("digest algorithm does not match the assigned executor".into());
+        }
         execution.verify(&build, spool)?;
+        let runner_binding = revalidate()?;
         self.finish_with_evidence(
             tenant,
             project,
@@ -196,6 +221,7 @@ impl Store {
             token,
             chrono::Utc::now().timestamp(),
             Evidence {
+                runner_binding,
                 outcome: execution.outcome,
                 logs: execution.logs,
                 diagnostics: execution.diagnostics,
@@ -214,6 +240,7 @@ impl Store {
         evidence: Evidence,
     ) -> Result<Receipt, Box<dyn Error>> {
         let Evidence {
+            runner_binding,
             outcome,
             logs,
             diagnostics,
@@ -229,6 +256,19 @@ impl Store {
             |row| row.get(0),
         )?;
         let mut build: Build = serde_json::from_str(&json)?;
+        let registered = self
+            .execution_assignment("build", id)?
+            .filter(|a| a.registered_runner());
+        if registered.as_ref().map(|a| &a.binding) != runner_binding.as_ref()
+            || (registered.is_some() && !self.accepts_managed_build(&build)?)
+        {
+            return Err("runner grant missing or changed".into());
+        }
+        let now = if registered.is_some() {
+            chrono::Utc::now().timestamp()
+        } else {
+            now
+        };
         outcome.validate(&build)?;
         let prior: Option<(String, String)> = tx
             .query_row(

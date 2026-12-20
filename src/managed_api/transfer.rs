@@ -109,19 +109,16 @@ fn object_key(
     id: &str,
     artifact: &Artifact,
 ) -> Result<String, StatusCode> {
-    if artifact.size > releases::managed::MAX_ARTIFACT_BYTES
-        || artifact.sha256.len() != 64
-        || !artifact
-            .sha256
-            .bytes()
-            .all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase())
-    {
+    if artifact.size > releases::managed::MAX_ARTIFACT_BYTES || !artifact.digest.valid() {
         return Err(StatusCode::BAD_REQUEST);
     }
     let scope = hex::encode(Sha256::digest(
         serde_json::to_vec(&(tenant, project)).map_err(|_| StatusCode::BAD_REQUEST)?,
     ));
-    Ok(format!("build-transfers/{scope}/{id}/{}", artifact.sha256))
+    Ok(format!(
+        "build-transfers/{scope}/{id}/{}",
+        artifact.digest.hex()
+    ))
 }
 
 pub(super) async fn access(
@@ -175,6 +172,13 @@ async fn grant(
             != Some(&claim)
         {
             return Err(StatusCode::CONFLICT);
+        }
+        if store
+            .execution_assignment("build", &id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .is_some_and(|a| a.registered_runner())
+        {
+            return Err(StatusCode::FORBIDDEN);
         }
         let build = resource_build(&store, &tenant, &project, &id)?;
         if !store
@@ -728,11 +732,11 @@ mod tests {
         assert_ne!(token, capability(&api, "t", "p", "build", "new-claim"));
         let artifact = Artifact {
             name: "../ignored-name".into(),
-            sha256: "a".repeat(64),
+            digest: releases::managed::ContentDigest::Sha256("a".repeat(64)),
             size: 1,
         };
         let key = object_key("t", "p", "build", &artifact).unwrap();
-        assert!(key.ends_with(&format!("/build/{}", artifact.sha256)));
+        assert!(key.ends_with(&format!("/build/{}", artifact.digest.hex())));
         assert!(!key.contains("ignored-name"));
         assert!(
             object_key(
@@ -740,7 +744,7 @@ mod tests {
                 "p",
                 "build",
                 &Artifact {
-                    sha256: "../bad".into(),
+                    digest: releases::managed::ContentDigest::Sha256("../bad".into()),
                     ..artifact
                 }
             )

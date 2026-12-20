@@ -25,6 +25,20 @@ pub(super) fn broker_get(
     token: &str,
     limit: usize,
 ) -> Result<serde_json::Value, StatusCode> {
+    let response = broker_request(base, tenant, project, action, token, reqwest::Method::GET)?
+        .send()
+        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+    broker_json(response, limit)
+}
+
+pub(super) fn broker_request(
+    base: &str,
+    tenant: &str,
+    project: &str,
+    action: &str,
+    token: &str,
+    method: reqwest::Method,
+) -> Result<reqwest::blocking::RequestBuilder, StatusCode> {
     let mut url = url::Url::parse(base).map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
     if !(url.scheme() == "https"
         || url.scheme() == "http"
@@ -40,16 +54,20 @@ pub(super) fn broker_get(
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
         .pop_if_empty()
         .extend([tenant, project, action]);
-    let response = reqwest::blocking::Client::builder()
+    Ok(reqwest::blocking::Client::builder()
         .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(std::time::Duration::from_secs(30))
         .build()
         .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?
-        .get(url)
-        .bearer_auth(token)
-        .send()
-        .map_err(|_| StatusCode::BAD_GATEWAY)?;
+        .request(method, url)
+        .bearer_auth(token))
+}
+
+pub(super) fn broker_json(
+    response: reqwest::blocking::Response,
+    limit: usize,
+) -> Result<serde_json::Value, StatusCode> {
     if !response.status().is_success() {
         return Err(StatusCode::SERVICE_UNAVAILABLE);
     }
@@ -72,7 +90,7 @@ pub(super) fn authorize_claim(
     platform: &str,
 ) -> Result<Option<releases::managed::ExecutionCapacity>, StatusCode> {
     let selected = resolve(tenant, project, broker_token(api, headers))?;
-    selected_capacity(headers, &selected, platform)
+    selected_capacity(headers, &selected, platform, false)
 }
 
 pub(super) fn matches_assignment(
@@ -85,14 +103,18 @@ pub(super) fn matches_assignment(
     supplied == assignment.map(|a| a.binding.as_str())
 }
 
-fn selected_capacity(
+pub(super) fn selected_capacity(
     headers: &HeaderMap,
     selected: &serde_json::Value,
     platform: &str,
+    resuming: bool,
 ) -> Result<Option<releases::managed::ExecutionCapacity>, StatusCode> {
     let supplied = headers
         .get("x-release-execution")
         .and_then(|v| v.to_str().ok());
+    if headers.get_all("x-release-execution").iter().count() != usize::from(supplied.is_some()) {
+        return Err(StatusCode::CONFLICT);
+    }
     if selected.is_null() && supplied.is_none() {
         return Ok(None);
     }
@@ -104,17 +126,14 @@ fn selected_capacity(
             .collect(),
         None => vec![selected],
     };
-    let candidate = candidates
-        .iter()
-        .copied()
-        .find(|candidate| {
-            candidate
-                .get("binding")
-                .and_then(|v| v.as_str())
-                .is_some_and(|binding| Some(binding) == supplied)
-        })
-        .ok_or(StatusCode::CONFLICT)?;
-    if !compatible(candidate, platform) {
+    let mut matching = candidates.iter().copied().filter(|candidate| {
+        candidate
+            .get("binding")
+            .and_then(|v| v.as_str())
+            .is_some_and(|binding| Some(binding) == supplied)
+    });
+    let candidate = matching.next().ok_or(StatusCode::CONFLICT)?;
+    if matching.next().is_some() || !compatible(candidate, platform) {
         return Err(StatusCode::CONFLICT);
     }
     let binding = candidate["binding"]
@@ -131,6 +150,15 @@ fn selected_capacity(
             .filter(|value| (1..=32).contains(value))
             .ok_or(StatusCode::BAD_GATEWAY)? as u32,
     };
+    if candidate["transport"] == "registered_runner" {
+        let free = candidate["free_slots"]
+            .as_u64()
+            .filter(|v| *v <= u64::from(concurrency))
+            .ok_or(StatusCode::BAD_GATEWAY)?;
+        if !resuming && free == 0 {
+            return Err(StatusCode::TOO_MANY_REQUESTS);
+        }
+    }
     let concurrency = candidates
         .iter()
         .filter(|other| other.get("capacity_key").and_then(|value| value.as_str()) == Some(key))
@@ -156,6 +184,18 @@ fn selected_capacity(
 }
 
 fn compatible(candidate: &serde_json::Value, platform: &str) -> bool {
+    // The runner namespace cannot be interpreted as a tunnel, even if a
+    // malformed broker entry also advertises a native port.
+    if candidate["transport"] == "registered_runner"
+        || candidate.get("runner_id").is_some()
+        || ["binding", "capacity_key"].iter().any(|field| {
+            candidate[*field]
+                .as_str()
+                .is_some_and(|v| v.starts_with("runner:"))
+        })
+    {
+        return super::runner::compatible(candidate, platform);
+    }
     let platform_supported = candidate.get("platforms").map_or(
         platform == "linux/amd64" || platform == "darwin/arm64",
         |platforms| {
@@ -252,6 +292,13 @@ pub(super) async fn connection(
 #[cfg(test)]
 mod tests {
     use super::*;
+    fn selected_capacity(
+        headers: &HeaderMap,
+        selected: &serde_json::Value,
+        platform: &str,
+    ) -> Result<Option<releases::managed::ExecutionCapacity>, StatusCode> {
+        super::selected_capacity(headers, selected, platform, false)
+    }
     #[test]
     fn selection_requires_membership_and_compatible_runtime() {
         let mut headers = HeaderMap::new();

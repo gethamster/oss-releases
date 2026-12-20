@@ -274,8 +274,9 @@ for entry in json.loads(os.environ['ARTIFACT_INPUTS']).values():
  path.parent.mkdir(parents=True,exist_ok=True)
  with urllib.request.urlopen(entry['url'],timeout=300) as response, path.open('wb') as target: shutil.copyfileobj(response,target)
  if path.stat().st_size != artifact['size']: raise ValueError('artifact size differs')
- with path.open('rb') as stream: digest=hashlib.file_digest(stream,'sha256').hexdigest()
- if digest != artifact['sha256']: raise ValueError('artifact digest differs')
+ algorithm, = {'sha256', 'sha384'}.intersection(artifact)
+ with path.open('rb') as stream: digest=hashlib.file_digest(stream,algorithm).hexdigest()
+ if digest != artifact[algorithm]: raise ValueError('artifact digest differs')
 "#])
             .directory("/artifacts");
         selection = selection.arg("artifacts", verified.id().await?);
@@ -320,7 +321,7 @@ fn artifact_inputs_identity(
         .map(|entry| {
             (
                 &entry.artifact.name,
-                &entry.artifact.sha256,
+                entry.artifact.digest.hex(),
                 entry.artifact.size,
             )
         })
@@ -509,7 +510,7 @@ mod tests {
         releases::managed::RemoteArtifact {
             artifact: releases::managed::Artifact {
                 name: name.into(),
-                sha256: digest.into(),
+                digest: releases::managed::ContentDigest::Sha256(digest.into()),
                 size,
             },
             url: url.into(),

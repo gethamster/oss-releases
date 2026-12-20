@@ -638,20 +638,20 @@ impl Store {
         let mut garbage = Vec::new();
         for (receipt, retired) in records {
             for log in receipt.logs {
-                retained.insert(log.sha256);
+                retained.insert(log.digest.into_hex());
             }
             if let super::Outcome::Succeeded { artifacts, .. } = receipt.outcome {
                 if retired {
                     garbage.extend(artifacts);
                 } else {
                     for artifact in artifacts {
-                        retained.insert(artifact.sha256);
+                        retained.insert(artifact.digest.into_hex());
                     }
                 }
             }
         }
         for artifact in garbage {
-            if !retained.contains(&artifact.sha256) {
+            if !retained.contains(artifact.digest.hex()) {
                 spool.remove_cache_artifact(tenant, project, &artifact)?;
             }
         }

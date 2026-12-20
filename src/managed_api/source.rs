@@ -39,7 +39,8 @@ pub(super) async fn download(
 ) -> Result<Response, StatusCode> {
     api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let (file, size, revision) = tokio::task::spawn_blocking(move || {
-        let store = Store::open(api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        super::runner::revalidate(&api, &store, &headers, &tenant, &project, &id, None)?;
         let build = store
             .find_build(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
@@ -111,6 +112,7 @@ pub(super) async fn bundle(
     api.authorize_build(&headers, &(tenant.clone(), project.clone()), &id)?;
     let (file, revision) = tokio::task::spawn_blocking(move || {
         let store = Store::open(&api.database).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+        super::runner::revalidate(&api, &store, &headers, &tenant, &project, &id, None)?;
         let build = store
             .find_build(&tenant, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?

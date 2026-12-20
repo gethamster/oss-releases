@@ -248,14 +248,18 @@ fn unreferenced_artifacts(
         let build: Build = serde_json::from_str(&build)?;
         let receipt: Receipt = serde_json::from_str(&receipt)?;
         // Logs stay downloadable evidence for every build.
-        retained.extend(receipt.logs.into_iter().map(|log| log.sha256));
+        retained.extend(receipt.logs.into_iter().map(|log| log.digest.into_hex()));
         if let Outcome::Succeeded { artifacts, .. } = receipt.outcome {
             // Retired preparation caches are deleted only while the project is
             // idle (prune_preparation_artifacts); this path never touches them.
             if retired && build.configuration.preparation.is_none() {
                 candidates.extend(artifacts);
             } else {
-                retained.extend(artifacts.into_iter().map(|artifact| artifact.sha256));
+                retained.extend(
+                    artifacts
+                        .into_iter()
+                        .map(|artifact| artifact.digest.into_hex()),
+                );
             }
         }
     }
@@ -263,7 +267,8 @@ fn unreferenced_artifacts(
     Ok(candidates
         .into_iter()
         .filter(|artifact| {
-            !retained.contains(&artifact.sha256) && seen.insert(artifact.sha256.clone())
+            !retained.contains(artifact.digest.hex())
+                && seen.insert(artifact.digest.hex().to_owned())
         })
         .collect())
 }
@@ -346,9 +351,18 @@ pub(super) fn semantic_roots(
     )?;
     for row in receipts.query_map(params![tenant, project], |row| row.get::<_, String>(0))? {
         let receipt: Receipt = serde_json::from_str(&row?)?;
-        roots.extend(receipt.logs.into_iter().map(|artifact| artifact.sha256));
+        roots.extend(
+            receipt
+                .logs
+                .into_iter()
+                .map(|artifact| artifact.digest.into_hex()),
+        );
         if let Outcome::Succeeded { artifacts, .. } = receipt.outcome {
-            roots.extend(artifacts.into_iter().map(|artifact| artifact.sha256));
+            roots.extend(
+                artifacts
+                    .into_iter()
+                    .map(|artifact| artifact.digest.into_hex()),
+            );
         }
     }
     let mut builds = tx.prepare("SELECT record_json FROM managed_builds WHERE tenant_id=?1")?;
@@ -356,14 +370,24 @@ pub(super) fn semantic_roots(
         let build: Build = serde_json::from_str(&row?)?;
         for input in build.configuration.artifact_inputs.into_values() {
             if input.project_id == project {
-                roots.extend(input.artifacts.into_iter().map(|artifact| artifact.sha256));
+                roots.extend(
+                    input
+                        .artifacts
+                        .into_iter()
+                        .map(|artifact| artifact.digest.into_hex()),
+                );
             }
         }
     }
     for owner in super::projects::all_projects(tx, tenant)? {
         for input in owner.artifact_inputs.into_values() {
             if input.project_id == project {
-                roots.extend(input.artifacts.into_iter().map(|artifact| artifact.sha256));
+                roots.extend(
+                    input
+                        .artifacts
+                        .into_iter()
+                        .map(|artifact| artifact.digest.into_hex()),
+                );
             }
         }
     }
@@ -374,11 +398,21 @@ pub(super) fn semantic_roots(
     )?;
     for row in actions.query_map(params![tenant, project], |row| row.get::<_, String>(0))? {
         let action: Action = serde_json::from_str(&row?)?;
-        roots.extend(action.logs.into_iter().map(|artifact| artifact.sha256));
-        roots.extend(action.artifacts.into_iter().map(|artifact| artifact.sha256));
+        roots.extend(
+            action
+                .logs
+                .into_iter()
+                .map(|artifact| artifact.digest.into_hex()),
+        );
+        roots.extend(
+            action
+                .artifacts
+                .into_iter()
+                .map(|artifact| artifact.digest.into_hex()),
+        );
     }
     if roots.iter().any(|digest| {
-        digest.len() != 64
+        !matches!(digest.len(), 64 | 96)
             || !digest
                 .bytes()
                 .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -407,7 +441,7 @@ mod tests {
     fn artifact(bytes: &[u8]) -> Artifact {
         Artifact {
             name: "output".into(),
-            sha256: hex::encode(Sha256::digest(bytes)),
+            digest: crate::managed::ContentDigest::Sha256(hex::encode(Sha256::digest(bytes))),
             size: bytes.len() as u64,
         }
     }

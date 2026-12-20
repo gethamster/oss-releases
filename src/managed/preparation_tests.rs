@@ -189,7 +189,7 @@ fn retirement_preserves_receipts_and_open_downloads() {
         .unwrap();
     let artifact = Artifact {
         name: "dependencies.tar.gz".into(),
-        sha256: hex::encode(Sha256::digest(b"cache")),
+        digest: crate::managed::ContentDigest::Sha256(hex::encode(Sha256::digest(b"cache"))),
         size: 5,
     };
     let path = spool
@@ -206,7 +206,7 @@ fn retirement_preserves_receipts_and_open_downloads() {
                 checks: vec![Check {
                     name: "dependencies".into(),
                     passed: true,
-                    evidence_sha256: "a".repeat(64),
+                    evidence: crate::managed::ContentDigest::Sha256("a".repeat(64)),
                 }],
                 artifacts: vec![artifact.clone()],
             },

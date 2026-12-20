@@ -63,8 +63,8 @@ impl TransferLog {
         );
         self.detail("size", artifact.size);
         self.detail(
-            "sha256",
-            artifact.sha256.chars().take(64).collect::<String>(),
+            artifact.digest.algorithm(),
+            artifact.digest.hex().chars().take(96).collect::<String>(),
         );
     }
 
@@ -155,7 +155,7 @@ mod tests {
         let mut log = TransferLog::start("retain", &headers, "t", "p", "b");
         log.artifact(&Artifact {
             name: "image.tar".into(),
-            sha256: "a".repeat(64),
+            digest: releases::managed::ContentDigest::Sha256("a".repeat(64)),
             size: 7,
         });
         log.phase("auth");

@@ -25,6 +25,7 @@ mod observer;
 mod preparation;
 mod publication;
 mod receiving;
+mod runner;
 mod secrets;
 mod source;
 mod system_tracks;
@@ -275,6 +276,10 @@ fn router(api: Api) -> Router {
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/claim",
             axum::routing::post(claims::claim),
+        )
+        .route(
+            "/v1/managed/{tenant}/{project}/builds/{id}/runner",
+            axum::routing::post(runner::dispatch).layer(DefaultBodyLimit::max(runner::LIMIT)),
         )
         .route(
             "/v1/managed/{tenant}/{project}/builds/{id}/renew",
@@ -1088,13 +1093,19 @@ mod tests {
         let bytes = b"verified build-only artifact";
         let artifact = releases::managed::Artifact {
             name: "build.txt".into(),
-            sha256: hex::encode(sha2::Sha256::digest(bytes)),
+            digest: releases::managed::ContentDigest::Sha256(hex::encode(sha2::Sha256::digest(
+                bytes,
+            ))),
             size: bytes.len() as u64,
         };
         let spool =
             releases::managed::ArtifactStore::open(api.artifact_spool.as_ref().unwrap(), 1024)
                 .unwrap();
-        let download = format!("{builds_url}/{}/artifacts/{}", queued.id, artifact.sha256);
+        let download = format!(
+            "{builds_url}/{}/artifacts/{}",
+            queued.id,
+            artifact.digest.hex()
+        );
         assert_eq!(
             client
                 .get(&download)
@@ -1225,7 +1236,7 @@ mod tests {
                 checks: vec![releases::managed::Check {
                     name: "test".into(),
                     passed: true,
-                    evidence_sha256: artifact.sha256.clone(),
+                    evidence: artifact.digest.clone(),
                 }],
                 artifacts: vec![artifact.clone()],
             },
@@ -1284,7 +1295,10 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(response.status(), StatusCode::OK);
-        assert_eq!(response.headers()["x-content-sha256"], artifact.sha256);
+        assert_eq!(
+            response.headers()["x-content-sha256"],
+            artifact.digest.hex()
+        );
         assert_eq!(response.bytes().await.unwrap().as_ref(), bytes);
         assert_eq!(
             client

@@ -39,7 +39,8 @@ pub struct S3Publisher {
 pub struct PublishedArtifact {
     pub destination_id: String,
     pub key: String,
-    pub sha256: String,
+    #[serde(flatten)]
+    pub digest: super::ContentDigest,
     pub size: u64,
     pub etag: String,
     pub version: Option<String>,
@@ -323,7 +324,7 @@ impl S3Publisher {
             return Err("artifact exceeds managed output limit".into());
         }
         let scope = hex::encode(Sha256::digest(serde_json::to_vec(&(tenant, project))?));
-        let key = format!("{scope}/{}", artifact.sha256);
+        let key = format!("{scope}/{}", artifact.digest.hex());
         let key = if self.prefix.is_empty() {
             key
         } else {
@@ -404,7 +405,7 @@ impl S3Publisher {
         let result: Result<bool, Box<dyn Error>> = async {
             let mut input = tokio::fs::File::open(file).await?;
             let mut remaining = artifact.size;
-            let mut hash = Sha256::new();
+            let mut hash = artifact.digest.hasher();
             let mut parts = String::new();
             let mut index = 0;
             while remaining > 0 {
@@ -432,7 +433,7 @@ impl S3Publisher {
                 remaining -= size as u64;
             }
             if input.read(&mut [0; 1]).await? != 0
-                || hex::encode(hash.finalize()) != artifact.sha256
+                || hex::encode(hash.finish()) != artifact.digest.hex()
             {
                 return Err("artifact changed during multipart publication".into());
             }
@@ -509,7 +510,7 @@ impl S3Publisher {
             return Err("S3 artifact size conflicts with expected bytes".into());
         }
         let mut stream = result.into_stream();
-        let mut hash = Sha256::new();
+        let mut hash = artifact.digest.hasher();
         let mut received = 0u64;
         while let Some(chunk) = stream.next().await {
             let chunk = chunk.map_err(|_| "cannot read S3 artifact")?;
@@ -521,13 +522,13 @@ impl S3Publisher {
             }
             hash.update(&chunk);
         }
-        if received != artifact.size || hex::encode(hash.finalize()) != artifact.sha256 {
+        if received != artifact.size || hex::encode(hash.finish()) != artifact.digest.hex() {
             return Err("S3 artifact digest conflicts with expected bytes".into());
         }
         Ok(PublishedArtifact {
             destination_id: self.id.clone(),
             key,
-            sha256: artifact.sha256.clone(),
+            digest: artifact.digest.clone(),
             size: artifact.size,
             etag: e_tag.ok_or("S3 object has no entity identity")?,
             version,
@@ -592,7 +593,7 @@ mod tests {
         const BODY: &[u8] = b"retained artifact bytes";
         let artifact = Artifact {
             name: "image.tar".into(),
-            sha256: hex::encode(Sha256::digest(BODY)),
+            digest: crate::managed::ContentDigest::Sha256(hex::encode(Sha256::digest(BODY))),
             size: BODY.len() as u64,
         };
         let stall = std::time::Duration::from_millis(300);
@@ -650,7 +651,7 @@ mod tests {
         }
         let artifact = Artifact {
             name: "fixture.bin".into(),
-            sha256: hex::encode(hash.finalize()),
+            digest: crate::managed::ContentDigest::Sha256(hex::encode(hash.finalize())),
             size,
         };
         let spool =
@@ -677,7 +678,7 @@ mod tests {
         let path = Path::from(first.key.as_str());
         let replacement = Artifact {
             name: "replacement".into(),
-            sha256: hex::encode(Sha256::digest(b"replace")),
+            digest: crate::managed::ContentDigest::Sha256(hex::encode(Sha256::digest(b"replace"))),
             size: 7,
         };
         let replacement_file = spool

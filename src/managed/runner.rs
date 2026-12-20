@@ -155,12 +155,10 @@ impl Execution {
             {
                 return Err("worker artifacts exceed the execution allowance".into());
             }
-            if checks.iter().any(|check| {
-                !self
-                    .logs
-                    .iter()
-                    .any(|log| log.sha256 == check.evidence_sha256)
-            }) {
+            if checks
+                .iter()
+                .any(|check| !self.logs.iter().any(|log| log.digest == check.evidence))
+            {
                 return Err("worker check evidence is missing".into());
             }
         }
@@ -351,7 +349,7 @@ impl DaggerRunner {
             checks.push(Check {
                 name: name.clone(),
                 passed,
-                evidence_sha256: log.sha256.clone(),
+                evidence: log.digest.clone(),
             });
             logs.push(log);
             if !passed {
@@ -430,7 +428,7 @@ impl DaggerRunner {
                     .ok_or("artifact path is not UTF-8")?
                     .into(),
                 size: bytes,
-                sha256: hex::encode(hash.finalize()),
+                digest: crate::managed::ContentDigest::Sha256(hex::encode(hash.finalize())),
             };
             spool.retain(
                 &build.source.tenant_id,
@@ -706,7 +704,7 @@ impl DaggerRunner {
         let artifact = Artifact {
             name: format!("logs/{function}.log"),
             size: bytes.len() as u64,
-            sha256: hex::encode(Sha256::digest(&bytes)),
+            digest: crate::managed::ContentDigest::Sha256(hex::encode(Sha256::digest(&bytes))),
         };
         spool.retain(
             &build.source.tenant_id,

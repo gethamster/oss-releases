@@ -12,6 +12,12 @@ pub struct ExecutionAssignment {
     pub expires_at: i64,
 }
 
+impl ExecutionAssignment {
+    pub fn registered_runner(&self) -> bool {
+        self.binding.starts_with("runner:") || self.capacity_key.starts_with("runner:")
+    }
+}
+
 /// Trusted provider capacity supplied by the project connection broker.
 #[derive(Clone, Debug)]
 pub struct ExecutionCapacity {
@@ -36,7 +42,10 @@ pub(super) fn matches_capacity(
 ) -> bool {
     match (assignment, selected) {
         (None, None) => true,
-        (Some(assignment), Some(selected)) => assignment.binding == selected.binding,
+        (Some(assignment), Some(selected)) => {
+            assignment.binding == selected.binding
+                && assignment.capacity_key == selected.capacity_key
+        }
         _ => false,
     }
 }

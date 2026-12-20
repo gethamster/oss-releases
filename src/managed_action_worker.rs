@@ -4,7 +4,6 @@ use releases::{
     managed::{Action, ActionState, ArtifactStore, Build, DaggerRunner},
     source::Snapshot,
 };
-use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeMap,
     error::Error,
@@ -89,7 +88,7 @@ impl Execute {
             {
                 return Err("input artifact size differs".into());
             }
-            let mut hash = Sha256::new();
+            let mut hash = artifact.digest.hasher();
             let mut buffer = [0; 65536];
             loop {
                 let count = input.read(&mut buffer)?;
@@ -98,7 +97,7 @@ impl Execute {
                 }
                 hash.update(&buffer[..count]);
             }
-            if hex::encode(hash.finalize()) != artifact.sha256 {
+            if hex::encode(hash.finish()) != artifact.digest.hex() {
                 return Err("input artifact digest differs".into());
             }
             let target = verified.path().join(relative);

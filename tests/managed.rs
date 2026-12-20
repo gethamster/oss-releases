@@ -65,7 +65,7 @@ fn configured_build_can_finish_without_qualification_checks() {
                 checks: vec![],
                 artifacts: vec![Artifact {
                     name: "binary".into(),
-                    sha256: "d".repeat(64),
+                    digest: releases::managed::ContentDigest::Sha256("d".repeat(64)),
                     size: 1,
                 }],
             },
@@ -416,11 +416,11 @@ fn completion_requires_live_ownership_and_evidence_and_replays_without_changing_
         checks: vec![Check {
             name: "test".into(),
             passed: true,
-            evidence_sha256: "d".repeat(64),
+            evidence: releases::managed::ContentDigest::Sha256("d".repeat(64)),
         }],
         artifacts: vec![Artifact {
             name: "app.tar.gz".into(),
-            sha256: "e".repeat(64),
+            digest: releases::managed::ContentDigest::Sha256("e".repeat(64)),
             size: 42,
         }],
     };
@@ -567,7 +567,7 @@ fn retained_artifacts_survive_restart_and_refuse_conflicting_bytes() {
     let artifact = Artifact {
         name: "fixture.txt".into(),
         size: 7,
-        sha256: hex::encode(Sha256::digest(b"fixture")),
+        digest: releases::managed::ContentDigest::Sha256(hex::encode(Sha256::digest(b"fixture"))),
     };
     assert!(
         store
@@ -637,7 +637,7 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
         .unwrap();
     let artifact = Artifact {
         name: "app".into(),
-        sha256: "e".repeat(64),
+        digest: releases::managed::ContentDigest::Sha256("e".repeat(64)),
         size: 42,
     };
     store
@@ -651,7 +651,7 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
                 checks: vec![Check {
                     name: "test".into(),
                     passed: true,
-                    evidence_sha256: "c".repeat(64),
+                    evidence: releases::managed::ContentDigest::Sha256("c".repeat(64)),
                 }],
                 artifacts: vec![artifact.clone()],
             },
@@ -711,7 +711,7 @@ fn publication_status_is_separate_scoped_and_recovers_without_rebuilding() {
     let uploaded = PublishedArtifact {
         destination_id: destination.clone(),
         key: "immutable/app".into(),
-        sha256: artifact.sha256,
+        digest: artifact.digest,
         size: 42,
         etag: "etag".into(),
         version: None,
@@ -1041,7 +1041,7 @@ fn post_build_steps_keep_identity_fence_retries_and_gate_deployment() {
                 checks: vec![Check {
                     name: "test".into(),
                     passed: true,
-                    evidence_sha256: "d".repeat(64),
+                    evidence: releases::managed::ContentDigest::Sha256("d".repeat(64)),
                 }],
                 artifacts: vec![],
             },
@@ -1096,7 +1096,7 @@ fn post_build_steps_keep_identity_fence_retries_and_gate_deployment() {
     failed.failure_code = Some("execution_failed".into());
     failed.logs = vec![Artifact {
         name: "publication.log".into(),
-        sha256: "f".repeat(64),
+        digest: releases::managed::ContentDigest::Sha256("f".repeat(64)),
         size: 0,
     }];
     resumed
@@ -1176,7 +1176,7 @@ fn artifact_inputs_require_success_exact_bytes_and_the_same_tenant() {
         .unwrap();
     let artifact = Artifact {
         name: "component.tar.gz".into(),
-        sha256: hex::encode(Sha256::digest(b"ok")),
+        digest: releases::managed::ContentDigest::Sha256(hex::encode(Sha256::digest(b"ok"))),
         size: 2,
     };
     let mut inputs = std::collections::BTreeMap::from([(
@@ -1204,7 +1204,7 @@ fn artifact_inputs_require_success_exact_bytes_and_the_same_tenant() {
                 checks: vec![Check {
                     name: "test".into(),
                     passed: true,
-                    evidence_sha256: "e".repeat(64),
+                    evidence: releases::managed::ContentDigest::Sha256("e".repeat(64)),
                 }],
                 artifacts: vec![artifact],
             },
@@ -1281,7 +1281,7 @@ fn concurrent_action_polls_create_each_action_once_and_idle_polls_skip_the_write
                 checks: vec![Check {
                     name: "test".into(),
                     passed: true,
-                    evidence_sha256: "d".repeat(64),
+                    evidence: releases::managed::ContentDigest::Sha256("d".repeat(64)),
                 }],
                 artifacts: vec![],
             },
@@ -1554,7 +1554,7 @@ fn build_and_action_share_capacity_and_completion_releases_it() {
                 checks: vec![Check {
                     name: "test".into(),
                     passed: true,
-                    evidence_sha256: "d".repeat(64),
+                    evidence: releases::managed::ContentDigest::Sha256("d".repeat(64)),
                 }],
                 artifacts: vec![],
             },
@@ -1728,7 +1728,7 @@ fn live_unassigned_leases_adopt_capacity_without_changing_their_fence() {
                 checks: vec![Check {
                     name: "test".into(),
                     passed: true,
-                    evidence_sha256: "d".repeat(64),
+                    evidence: releases::managed::ContentDigest::Sha256("d".repeat(64)),
                 }],
                 artifacts: vec![],
             },
@@ -2029,7 +2029,7 @@ fn passed() -> Outcome {
         checks: vec![releases::managed::Check {
             name: "test".into(),
             passed: true,
-            evidence_sha256: "d".repeat(64),
+            evidence: releases::managed::ContentDigest::Sha256("d".repeat(64)),
         }],
         artifacts: Vec::new(),
     }
