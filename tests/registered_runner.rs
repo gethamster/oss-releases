@@ -47,8 +47,16 @@ fn enqueue(store: &Store, project: &str, provider: &str, broker: Value, commit: 
         .id
 }
 
-async fn start_broker(grant: Arc<Mutex<Value>>, approval: Arc<Mutex<Value>>) -> String {
+async fn start_broker(
+    grant: Arc<Mutex<Value>>,
+    approval: Arc<Mutex<Value>>,
+    health: Arc<Mutex<Value>>,
+) -> String {
     let broker = Router::new()
+        .route(
+            "/t/p/runner-health",
+            get(move || async move { Json(health.lock().unwrap().clone()) }),
+        )
         .route(
             "/t/p/execution",
             get(
@@ -89,7 +97,10 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
         "transport":"registered_runner","platforms":["darwin/arm64"],"concurrency":1,"free_slots":1,"allow_releases":true});
     let grant = Arc::new(Mutex::new(candidate.clone()));
     let approval = Arc::new(Mutex::new(json!({"approved":true})));
-    let broker_url = start_broker(grant.clone(), approval.clone()).await;
+    let health = Arc::new(Mutex::new(
+        json!({"state":"offline","runners":[{"id":runner.to_string(),"online":false}]}),
+    ));
+    let broker_url = start_broker(grant.clone(), approval.clone(), health.clone()).await;
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let database = root.join("db");
@@ -370,4 +381,123 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
         digest
     );
     assert_eq!(download.bytes().await.unwrap().as_ref(), b"mac");
+
+    // The broker has no source-credential route, so source observation fails.
+    // This must not prevent the same pass from reconciling existing Mac leases.
+    let second = &ids[1 - i];
+    let lease = claim("p", second, Uuid::new_v4())
+        .await
+        .unwrap()
+        .json::<Value>()
+        .await
+        .unwrap();
+    let live = || {
+        store
+            .has_live_build_claim(
+                "t",
+                "p",
+                second,
+                lease["token"].as_str().unwrap(),
+                chrono::Utc::now().timestamp(),
+            )
+            .unwrap()
+    };
+    let reconcile = || {
+        client
+            .post(format!("{base}/p/reconcile"))
+            .bearer_auth(&auth)
+            .send()
+    };
+    reconcile().await.unwrap();
+    assert!(live(), "offline runner still has access");
+    *health.lock().unwrap() = json!({"state":"online","runners":[]});
+    reconcile().await.unwrap();
+    assert!(live(), "inconsistent health is not a revocation");
+    *health.lock().unwrap() = json!({"state":"unconfigured","runners":[]});
+    reconcile().await.unwrap();
+    assert!(!live());
+    assert_eq!(
+        store
+            .build_result("t", "p", second)
+            .unwrap()
+            .unwrap()
+            .outcome,
+        releases::managed::Outcome::Failed {
+            code: "runner_access_revoked".into()
+        }
+    );
+}
+
+#[test]
+fn a_grant_snapshot_cannot_end_a_new_lease_but_expiry_does() {
+    use releases::managed::{ExecutionCapacity, Outcome, State};
+    let store = Store::open(":memory:").unwrap();
+    let mac = Uuid::new_v4();
+    let capacity = ExecutionCapacity {
+        binding: format!("runner:{mac}:1"),
+        capacity_key: format!("runner:{mac}"),
+        concurrency: 1,
+    };
+    let claim = |id: &str, now| {
+        store
+            .claim_build_with_execution(
+                "t",
+                "p",
+                id,
+                &format!("dispatch:{}", Uuid::new_v4()),
+                now,
+                60,
+                Some(&capacity),
+            )
+            .unwrap()
+            .unwrap()
+    };
+    // A fresh claim can win while the broker lookup is in flight.
+    let next = enqueue(&store, "p", "our_git", json!("studio"), 'c');
+    claim(&next, 20);
+    let closed = store
+        .close_revoked_runner_builds("t", "p", 21, || {
+            claim(&next, 80);
+            Ok(Default::default())
+        })
+        .unwrap();
+    assert!(closed.is_empty());
+    assert!(
+        store
+            .close_unfinishable_builds("t", "p", 139)
+            .unwrap()
+            .is_empty()
+    );
+    assert_eq!(
+        store
+            .close_unfinishable_builds("t", "p", 140)
+            .unwrap()
+            .len(),
+        1
+    );
+    let build = store.find_build("t", "p", &next).unwrap().unwrap();
+    assert_eq!(build.state, State::Failed);
+    let receipt = store.build_result("t", "p", &next).unwrap().unwrap();
+    assert_eq!(receipt.worker, "releases");
+    assert_eq!(
+        receipt.outcome,
+        Outcome::Failed {
+            code: "runner_lease_expired".into()
+        }
+    );
+    assert_eq!(
+        store
+            .execution_assignment("build", &next)
+            .unwrap()
+            .unwrap()
+            .expires_at,
+        0
+    );
+    assert!(store.pending_builds("t", "p", 100).unwrap().is_empty());
+    assert!(
+        store
+            .close_unfinishable_builds("t", "p", 141)
+            .unwrap()
+            .is_empty()
+    );
 }

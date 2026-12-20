@@ -464,9 +464,19 @@ Studio offers a `registered_runner` connection for an active runner with a
 project release grant. The binding is `runner:<runner_id>:<revision>` and the
 shared capacity key is `runner:<runner_id>`. A new claim needs a free slot,
 matching Darwin platform and `allow_releases: true`. One live operation can
-resume its original lease while the machine is busy. After expiry, claim with
-a fresh operation UUID. A previously registered build cannot switch to a
-tunnel or local execution.
+resume its original lease while the machine is busy. After expiry, a fresh
+operation UUID can reclaim the build until the next reconciliation pass.
+A previously registered build cannot switch to a tunnel or local execution.
+
+On each 30-second reconciliation pass, Releases fails a running Mac build
+with `runner_lease_expired` if its lease is missing or expired. For live Mac
+leases it checks Studio's project-scoped `runner-health` route through the
+managed source broker. Enable this route for each project using registered
+Macs. If the Mac no longer has release access, Releases fails the build with
+`runner_access_revoked`. The failed receipt and lease removal are atomic.
+Offline Macs retain their grants. If health is unavailable or inconsistent,
+Releases retries the check on the next pass. Lease expiry works independently
+of Studio. A completed or reassigned build keeps its newer result or lease.
 
 Releases checks the current grant and asks Studio for explicit
 `registered_runner: true` source approval for the frozen repository, branch,
@@ -545,10 +555,11 @@ unknown build answers 404. Worker and preparation-service credentials cannot
 abandon a build. Releases logs `managed build abandoned by operator:
 <tenant>/<project>/<id>`.
 
-Releases closes out a running build that can no longer finish. On each 30-second
-reconcile pass, a running build with no result, whose lease has expired, and
-that the project's current settings no longer accept is failed with one of these
-codes, and its receipt names the worker `releases`:
+[Registered Mac builds](#registered-mac-builds) have their own lease and
+revocation rules. For other workers, Releases checks every 30 seconds for
+unfinished builds whose lease has expired and whose project settings no
+longer allow them to run. Releases fails each such build and records the
+worker as `releases`. The failure code identifies the reason.
 
 - `expired_settings_changed`: the project now has another revision, mode or inputs.
 - `expired_project_disabled`: the project is disabled.
@@ -557,9 +568,8 @@ codes, and its receipt names the worker `releases`:
   input is no longer enrolled or enabled.
 
 Its lease row goes in the same transaction, so it holds no provider slot and
-leaves the pending list. A build with a live lease is never closed out, whatever
-the settings say, and an expired build that the settings still accept is left
-for a controller to claim again. Releases logs `managed build closed out:
+leaves the pending list. A settings change alone leaves a live lease intact.
+A controller can reclaim expired work that the settings still allow. Releases logs `managed build closed out:
 <tenant>/<project>/<id>: <code>`.
 
 Transfer only `build.json` and `source.tar` to the isolated sandbox, then run:
