@@ -356,6 +356,10 @@ using `pack_bytes` for received Git pack payloads. This excludes HTTP
 framing, advertisements and local materialization. Git writes its pack
 trace to a private temporary file only for the duration of the fetch. The
 journal contains counts without credentials, source names or pack contents.
+The scoped worker Git proxy applies the same route after build authorization.
+It records streamed `response_bytes` for `worker_refs` and `worker_upload_pack`
+separately because these include protocol framing. A connection or upstream
+server failure can fall back before streaming starts. A denial is final.
 
 Studio-created configuration uses `"credential_broker": "studio"` instead of
 `credential_env`. Set `RELEASES_SOURCE_BROKER_URL` to Studio's private

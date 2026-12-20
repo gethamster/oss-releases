@@ -65,16 +65,27 @@ pub(crate) fn local(remote: &str) -> Option<String> {
     mapped(remote, &env::var("RELEASES_OUR_GIT_ROUTE").ok()?)
 }
 
+impl Source {
+    /// An authenticated read route for this exact enrolled repository.
+    /// Callers must still resolve and send the current build credential.
+    pub fn local_read_route(&self) -> Option<String> {
+        if matches!(self.provider, Provider::OurGit)
+            && (self.credential_env.is_some() || self.credential_broker.is_some())
+        {
+            local(&self.remote)
+        } else {
+            None
+        }
+    }
+}
+
 pub(super) fn read(
     directory: &Path,
     args: &[&str],
     source: &Source,
     request: Request,
 ) -> Result<String, Box<dyn Error>> {
-    if matches!(source.provider, Provider::OurGit)
-        && (source.credential_env.is_some() || source.credential_broker.is_some())
-        && let Some(url) = local(&source.remote)
-    {
+    if let Some(url) = source.local_read_route() {
         let mut routed = args.to_vec();
         let remote = routed
             .iter_mut()
