@@ -63,8 +63,8 @@ pub(super) async fn download(
                 .ok_or(StatusCode::NOT_FOUND)?
                 .source
         };
-        let snapshot = source
-            .checkout(&build.source)
+        let snapshot = store
+            .checkout_source(&source, &build.source, false)
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let mut output = Bounded {
             file: tempfile::tempfile().map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?,
@@ -168,8 +168,8 @@ pub(super) async fn bundle(
             }
             configured.source
         };
-        let snapshot = source
-            .checkout_for_bundle(&revision)
+        let snapshot = store
+            .checkout_source(&source, &revision, true)
             .map_err(|_| StatusCode::BAD_GATEWAY)?;
         let file = snapshot.bundle().map_err(|_| StatusCode::BAD_GATEWAY)?;
         Ok((file, revision))

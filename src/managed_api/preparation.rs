@@ -118,11 +118,12 @@ pub(super) async fn enqueue(
         input
             .validate()
             .map_err(|_| StatusCode::UNPROCESSABLE_ENTITY)?;
+        let store = Store::open(api.database).map_err(|error| store_failure(error.as_ref()))?;
         input
-            .verify_source()
+            .verify_retained(Some(&store))
             .map_err(|error| source_failure(&scope, error.as_ref()))?;
-        Store::open(api.database)
-            .and_then(|store| store.enqueue_preparation(&input))
+        store
+            .enqueue_preparation(&input)
             .map(Json)
             .map_err(|error| store_failure(error.as_ref()).into())
     })

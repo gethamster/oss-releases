@@ -15,6 +15,8 @@ use tempfile::TempDir;
 mod archive;
 mod bundle;
 mod cache;
+pub(crate) mod transport;
+use transport::Request;
 mod credentials;
 mod github;
 mod spawn;
@@ -160,11 +162,15 @@ impl Snapshot {
     }
 }
 
-fn git(
+fn git(directory: &Path, args: &[&str], source: &Source) -> Result<String, Box<dyn Error>> {
+    run_git(directory, args, source, None)
+}
+
+fn run_git(
     directory: &Path,
     args: &[&str],
     source: &Source,
-    authenticate: bool,
+    remote: Option<(&str, Request)>,
 ) -> Result<String, Box<dyn Error>> {
     // An absolute program keeps posix_spawn: no copy of this process (spawn.rs).
     let path = std::env::var_os("PATH").unwrap_or_default();
@@ -176,6 +182,8 @@ fn git(
             "-c",
             "core.hooksPath=/dev/null",
             "-c",
+            "fetch.fsckObjects=true",
+            "-c",
             "credential.helper=",
             "-c",
             "http.followRedirects=false",
@@ -183,11 +191,14 @@ fn git(
         .args(args)
         .current_dir(directory)
         .env("GIT_TERMINAL_PROMPT", "0")
+        .env("GIT_NO_REPLACE_OBJECTS", "1")
         .env("GIT_CONFIG_GLOBAL", "/dev/null")
         .env("GIT_CONFIG_SYSTEM", "/dev/null")
         .stdin(Stdio::null())
         .stderr(Stdio::null());
-    if authenticate && let Some(token) = source.credential()? {
+    if let Some((url, _)) = remote
+        && let Some(token) = source.credential()?
+    {
         let header = match source.provider {
             Provider::Github => format!(
                 "Basic {}",
@@ -197,10 +208,7 @@ fn git(
         };
         command
             .env("GIT_CONFIG_COUNT", "1")
-            .env(
-                "GIT_CONFIG_KEY_0",
-                format!("http.{}.extraHeader", source.remote),
-            )
+            .env("GIT_CONFIG_KEY_0", format!("http.{url}.extraHeader"))
             .env("GIT_CONFIG_VALUE_0", format!("Authorization: {header}"));
     }
     #[cfg(unix)]
@@ -211,17 +219,30 @@ fn git(
     let mut output = tempfile::tempfile()?;
     command.stdout(Stdio::from(output.try_clone()?));
     let _slot = spawn::git_slot();
+    let transfer = remote.filter(|_| args.first() == Some(&"fetch"));
+    let pack = transfer.and_then(|_| transport::measure(&mut command));
     let mut child = command.spawn()?;
     // Restoring a large verified archive indexes its files on worker storage.
     // Keep remote requests short while allowing bounded local tree operations.
     let deadline = Instant::now()
-        + Duration::from_secs(if authenticate && source.remote.contains("://") {
+        + Duration::from_secs(if remote.is_some() && source.remote.contains("://") {
             30
         } else {
             300
         });
     loop {
         if let Some(status) = child.try_wait()? {
+            if let Some((url, request)) = transfer {
+                transport::record(
+                    pack,
+                    request.name(),
+                    if url == source.remote {
+                        "remote"
+                    } else {
+                        "loopback"
+                    },
+                );
+            }
             if !status.success() {
                 return Err("cannot read the configured source branch".into());
             }
@@ -294,14 +315,14 @@ impl Source {
         check_source_paths(paths)?;
         let mut args = vec!["ls-tree", "-z", "HEAD", "--"];
         args.extend(paths.iter().map(String::as_str));
-        let entries = git(snapshot.path(), &args, self, false)?;
+        let entries = git(snapshot.path(), &args, self)?;
         Ok(hex::encode(Sha256::digest(serde_json::to_vec(&(
             paths, entries,
         ))?)))
     }
 
     pub fn observe(&self) -> Result<Snapshot, Box<dyn Error>> {
-        self.snapshot(None, false)
+        self.snapshot(None, false, Request::Observe)
     }
 
     /// Observe the branch through a retained local copy under `cache`, so an
@@ -311,25 +332,17 @@ impl Source {
         let Some(root) = cache else {
             return self.observe();
         };
-        let reference = format!("refs/heads/{}", self.branch);
-        let retained = cache::refresh(self, root).and_then(|directory| {
-            let origin = directory.to_str().ok_or("source cache path is not UTF-8")?;
-            self.materialize(origin, cache::HEAD, reference, false, false)
-                .inspect_err(|_| {
-                    // A damaged copy must not fail every later observation.
-                    let _ = std::fs::remove_dir_all(&directory);
-                })
-        });
-        retained.or_else(|_| {
-            eprintln!("source cache unavailable; reading the source remote directly");
-            self.observe()
-        })
+        cache::Cache::refresh(self, root, Request::Observe)
+            .and_then(|cache| cache.materialize(self, None, false))
+            .or_else(|_| {
+                Request::Observe.cache("fallback");
+                self.observe()
+            })
     }
 
-    /// Materialize a previously retained merged revision, even after the branch
-    /// advances. Callers obtain this identity from the trusted build record.
+    /// Materialize a retained merged revision, even after the branch advances.
     pub fn checkout(&self, revision: &MergedRevision) -> Result<Snapshot, Box<dyn Error>> {
-        self.checkout_snapshot(revision, false)
+        self.checkout_snapshot(revision, false, None)
     }
 
     /// Retain reachable history when exporting a standalone Git bundle.
@@ -337,13 +350,14 @@ impl Source {
         &self,
         revision: &MergedRevision,
     ) -> Result<Snapshot, Box<dyn Error>> {
-        self.checkout_snapshot(revision, true)
+        self.checkout_snapshot(revision, true, None)
     }
 
     fn checkout_snapshot(
         &self,
         revision: &MergedRevision,
         complete: bool,
+        root: Option<&Path>,
     ) -> Result<Snapshot, Box<dyn Error>> {
         revision.validate()?;
         if revision.tenant_id != self.tenant_id
@@ -353,7 +367,23 @@ impl Source {
         {
             return Err("retained source does not belong to this project and branch".into());
         }
-        let snapshot = self.snapshot(Some(&revision.commit_sha), complete)?;
+        let request = if complete {
+            Request::Bundle
+        } else {
+            Request::Checkout
+        };
+        let pin = Some(revision.commit_sha.as_str());
+        if let Some(root) = root {
+            let hit = cache::Cache::refresh(self, root, request)
+                .and_then(|c| c.materialize(self, pin, complete));
+            if let Ok(snapshot) = hit
+                && &snapshot.revision == revision
+            {
+                return Ok(snapshot);
+            }
+            request.cache("fallback");
+        }
+        let snapshot = self.snapshot(pin, complete, request)?;
         if &snapshot.revision != revision {
             return Err("source objects differ from the retained merged revision".into());
         }
@@ -382,30 +412,32 @@ impl Source {
         let temporary;
         // Two projects may ask about one repository in the same pass. A retained
         // copy that cannot be refreshed now is not the answer: read the remote.
-        let directory = match cache.map(|root| cache::history(self, root)) {
+        let retained = match cache.map(|root| cache::Cache::refresh(self, root, Request::History)) {
             Some(Ok(directory)) => directory,
             _ => {
                 temporary = tempfile::tempdir()?;
-                cache::history(self, temporary.path())?
+                if cache.is_some() {
+                    Request::History.cache("fallback");
+                }
+                cache::Cache::refresh(self, temporary.path(), Request::History)?
             }
         };
+        let directory = retained.directory.as_path();
         // After a successful fetch these read only local objects: a failure
         // means the branch history does not contain the commit.
         if git(
-            &directory,
-            &["merge-base", "--is-ancestor", commit, cache::HISTORY],
+            directory,
+            &["merge-base", "--is-ancestor", commit, cache::HEAD],
             self,
-            false,
         )
         .is_err()
         {
             return Ok(None);
         }
         let tree_sha = git(
-            &directory,
+            directory,
             &["rev-parse", &format!("{commit}^{{tree}}")],
             self,
-            false,
         )?;
         let revision = MergedRevision {
             schema_version: 1,
@@ -457,48 +489,45 @@ impl Source {
         Ok(())
     }
 
-    fn snapshot(&self, target: Option<&str>, complete: bool) -> Result<Snapshot, Box<dyn Error>> {
+    fn snapshot(
+        &self,
+        target: Option<&str>,
+        complete: bool,
+        request: Request,
+    ) -> Result<Snapshot, Box<dyn Error>> {
         let reference = format!("refs/heads/{}", self.branch);
         let want = target.unwrap_or(&reference).to_owned();
-        self.materialize(&self.remote, &want, reference, complete, true)
+        self.materialize(&self.remote, &want, complete, Some(request))
     }
 
-    /// Check out `want` from `origin` and record it as the tip of `reference`.
+    /// Materialize an independent checkout with no borrowed object directories.
     fn materialize(
         &self,
         origin: &str,
         want: &str,
-        reference: String,
         complete: bool,
-        authenticate: bool,
+        request: Option<Request>,
     ) -> Result<Snapshot, Box<dyn Error>> {
         self.validate()?;
         let directory = tempfile::tempdir()?;
-        git(directory.path(), &["init", "--quiet"], self, false)?;
-        git(
-            directory.path(),
-            &["remote", "add", "origin", origin],
-            self,
-            false,
-        )?;
+        git(directory.path(), &["init", "--quiet"], self)?;
+        git(directory.path(), &["remote", "add", "origin", origin], self)?;
         let mut fetch = vec!["fetch", "--quiet", "--no-tags"];
         if !complete {
             fetch.push("--depth=1");
         }
-        fetch.extend(["origin", want]);
-        git(directory.path(), &fetch, self, authenticate)?;
+        fetch.extend([origin, want]);
+        if let Some(request) = request {
+            transport::read(directory.path(), &fetch, self, request)?;
+        } else {
+            git(directory.path(), &fetch, self)?;
+        }
         let commit_sha = git(
             directory.path(),
             &["rev-parse", "FETCH_HEAD^{commit}"],
             self,
-            false,
         )?;
-        let tree_sha = git(
-            directory.path(),
-            &["rev-parse", "FETCH_HEAD^{tree}"],
-            self,
-            false,
-        )?;
+        let tree_sha = git(directory.path(), &["rev-parse", "FETCH_HEAD^{tree}"], self)?;
         if !crate::git::valid_sha(&commit_sha) || !crate::git::valid_sha(&tree_sha) {
             return Err("source returned an invalid object identity".into());
         }
@@ -506,7 +535,6 @@ impl Source {
             directory.path(),
             &["checkout", "--quiet", "--detach", &commit_sha],
             self,
-            false,
         )?;
         Ok(Snapshot {
             directory,
@@ -515,10 +543,22 @@ impl Source {
                 tenant_id: self.tenant_id.clone(),
                 project_id: self.project_id.clone(),
                 repository_id: self.repository_id.clone(),
-                branch_ref: reference,
+                branch_ref: format!("refs/heads/{}", self.branch),
                 commit_sha,
                 tree_sha,
             },
         })
+    }
+}
+
+impl crate::store::Store {
+    /// Check out the frozen build input through this store's isolated source cache.
+    pub fn checkout_source(
+        &self,
+        source: &Source,
+        revision: &MergedRevision,
+        complete: bool,
+    ) -> Result<Snapshot, Box<dyn Error>> {
+        source.checkout_snapshot(revision, complete, self.cache_dir("sources").as_deref())
     }
 }

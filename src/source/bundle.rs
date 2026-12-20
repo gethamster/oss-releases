@@ -37,7 +37,6 @@ impl Snapshot {
             directory.path(),
             &["clone", "--quiet", "--no-checkout", &source.remote, "."],
             &source,
-            false,
         )?;
         git(
             directory.path(),
@@ -48,20 +47,9 @@ impl Snapshot {
                 "--no-dangling",
             ],
             &source,
-            false,
         )?;
-        let commit = git(
-            directory.path(),
-            &["rev-parse", "HEAD^{commit}"],
-            &source,
-            false,
-        )?;
-        let tree = git(
-            directory.path(),
-            &["rev-parse", "HEAD^{tree}"],
-            &source,
-            false,
-        )?;
+        let commit = git(directory.path(), &["rev-parse", "HEAD^{commit}"], &source)?;
+        let tree = git(directory.path(), &["rev-parse", "HEAD^{tree}"], &source)?;
         if commit != revision.commit_sha || tree != revision.tree_sha {
             return Err("source bundle differs from the frozen revision".into());
         }
@@ -69,7 +57,6 @@ impl Snapshot {
             directory.path(),
             &["checkout", "--quiet", "--detach", &commit],
             &source,
-            false,
         )?;
         Ok(Self {
             directory,
@@ -94,7 +81,6 @@ impl Snapshot {
             self.path(),
             &["rev-parse", "--is-shallow-repository"],
             &local,
-            false,
         )? != "false"
         {
             return Err("standalone source bundles require complete reachable history".into());

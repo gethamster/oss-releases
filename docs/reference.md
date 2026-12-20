@@ -327,11 +327,35 @@ Keep credentials in the authorized process environment, never in the URL or
 configuration file. The source reader consumes `credential_env`; it does not
 pass that credential to builds.
 
-Reconciliation and GitHub synchronization keep fetched Git objects in a `cache`
-directory beside the database, so an unchanged branch transfers no objects on
-later cycles. The cache holds one shallow snapshot per source branch and the
-synchronized history per mirrored project. Set `RELEASES_CACHE_DIR` to keep it
-on another volume. The cache is safe to delete; the next cycle fetches again.
+Reconciliation and GitHub synchronization retain Git objects beside the
+database, or under `RELEASES_CACHE_DIR` when configured. Stop readers before
+clearing this directory. Source copies are isolated by tenant, repository,
+provider, canonical remote, branch and shallow or complete history. Projects
+reading the same source serialize refresh and materialization under one
+filesystem lock. Each reuse checks the branch with current credentials.
+Pinned checkouts check membership in that fresh history, then require both
+the exact commit and tree. A missing ancestor at a shallow boundary or an
+unusable copy falls back to an authenticated fetch of the exact pin.
+
+On an installation that serves its own Git repositories, set
+`RELEASES_OUR_GIT_ROUTE=https://source.example/git/=http://127.0.0.1:8123/`
+on the managed service and source synchronization service. Replace both
+addresses with the installation's exact HTTPS prefix and authenticated
+loopback smart HTTP listener. The listener must enforce the same repository
+permissions and accept the same credentials. Only reads of literal
+`owner/repository.git` paths use this route. The canonical remote remains
+the credential broker identity and the fallback destination. Pushes keep
+their configured destination.
+
+Count journal events named `source_cache` by `request` and `result`.
+A hit means the authorized branch tip is current. A miss needs a refresh.
+A fallback means a direct read was needed, which can also happen on a
+current branch when the requested pin is older. A route fallback retries
+the canonical URL. Sum `source_transfer` events by `request` and `route`
+using `pack_bytes` for received Git pack payloads. This excludes HTTP
+framing, advertisements and local materialization. Git writes its pack
+trace to a private temporary file only for the duration of the fetch. The
+journal contains counts without credentials, source names or pack contents.
 
 Studio-created configuration uses `"credential_broker": "studio"` instead of
 `credential_env`. Set `RELEASES_SOURCE_BROKER_URL` to Studio's private

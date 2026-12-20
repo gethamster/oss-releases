@@ -95,7 +95,7 @@ impl Fixture {
 #[test]
 fn retained_repository_fetches_each_commit_once() {
     let f = Fixture::new();
-    let (dir, scratch) = workspace(&f.store(), &f.project).unwrap();
+    let (dir, scratch, lock) = workspace(&f.store(), &f.project).unwrap();
     assert!(
         scratch.is_none(),
         "a database on disk retains its repository"
@@ -103,7 +103,8 @@ fn retained_repository_fetches_each_commit_once() {
     fetch(&dir, &f.project.git_remote, &[&f.second], None).unwrap();
 
     // A later cycle opens the same repository and needs no remote at all.
-    let (again, _) = workspace(&f.store(), &f.project).unwrap();
+    drop(lock);
+    let (again, _, _lock) = workspace(&f.store(), &f.project).unwrap();
     assert_eq!(again, dir);
     fetch(
         &again,
