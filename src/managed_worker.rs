@@ -101,7 +101,7 @@ impl Archive {
         if self.output.try_exists()? {
             Snapshot::from_archive(build.source.clone(), fs::File::open(&self.output)?)?;
         } else {
-            let snapshot = project.source.checkout(&build.source)?;
+            let snapshot = store.checkout_source(&project.source, &build.source, false)?;
             let mut output = stage(&self.output)?;
             snapshot.archive(output.as_file_mut())?;
             output.as_file().sync_all()?;

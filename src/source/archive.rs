@@ -78,14 +78,13 @@ impl Snapshot {
             credential_broker: None,
             aliases: Vec::new(),
         };
-        git(directory.path(), &["init", "--quiet"], &source, false)?;
+        git(directory.path(), &["init", "--quiet"], &source)?;
         git(
             directory.path(),
             &["add", "--all", "--force", "--", "."],
             &source,
-            false,
         )?;
-        let tree = git(directory.path(), &["write-tree"], &source, false)?;
+        let tree = git(directory.path(), &["write-tree"], &source)?;
         if tree != revision.tree_sha {
             return Err("worker source archive differs from the approved tree".into());
         }

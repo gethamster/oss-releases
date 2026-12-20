@@ -279,6 +279,28 @@ pub fn retry(store: &Store, tenant: &str, project: &str, id: &str) -> Result<()>
     Ok(())
 }
 fn git(dir: &Path, args: &[&str], token: Option<&str>) -> Result<String> {
+    // Only read from the operator's exact smart HTTP route. Writes and
+    // upstream GitHub requests keep their original destinations.
+    if token.is_some()
+        && matches!(args.first(), Some(&"fetch" | &"ls-remote"))
+        && let Some((index, url)) = args.iter().enumerate().find_map(|(i, s)| {
+            if s.starts_with("https://github.com/") {
+                return None;
+            }
+            crate::source::transport::local(s).map(|url| (i, url))
+        })
+    {
+        let mut routed = args.to_vec();
+        routed[index] = &url;
+        if let Ok(output) = run_git(dir, &routed, token, true) {
+            return Ok(output);
+        }
+        eprintln!("source_cache request=sync result=route_fallback");
+    }
+    run_git(dir, args, token, false)
+}
+
+fn run_git(dir: &Path, args: &[&str], token: Option<&str>, local: bool) -> Result<String> {
     fence()?;
     use std::{
         io::Read,
@@ -339,13 +361,28 @@ fn git(dir: &Path, args: &[&str], token: Option<&str>) -> Result<String> {
         .env("GIT_CONFIG_SYSTEM", "/dev/null");
     c.stdout(Stdio::from(output.try_clone()?))
         .stderr(Stdio::from(diagnostics.try_clone()?));
+    if local {
+        c.env("NO_PROXY", "127.0.0.1");
+    }
+    let transfer = args.first() == Some(&"fetch");
+    let pack = if transfer {
+        crate::source::transport::measure(&mut c)
+    } else {
+        None
+    };
     let mut child = c.spawn()?;
     // The first fetch into a retained repository transfers full history once;
     // every other remote request stays short.
-    let transfer = args.first() == Some(&"fetch");
     let deadline = Instant::now() + Duration::from_secs(if transfer { 300 } else { 30 });
     loop {
         if let Some(status) = child.try_wait()? {
+            if transfer {
+                crate::source::transport::record(
+                    pack,
+                    "sync",
+                    if local { "loopback" } else { "remote" },
+                );
+            }
             if !status.success() {
                 use std::io::{Seek, SeekFrom};
                 diagnostics.seek(SeekFrom::Start(0))?;
@@ -392,11 +429,15 @@ fn git(dir: &Path, args: &[&str], token: Option<&str>) -> Result<String> {
 fn workspace(
     store: &Store,
     p: &ProjectConfig,
-) -> Result<(std::path::PathBuf, Option<tempfile::TempDir>)> {
+) -> Result<(std::path::PathBuf, Option<tempfile::TempDir>, std::fs::File)> {
     use sha2::{Digest, Sha256};
     let (path, scratch) = match store.cache_dir("sync") {
         Some(root) => {
-            let key = Sha256::digest(format!("{}\0{}", p.tenant_id, p.project_id));
+            let key = Sha256::digest(serde_json::to_vec(&(
+                &p.tenant_id,
+                &p.project_id,
+                &p.git_remote,
+            ))?);
             (root.join(hex::encode(key)), None)
         }
         None => {
@@ -405,8 +446,13 @@ fn workspace(
         }
     };
     std::fs::create_dir_all(&path)?;
+    let lock = std::fs::File::options()
+        .create(true)
+        .append(true)
+        .open(path.join("sync.lock"))?;
+    lock.lock()?;
     git(&path, &["init", "--quiet"], None)?;
-    Ok((path, scratch))
+    Ok((path, scratch, lock))
 }
 
 /// Fetch only commits this repository has not retained. The retained ref marks
@@ -424,8 +470,10 @@ fn fetch(dir: &Path, remote: &str, commits: &[&str], token: Option<&str>) -> Res
         })
         .collect();
     if missing.is_empty() {
+        eprintln!("source_cache request=sync result=hit");
         return Ok(());
     }
+    eprintln!("source_cache request=sync result=miss");
     let mut args = vec!["fetch", "--no-tags", remote];
     args.extend(&missing);
     git(dir, &args, token)?;
@@ -636,7 +684,7 @@ fn fast_forward_imported_main(
     writer: Option<&str>,
 ) -> Result<()> {
     let github = p.github.as_ref().ok_or("missing GitHub config")?;
-    let (directory, _scratch) = workspace(store, p)?;
+    let (directory, _scratch, _lock) = workspace(store, p)?;
     let dir = directory.as_path();
     let main = format!("refs/heads/{}", p.main_branch);
     let imported = format!("refs/heads/upstreams/github/base/{}", github.base_branch);
@@ -766,7 +814,7 @@ where
         }
         let lease = renew(store, p, &owner)?;
         let result = (|| -> Result<()> {
-            let (dir, _scratch) = workspace(store, p)?;
+            let (dir, _scratch, _lock) = workspace(store, p)?;
             let imported = importer(store, p, &dir);
             for job in status(store, &p.tenant_id, &p.project_id)?.publications {
                 let now = chrono::Utc::now().timestamp();

@@ -194,12 +194,21 @@ impl PreparationRequest {
     /// An error from a valid request is a source read that did not succeed now:
     /// the remote or its credential was not reachable, or the branch has moved.
     pub fn verify_source(&self) -> Result<(), Box<dyn Error>> {
+        self.verify_retained(None)
+    }
+
+    /// Verify each preparation input using this store's authenticated source cache.
+    pub fn verify_retained(&self, store: Option<&Store>) -> Result<(), Box<dyn Error>> {
         self.validate()?;
-        if self.source.observe()?.revision != self.revision {
+        let cache = store.and_then(|s| s.cache_dir("sources"));
+        if self.source.observe_retained(cache.as_deref())?.revision != self.revision {
             return Err("preparation source is no longer the selected branch tip".into());
         }
         for dependency in self.source_inputs.values() {
-            dependency.source.checkout(&dependency.revision)?;
+            match store {
+                Some(s) => s.checkout_source(&dependency.source, &dependency.revision, false)?,
+                None => dependency.source.checkout(&dependency.revision)?,
+            };
         }
         Ok(())
     }
