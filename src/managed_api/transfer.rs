@@ -388,7 +388,14 @@ async fn proxy_git(
             request = request.header(name, value);
         }
     }
-    let upstream = request.send().await.map_err(|_| StatusCode::BAD_GATEWAY)?;
+    let (upstream, route) = git_upstream(
+        &client,
+        request.build().map_err(|_| StatusCode::BAD_GATEWAY)?,
+        source.local_read_route(),
+        &path,
+    )
+    .await?;
+    log.detail("git_route", route);
     log.detail("upstream_status", upstream.status().as_u16());
     let mut response = Response::builder()
         .status(upstream.status())
@@ -396,8 +403,76 @@ async fn proxy_git(
     if let Some(value) = upstream.headers().get("content-type") {
         response = response.header("content-type", value);
     }
+    // Smart HTTP carries protocol framing, so count response bytes separately
+    // from Git's pack payload metric. Keep streaming without buffering a pack.
+    use futures_util::StreamExt;
+    let mut counter = GitResponseBytes {
+        route,
+        request: if path == "info/refs" {
+            "worker_refs"
+        } else {
+            "worker_upload_pack"
+        },
+        bytes: 0,
+    };
+    let stream = upstream
+        .bytes_stream()
+        .inspect(move |chunk| counter.add(chunk));
     response
-        .body(Body::from_stream(upstream.bytes_stream()))
+        .body(Body::from_stream(stream))
+        .map_err(|_| StatusCode::BAD_GATEWAY)
+}
+
+struct GitResponseBytes {
+    route: &'static str,
+    request: &'static str,
+    bytes: u64,
+}
+
+impl GitResponseBytes {
+    fn add(&mut self, chunk: &Result<Bytes, reqwest::Error>) {
+        if let Ok(chunk) = chunk {
+            self.bytes += chunk.len() as u64;
+        }
+    }
+}
+
+impl Drop for GitResponseBytes {
+    fn drop(&mut self) {
+        eprintln!(
+            "source_transfer request={} route={} response_bytes={}",
+            self.request, self.route, self.bytes
+        );
+    }
+}
+
+async fn git_upstream(
+    client: &reqwest::Client,
+    request: reqwest::Request,
+    local: Option<String>,
+    path: &str,
+) -> Result<(reqwest::Response, &'static str), StatusCode> {
+    // Clone only the bounded upload-pack negotiation. Both attempts carry
+    // the same scoped credential. Never replay a partially delivered stream.
+    if let Some(base) = local
+        && request.headers().contains_key("authorization")
+        && let Some(mut routed) = request.try_clone()
+    {
+        let mut url =
+            url::Url::parse(&format!("{base}/{path}")).map_err(|_| StatusCode::BAD_GATEWAY)?;
+        url.set_query(request.url().query());
+        *routed.url_mut() = url;
+        if let Ok(response) = client.execute(routed).await
+            && !response.status().is_server_error()
+        {
+            return Ok((response, "loopback"));
+        }
+        eprintln!("source_cache request=worker_git result=route_fallback");
+    }
+    client
+        .execute(request)
+        .await
+        .map(|response| (response, "remote"))
         .map_err(|_| StatusCode::BAD_GATEWAY)
 }
 
@@ -581,6 +656,60 @@ fn open_spool(root: PathBuf) -> Result<ArtifactStore, StatusCode> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn worker_git_preserves_auth_and_never_retries_a_denial() {
+        use axum::{Router, routing::post};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let app = Router::new()
+            .route(
+                "/repo/git-upload-pack",
+                post(|headers: HeaderMap, body: Bytes| async move {
+                    assert_eq!(headers["authorization"], "Bearer fixture");
+                    assert_eq!(headers["git-protocol"], "version=2");
+                    assert_eq!(body.as_ref(), b"want");
+                    StatusCode::FORBIDDEN
+                }),
+            )
+            .route(
+                "/down/git-upload-pack",
+                post(|| async { StatusCode::BAD_GATEWAY }),
+            )
+            .route(
+                "/canonical/git-upload-pack",
+                post(|body: Bytes| async move {
+                    assert_eq!(body.as_ref(), b"want");
+                    StatusCode::OK
+                }),
+            );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let request = || {
+            client
+                .post(format!("{base}/canonical/git-upload-pack"))
+                .bearer_auth("fixture")
+                .header("git-protocol", "version=2")
+                .body("want")
+                .build()
+                .unwrap()
+        };
+        for (repo, expected, route) in [
+            ("repo", StatusCode::FORBIDDEN, "loopback"),
+            ("down", StatusCode::OK, "remote"),
+        ] {
+            let (result, selected) = git_upstream(
+                &client,
+                request(),
+                Some(format!("{base}/{repo}")),
+                "git-upload-pack",
+            )
+            .await
+            .unwrap();
+            assert_eq!((result.status(), selected), (expected, route));
+        }
+        server.abort();
+    }
 
     #[test]
     fn transfer_tokens_are_bound_to_scope_job_and_claim() {
