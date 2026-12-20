@@ -1,19 +1,12 @@
 //! Close out running builds that can no longer finish.
 //!
-//! A worker holds a running build through its lease. When the lease expires,
-//! a controller normally claims the build again and runs it. It cannot when the
-//! project's current settings no longer authorize the build: the claim is
-//! refused, so before this the build stayed `running` with no result forever.
-//! Such a build is failed here, with a code that says why.
-//!
-//! A build with a live lease is never touched, whatever the settings say: its
-//! worker may still finish it. An expired lease cannot be renewed and its
-//! worker's result is refused, so closing the build changes nothing that could
-//! still happen.
+//! Ordinary workers can reclaim expired builds while settings still allow them.
+//! Registered Macs have an additional boundary. A lost lease ends the signed
+//! job, and Studio can withdraw the project grant before the lease expires.
 use super::{Build, Mode, State};
 use crate::store::Store;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
-use std::error::Error;
+use std::{collections::BTreeSet, error::Error};
 
 /// The project now has different settings (a new revision, mode or inputs).
 pub const EXPIRED_SETTINGS_CHANGED: &str = "expired_settings_changed";
@@ -23,6 +16,11 @@ pub const EXPIRED_PROJECT_DISABLED: &str = "expired_project_disabled";
 pub const EXPIRED_PREPARATION_RELEASED: &str = "expired_preparation_released";
 /// A project that supplies a declared source input is no longer enrolled or enabled.
 pub const EXPIRED_SOURCE_INPUT_WITHDRAWN: &str = "expired_source_input_withdrawn";
+
+/// The Mac no longer has permission to run release builds for this project.
+pub const RUNNER_ACCESS_REVOKED: &str = "runner_access_revoked";
+/// A registered Mac build lost its controller lease.
+pub const RUNNER_LEASE_EXPIRED: &str = "runner_lease_expired";
 
 /// The worker name on the receipt of a build Releases closed out itself.
 pub const CLOSED_BY_RELEASES: &str = "releases";
@@ -35,11 +33,61 @@ pub struct ClosedBuild {
 }
 
 impl Store {
+    /// Check live Mac leases against the capacity keys of all project grants.
+    /// Read the leases first so an old snapshot cannot cancel a new assignment.
+    pub fn close_revoked_runner_builds(
+        &self,
+        tenant: &str,
+        project: &str,
+        now: i64,
+        grants: impl FnOnce() -> Result<BTreeSet<String>, Box<dyn Error>>,
+    ) -> Result<Vec<ClosedBuild>, Box<dyn Error>> {
+        let leases = {
+            let mut query = self.conn.prepare(
+                "SELECT b.id, l.token, a.capacity_key FROM managed_builds b
+                 JOIN managed_build_leases l ON l.build_id=b.id
+                 JOIN managed_execution_assignments a ON a.kind='build' AND a.job_id=b.id
+                 WHERE b.tenant_id=?1 AND b.project_id=?2 AND l.expires_at>?3
+                   AND a.capacity_key GLOB 'runner:*' AND json_extract(b.record_json,'$.state')='running'",
+            )?;
+            query
+                .query_map(params![tenant, project, now], |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                    ))
+                })?
+                .collect::<Result<Vec<_>, _>>()?
+        };
+        let mut closed = Vec::new();
+        if leases.is_empty() {
+            return Ok(closed);
+        }
+        // Offline Macs remain in this list. A failed broker read is not a revocation.
+        let active = grants()?;
+        for (id, token, key) in leases {
+            if active.contains(&key) {
+                continue;
+            }
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            if !self.has_live_build_claim(tenant, project, &id, &token, now)? {
+                continue;
+            }
+            let Some(build) = self.find_build(tenant, project, &id)? else {
+                continue;
+            };
+            let code = RUNNER_ACCESS_REVOKED;
+            super::results::record_closure(&tx, build, CLOSED_BY_RELEASES, code, now)?;
+            tx.commit()?;
+            closed.push(ClosedBuild { id, code });
+        }
+        Ok(closed)
+    }
+
     /// Fail the running builds of one project whose lease has expired and that
-    /// the current settings no longer authorize. Each gets a failed receipt
-    /// with an `expired_*` code; its lease row goes, so it holds no slot and
-    /// leaves the pending list. Builds with a live lease, builds a controller
-    /// can still reclaim, and builds of a project with no record are left alone.
+    /// are registered Mac jobs or no longer allowed by current settings.
+    /// A failed receipt ends the lease and removes the build from the queue.
     /// An unreadable project record stops the pass with its error.
     pub fn close_unfinishable_builds(
         &self,
@@ -110,8 +158,14 @@ impl Store {
         Ok((build.state == State::Running).then_some(build))
     }
 
-    /// Why no controller can claim this build again, or `None` when one can.
+    /// Why Releases should close this expired build instead of leaving it for retry.
     fn unfinishable_reason(&self, build: &Build) -> Result<Option<&'static str>, Box<dyn Error>> {
+        if self
+            .execution_assignment("build", &build.id)?
+            .is_some_and(|a| a.registered_runner())
+        {
+            return Ok(Some(RUNNER_LEASE_EXPIRED));
+        }
         if build.configuration.preparation.is_some() {
             let current = self.accepts_managed_build(build)?;
             return Ok((!current).then_some(EXPIRED_PREPARATION_RELEASED));

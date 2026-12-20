@@ -7,6 +7,47 @@ use uuid::Uuid;
 
 pub(super) const LIMIT: usize = 8 * 1024 * 1024;
 
+/// The execution list omits offline Macs. Project health includes all active
+/// release grants, even while a runner reconnects.
+pub(super) fn grants(
+    tenant: &str,
+    project: &str,
+    token: &str,
+) -> Result<BTreeSet<String>, Box<dyn Error>> {
+    #[derive(Deserialize)]
+    struct Health {
+        state: String,
+        runners: Vec<Runner>,
+    }
+    #[derive(Deserialize)]
+    struct Runner {
+        id: String,
+        online: bool,
+    }
+    let base = std::env::var("RELEASES_SOURCE_BROKER_URL")?;
+    let value = execution::broker_get(&base, tenant, project, "runner-health", token, 131_072)
+        .map_err(|_| "runner health unavailable")?;
+    let health: Health = serde_json::from_value(value)?;
+    let expected = if health.runners.is_empty() {
+        "unconfigured"
+    } else if health.runners.iter().any(|r| r.online) {
+        "online"
+    } else {
+        "offline"
+    };
+    if health.state != expected {
+        return Err("inconsistent runner health".into());
+    }
+    let mut keys = BTreeSet::new();
+    for runner in health.runners {
+        let id = Uuid::parse_str(&runner.id)?;
+        if id.is_nil() || !keys.insert(format!("runner:{id}")) {
+            return Err("invalid runner health identity".into());
+        }
+    }
+    Ok(keys)
+}
+
 pub(super) fn compatible(candidate: &Value, platform: &str) -> bool {
     let Some(id) = candidate["runner_id"]
         .as_str()

@@ -22,10 +22,12 @@ fn reason(step: &str, error: &dyn std::error::Error) -> String {
 
 pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, String> {
     let path = api.database.clone();
+    let token = api.token.clone();
     let api_spool = api.artifact_spool.clone();
     let scope = scope.clone();
     tokio::task::spawn_blocking(move || {
         let store = Store::open(path).map_err(|e| reason("opening the store", e.as_ref()))?;
+        close_unfinishable(&store, &scope, &token);
         if let Some(root) = &api_spool {
             let spool =
                 releases::managed::ArtifactStore::open(root, releases::managed::MAX_ARTIFACT_BYTES)
@@ -51,7 +53,6 @@ pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, Stri
                 invalid.alert();
             }
         }
-        close_unfinishable(&store, &scope);
         let project = match store.managed_project(&scope.tenant_id, &scope.project_id) {
             Ok(Some(project)) => project,
             Ok(None) => return Ok(None),
@@ -77,21 +78,29 @@ pub(super) async fn once(api: &Api, scope: &Scope) -> Result<Option<Build>, Stri
 
 /// Fail running builds that can no longer finish, so they free their place in
 /// the queue and say why. A failure here never stops this project's reconcile.
-fn close_unfinishable(store: &Store, scope: &Scope) {
+fn close_unfinishable(store: &Store, scope: &Scope, token: &str) {
     let (tenant, project) = (&scope.tenant_id, &scope.project_id);
-    match store.close_unfinishable_builds(tenant, project, chrono::Utc::now().timestamp()) {
-        Ok(closed) => {
-            for build in closed {
-                eprintln!(
-                    "managed build closed out: {tenant}/{project}/{}: {}",
-                    build.id, build.code
-                );
+    let now = chrono::Utc::now().timestamp();
+    for result in [
+        store.close_unfinishable_builds(tenant, project, now),
+        store.close_revoked_runner_builds(tenant, project, now, || {
+            super::runner::grants(tenant, project, token)
+        }),
+    ] {
+        match result {
+            Ok(closed) => {
+                for build in closed {
+                    eprintln!(
+                        "managed build closed out: {tenant}/{project}/{}: {}",
+                        build.id, build.code
+                    );
+                }
             }
+            Err(error) => match error.downcast::<InvalidRecord>() {
+                Ok(invalid) => invalid.alert(),
+                Err(_) => eprintln!("managed build close-out failed for {tenant}/{project}"),
+            },
         }
-        Err(error) => match error.downcast::<InvalidRecord>() {
-            Ok(invalid) => invalid.alert(),
-            Err(_) => eprintln!("managed build close-out failed for {tenant}/{project}"),
-        },
     }
 }
 
