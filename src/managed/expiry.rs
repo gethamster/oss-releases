@@ -2,7 +2,8 @@
 //!
 //! Ordinary workers can reclaim expired builds while settings still allow them.
 //! Registered Macs have an additional boundary. A lost lease ends the signed
-//! job, and Studio can withdraw the project grant before the lease expires.
+//! job, Studio can withdraw the project grant, and new project settings can
+//! replace the ones the job was signed for, all before the lease expires.
 use super::{Build, Mode, State};
 use crate::store::Store;
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
@@ -32,6 +33,13 @@ pub struct ClosedBuild {
     pub code: &'static str,
 }
 
+/// The live lease of a running registered Mac build.
+struct RunnerLease {
+    build_id: String,
+    token: String,
+    capacity_key: String,
+}
+
 impl Store {
     /// Check live Mac leases against the capacity keys of all project grants.
     /// Read the leases first so an old snapshot cannot cancel a new assignment.
@@ -42,34 +50,18 @@ impl Store {
         now: i64,
         grants: impl FnOnce() -> Result<BTreeSet<String>, Box<dyn Error>>,
     ) -> Result<Vec<ClosedBuild>, Box<dyn Error>> {
-        let leases = {
-            let mut query = self.conn.prepare(
-                "SELECT b.id, l.token, a.capacity_key FROM managed_builds b
-                 JOIN managed_build_leases l ON l.build_id=b.id
-                 JOIN managed_execution_assignments a ON a.kind='build' AND a.job_id=b.id
-                 WHERE b.tenant_id=?1 AND b.project_id=?2 AND l.expires_at>?3
-                   AND a.capacity_key GLOB 'runner:*' AND json_extract(b.record_json,'$.state')='running'",
-            )?;
-            query
-                .query_map(params![tenant, project, now], |row| {
-                    Ok((
-                        row.get::<_, String>(0)?,
-                        row.get::<_, String>(1)?,
-                        row.get::<_, String>(2)?,
-                    ))
-                })?
-                .collect::<Result<Vec<_>, _>>()?
-        };
+        let leases = self.live_runner_leases(tenant, project, now)?;
         let mut closed = Vec::new();
         if leases.is_empty() {
             return Ok(closed);
         }
         // Offline Macs remain in this list. A failed broker read is not a revocation.
         let active = grants()?;
-        for (id, token, key) in leases {
-            if active.contains(&key) {
+        for lease in leases {
+            if active.contains(&lease.capacity_key) {
                 continue;
             }
+            let (id, token) = (lease.build_id, lease.token);
             let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
             if !self.has_live_build_claim(tenant, project, &id, &token, now)? {
                 continue;
@@ -83,6 +75,68 @@ impl Store {
             closed.push(ClosedBuild { id, code });
         }
         Ok(closed)
+    }
+
+    /// Fail the running Mac builds of one project that its current settings no
+    /// longer allow, while their lease is still live. Releases already refuses
+    /// every call for such a build, its result included, so the lease would only
+    /// keep the Mac from other work.
+    pub fn close_replaced_runner_builds(
+        &self,
+        tenant: &str,
+        project: &str,
+        now: i64,
+    ) -> Result<Vec<ClosedBuild>, Box<dyn Error>> {
+        let leases = self.live_runner_leases(tenant, project, now)?;
+        let mut closed = Vec::new();
+        for lease in leases {
+            let (id, token) = (lease.build_id, lease.token);
+            // Settings are read under the writer lock, so they cannot change
+            // between this decision and the receipt.
+            let tx = Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)?;
+            if !self.has_live_build_claim(tenant, project, &id, &token, now)? {
+                continue;
+            }
+            let Some(build) = self.find_build(tenant, project, &id)? else {
+                continue;
+            };
+            // The same question that every call for the build is refused by.
+            if self.accepts_managed_build(&build)? {
+                continue;
+            }
+            let code = self
+                .withdrawn_reason(&build)?
+                .unwrap_or(EXPIRED_SETTINGS_CHANGED);
+            super::results::record_closure(&tx, build, CLOSED_BY_RELEASES, code, now)?;
+            tx.commit()?;
+            closed.push(ClosedBuild { id, code });
+        }
+        Ok(closed)
+    }
+
+    fn live_runner_leases(
+        &self,
+        tenant: &str,
+        project: &str,
+        now: i64,
+    ) -> Result<Vec<RunnerLease>, Box<dyn Error>> {
+        let mut query = self.conn.prepare(
+            "SELECT b.id, l.token, a.capacity_key FROM managed_builds b
+             JOIN managed_build_leases l ON l.build_id=b.id
+             JOIN managed_execution_assignments a ON a.kind='build' AND a.job_id=b.id
+             WHERE b.tenant_id=?1 AND b.project_id=?2 AND l.expires_at>?3
+               AND a.capacity_key GLOB 'runner:*' AND json_extract(b.record_json,'$.state')='running'",
+        )?;
+        let rows = query
+            .query_map(params![tenant, project, now], |row| {
+                Ok(RunnerLease {
+                    build_id: row.get(0)?,
+                    token: row.get(1)?,
+                    capacity_key: row.get(2)?,
+                })
+            })?
+            .collect::<Result<_, _>>()?;
+        Ok(rows)
     }
 
     /// Fail the running builds of one project whose lease has expired and that
@@ -166,6 +220,11 @@ impl Store {
         {
             return Ok(Some(RUNNER_LEASE_EXPIRED));
         }
+        self.withdrawn_reason(build)
+    }
+
+    /// Why the project's current settings no longer allow this build, if they do not.
+    fn withdrawn_reason(&self, build: &Build) -> Result<Option<&'static str>, Box<dyn Error>> {
         if build.configuration.preparation.is_some() {
             let current = self.accepts_managed_build(build)?;
             return Ok((!current).then_some(EXPIRED_PREPARATION_RELEASED));

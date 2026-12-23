@@ -61,6 +61,20 @@ fn enqueue_with(
         .id
 }
 
+/// Save the project's settings again as a new revision, as an operator would.
+fn replace_settings(store: &Store, project: &str) {
+    replace_mode(store, project, "build_only");
+}
+
+fn replace_mode(store: &Store, project: &str, mode: &str) {
+    let current = store.managed_project("t", project).unwrap().unwrap();
+    let mut settings = serde_json::to_value(current).unwrap();
+    settings["revision"] = json!(settings["revision"].as_u64().unwrap() + 1);
+    settings["mode"] = json!(mode);
+    let next = serde_json::from_value::<Project>(settings).unwrap();
+    store.configure_project(&next).unwrap();
+}
+
 async fn start_broker(
     grant: Arc<Mutex<Value>>,
     approval: Arc<Mutex<Value>>,
@@ -233,7 +247,7 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
     };
     let base_input = finished("base", 'f', json!({}));
     let inputs = finished("input", 'e', base_input);
-    let user = enqueue_with(&store, "user", "our_git", Value::Null, 'd', inputs);
+    let user = enqueue_with(&store, "user", "our_git", Value::Null, 'd', inputs.clone());
     let op = Uuid::new_v4();
     for unapproved in ["d", "e", "f"] {
         *approval.lock().unwrap() = json!({"approved":true,"refuse":unapproved});
@@ -535,6 +549,88 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
             code: "runner_access_revoked".into()
         }
     );
+
+    // New project settings end a Mac build too, and the Mac is free at once.
+    *health.lock().unwrap() =
+        json!({"state":"offline","runners":[{"id":runner.to_string(),"online":false}]});
+    let id = enqueue(&store, "p", "our_git", Value::Null, '4');
+    let op = Uuid::new_v4();
+    let held = claim("p", &id, op).await.unwrap();
+    assert!(!held.json::<Value>().await.unwrap().is_null());
+    reconcile().await.unwrap();
+    assert!(store.build_result("t", "p", &id).unwrap().is_none());
+    replace_settings(&store, "p");
+    let refused = claim("p", &id, op).await.unwrap().status();
+    assert_eq!(refused, StatusCode::FORBIDDEN);
+    reconcile().await.unwrap();
+    assert_eq!(
+        store.build_result("t", "p", &id).unwrap().unwrap().outcome,
+        releases::managed::Outcome::Failed {
+            code: "expired_settings_changed".into()
+        }
+    );
+    let next = enqueue_with(&store, "user", "our_git", Value::Null, '6', inputs);
+    let held = claim("user", &next, Uuid::new_v4()).await.unwrap();
+    assert_eq!(held.json::<Value>().await.unwrap()["build"]["id"], next);
+}
+
+#[test]
+fn replaced_settings_free_the_mac_at_once_and_leave_other_work_alone() {
+    use releases::managed::{ExecutionCapacity, Outcome, State};
+    let store = Store::open(":memory:").unwrap();
+    let mac = Uuid::new_v4();
+    let capacity = ExecutionCapacity {
+        binding: format!("runner:{mac}:1"),
+        capacity_key: format!("runner:{mac}"),
+        concurrency: 1,
+    };
+    let claim = |project: &str, id: &str, execution| {
+        let worker = format!("dispatch:{}", Uuid::new_v4());
+        store
+            .claim_build_with_execution("t", project, id, &worker, 20, 3600, execution)
+            .unwrap()
+    };
+    let first = enqueue(&store, "p", "our_git", json!("studio"), 'c');
+    let waiting = enqueue(&store, "other", "our_git", json!("studio"), 'd');
+    let local = enqueue(&store, "local", "our_git", json!("studio"), 'e');
+    claim("p", &first, Some(&capacity)).unwrap();
+    claim("local", &local, None).unwrap();
+    assert!(claim("other", &waiting, Some(&capacity)).is_none());
+    let close = |project: &str| {
+        store
+            .close_replaced_runner_builds("t", project, 30)
+            .unwrap()
+    };
+    assert!(close("p").is_empty(), "its settings still hold");
+
+    replace_settings(&store, "p");
+    replace_settings(&store, "local");
+    assert!(close("other").is_empty(), "another project's settings");
+    assert!(close("local").is_empty(), "not a registered Mac");
+    let closed = close("p");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(
+        (closed[0].id.as_str(), closed[0].code),
+        (first.as_str(), "expired_settings_changed")
+    );
+    assert!(close("p").is_empty(), "only once");
+
+    let build = store.find_build("t", "p", &first).unwrap().unwrap();
+    assert_eq!(build.state, State::Failed);
+    let receipt = store.build_result("t", "p", &first).unwrap().unwrap();
+    assert_eq!(receipt.worker, "releases");
+    assert_eq!(
+        receipt.outcome,
+        Outcome::Failed {
+            code: "expired_settings_changed".into()
+        }
+    );
+    assert!(claim("other", &waiting, Some(&capacity)).is_some());
+
+    replace_mode(&store, "other", "disabled");
+    let closed = close("other");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].code, "expired_project_disabled");
 }
 
 #[test]

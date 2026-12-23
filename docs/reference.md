@@ -473,7 +473,13 @@ with `runner_lease_expired` if its lease is missing or expired. For live Mac
 leases it checks Studio's project-scoped `runner-health` route through the
 managed source broker. Enable this route for each project using registered
 Macs. If the Mac no longer has release access, Releases fails the build with
-`runner_access_revoked`. The failed receipt and lease removal are atomic.
+`runner_access_revoked`. If the project's settings no longer allow the build,
+Releases fails it with one of the `expired_` codes under
+[Managed worker handoff](#managed-worker-handoff), even while its lease is live, because every call
+for it is already refused. That ends the reservation. The Mac takes its next
+build once it is done with the old one, or has stopped it because the
+controller was silent for ten minutes. It never runs two.
+The failed receipt and lease removal are atomic.
 Offline Macs retain their grants. If health is unavailable or inconsistent,
 Releases retries the check on the next pass. Lease expiry works independently
 of Studio. A completed or reassigned build keeps its newer result or lease.
@@ -585,7 +591,8 @@ worker as `releases`. The failure code identifies the reason.
   input is no longer enrolled or enabled.
 
 Its lease row goes in the same transaction, so it holds no provider slot and
-leaves the pending list. A settings change alone leaves a live lease intact.
+leaves the pending list. Except on a registered Mac, a settings change alone
+leaves a live lease intact.
 A controller can reclaim expired work that the settings still allow. Releases logs `managed build closed out:
 <tenant>/<project>/<id>: <code>`.
 
