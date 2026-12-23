@@ -263,34 +263,33 @@ async fn an_unapproved_tip_yields_to_the_newest_approved_commit() {
     let (_, newest) = reconcile("follows").await;
     assert_eq!(newest["source"]["commit_sha"], tip);
 
-    // A newer commit is approved and queued while a slow pass still looks for an
-    // approved one: the slow pass must not queue an older commit behind it.
-    let older = commit(&source, "older approved");
-    let unapproved = commit(&source, "unapproved tip");
-    let gate = Arc::new(tokio::sync::Notify::new());
-    let reached = Arc::new(tokio::sync::Notify::new());
-    approved
-        .lock()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .push(older.clone());
-    *slow.lock().unwrap() = Some((older.clone(), reached.clone(), gate.clone()));
-    let pass = tokio::spawn(reconcile("whole"));
-    reached.notified().await;
-    let latest = commit(&source, "latest approved");
-    approved
-        .lock()
-        .unwrap()
-        .as_mut()
-        .unwrap()
-        .push(latest.clone());
-    let (_, fast) = reconcile("whole").await;
-    assert_eq!(fast["source"]["commit_sha"], latest, "tip was {unapproved}");
-    gate.notify_one();
-    assert_eq!(pass.await.unwrap(), (StatusCode::OK, Value::Null));
-    let (_, after) = reconcile("whole").await;
-    assert_eq!(after["id"], fast["id"]);
-    assert_eq!(after["state"], "queued");
+    // A newer commit is approved and queued while a slow pass still waits for the
+    // answer about an older one: it must not queue that older commit behind it. The
+    // older one is below an unapproved tip first, and the approved tip itself then.
+    for (round, unapproved_tip) in [("a", true), ("b", false)] {
+        let approve = |commit: &String| {
+            let mut approved = approved.lock().unwrap();
+            approved.as_mut().unwrap().push(commit.clone());
+        };
+        let older = commit(&source, &format!("older approved {round}"));
+        approve(&older);
+        if unapproved_tip {
+            commit(&source, "unapproved tip");
+        }
+        let gate = Arc::new(tokio::sync::Notify::new());
+        let reached = Arc::new(tokio::sync::Notify::new());
+        *slow.lock().unwrap() = Some((older.clone(), reached.clone(), gate.clone()));
+        let pass = tokio::spawn(reconcile("whole"));
+        reached.notified().await;
+        let latest = commit(&source, &format!("latest approved {round}"));
+        approve(&latest);
+        let (_, fast) = reconcile("whole").await;
+        assert_eq!(fast["source"]["commit_sha"], latest);
+        gate.notify_one();
+        assert_eq!(pass.await.unwrap(), (StatusCode::OK, Value::Null));
+        let (_, after) = reconcile("whole").await;
+        assert_eq!(after["id"], fast["id"]);
+        assert_eq!(after["state"], "queued");
+    }
     drop(server);
 }

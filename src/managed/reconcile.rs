@@ -85,13 +85,17 @@ impl Project {
         Ok(None)
     }
 
-    /// The place of this project's newest build in the queue, to see whether one was added.
-    fn newest_build(&self, store: &Store) -> Result<Option<i64>, Box<dyn Error>> {
-        Ok(store.conn.query_row(
-            "SELECT MAX(rowid) FROM managed_builds WHERE tenant_id=?1 AND project_id=?2",
-            rusqlite::params![self.source.tenant_id, self.source.project_id],
-            |row| row.get(0),
-        )?)
+    /// This project's newest build, to see whether one was queued meanwhile.
+    fn newest_build(&self, store: &Store) -> Result<Option<String>, Box<dyn Error>> {
+        use rusqlite::OptionalExtension;
+        Ok(store
+            .conn
+            .query_row(
+                "SELECT id FROM managed_builds WHERE tenant_id=?1 AND project_id=?2 ORDER BY rowid DESC LIMIT 1",
+                rusqlite::params![self.source.tenant_id, self.source.project_id],
+                |row| row.get(0),
+            )
+            .optional()?)
     }
 
     /// The configured inputs. A name the recipe declares is left out: the
@@ -372,9 +376,10 @@ impl Project {
         {
             return Ok(None);
         }
-        // The search above takes time. A build that another pass queued meanwhile is
-        // of a newer commit, and one queued after it would replace it for good.
-        if passed_over.is_some() && self.newest_build(store)? != newest_build {
+        // Asking for an approval takes time, also about an approved tip. A build that
+        // another pass queued meanwhile is of a newer commit, and one queued after it
+        // would replace it for good.
+        if self.follow_approved_source && self.newest_build(store)? != newest_build {
             return Ok(None);
         }
         if let Some(fingerprint) = &fingerprint {
