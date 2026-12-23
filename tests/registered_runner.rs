@@ -104,8 +104,8 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let database = root.join("db");
-    let scopes = ["p", "other", "outside", "unknown"]
-        .map(|project| json!({"tenant_id":"t","project_id":project}));
+    let scopes =
+        ["p", "other", "outside"].map(|project| json!({"tenant_id":"t","project_id":project}));
     std::fs::write(root.join("scopes"), serde_json::to_vec(&scopes).unwrap()).unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -162,7 +162,6 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
     };
     for (project, provider, broker) in [
         ("outside", "github", json!("studio")),
-        ("unknown", "our_git", Value::Null),
         ("other", "our_git", json!("studio")),
     ] {
         let id = enqueue(&store, project, provider, broker, 'd');
@@ -174,17 +173,15 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
                 .is_client_error()
         );
     }
-    let ids = ['a', 'c'].map(|c| enqueue(&store, "p", "our_git", json!("studio"), c));
+    // Read with a stored token, as Foundry's own projects are: Studio still decides.
+    let ids = ['a', 'c'].map(|c| enqueue(&store, "p", "our_git", Value::Null, c));
     let ops = [Uuid::new_v4(), Uuid::new_v4()];
-    for denied in [json!({"approved":false}), json!({})] {
-        *approval.lock().unwrap() = denied;
-        assert!(
-            !claim("p", &ids[0], ops[0])
-                .await
-                .unwrap()
-                .status()
-                .is_success()
-        );
+    for (answer, refusal) in [
+        (json!({"approved":false}), StatusCode::FORBIDDEN),
+        (json!({}), StatusCode::BAD_GATEWAY),
+    ] {
+        *approval.lock().unwrap() = answer;
+        assert_eq!(claim("p", &ids[0], ops[0]).await.unwrap().status(), refusal);
     }
     *approval.lock().unwrap() = json!({"approved":true});
     grant.lock().unwrap()["free_slots"] = json!(0);
