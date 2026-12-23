@@ -77,6 +77,9 @@ async fn an_unapproved_tip_yields_to_the_newest_approved_commit() {
     // The commits Studio approves; None stands for an answer that fails.
     let approved: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(Some(Vec::new())));
     let answers = approved.clone();
+    // The one commit whose question fails.
+    let failing: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
+    let fails = failing.clone();
     // Holds the answer about one commit until the test lets it go.
     type Slow = Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>;
     let slow: Arc<Mutex<Slow>> = Arc::new(Mutex::new(None));
@@ -93,6 +96,9 @@ async fn an_unapproved_tip_yields_to_the_newest_approved_commit() {
             if let Some((_, reached, gate)) = wait {
                 reached.notify_one();
                 gate.notified().await;
+            }
+            if fails.lock().unwrap().as_ref() == Some(&commit) {
+                return (StatusCode::INTERNAL_SERVER_ERROR, Json(json!({})));
             }
             match answers.lock().unwrap().as_ref() {
                 Some(list) => (
@@ -213,6 +219,12 @@ async fn an_unapproved_tip_yields_to_the_newest_approved_commit() {
     // No answer is not "not approved": it ends the pass, whatever came before it.
     *approved.lock().unwrap() = None;
     assert_eq!(reconcile("follows").await.0, StatusCode::BAD_GATEWAY);
+
+    // Also when the tip gets a clear no and only an older commit gets no answer.
+    *approved.lock().unwrap() = Some(vec![first.clone()]);
+    *failing.lock().unwrap() = Some(second.clone());
+    assert_eq!(reconcile("follows").await.0, StatusCode::BAD_GATEWAY);
+    *failing.lock().unwrap() = None;
 
     // The commit inside the merge does not count. The newest approved one is taken.
     *approved.lock().unwrap() = Some(vec![inside.clone(), first.clone(), second.clone()]);
