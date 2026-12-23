@@ -484,6 +484,12 @@ commit and tree of each input. Only accepted Our Git submissions qualify.
 It asks for every Our Git source, also one read with `credential_env`, so
 enable the `source-approval` route for each of these projects. Without an
 answer the claim is refused.
+A project with `follow_approved_source` builds the newest approved commit when
+the tip of its branch is not approved for a registered Mac. It asks about the
+newest 20 commits, counting a merge as one, and logs the commit it took and why.
+When none is approved, `GET .../hold` gives the reason and no build is queued.
+Without this setting, a build of an unapproved tip stays queued until a new
+approved commit replaces it.
 Preparations, imports without accepted submissions, outside pull requests,
 and sources without Studio approval cannot run on a registered Mac.
 

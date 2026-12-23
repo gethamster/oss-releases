@@ -1,5 +1,8 @@
 use super::{Build, Configuration, Mode};
-use crate::{source::Source, store::Store};
+use crate::{
+    source::{Snapshot, Source},
+    store::Store,
+};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
@@ -29,6 +32,10 @@ pub struct Project {
     /// Resolve source bundles from their current canonical branches when queuing a build.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow_source_inputs: bool,
+    /// Build the branch's newest commit that a registered machine may build, when
+    /// the tip itself is not approved for one. The approval does not change.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub follow_approved_source: bool,
     /// Follow the latest completed outputs from the configured component projects.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub follow_artifact_inputs: bool,
@@ -43,7 +50,33 @@ pub struct Project {
     pub deployment: Option<super::Bindings>,
 }
 
+/// How many of a branch's newest commits `follow_approved_source` asks about, and
+/// for how long it starts another question.
+const APPROVED_SOURCE_COMMITS: usize = 20;
+const APPROVED_SOURCE_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+
 impl Project {
+    /// The newest commit of the branch approved for a registered machine, or
+    /// `None` when none of the newest ones is. No answer is an error, not a no.
+    fn newest_approved(&self, store: &Store) -> Result<Option<Snapshot>, Box<dyn Error>> {
+        let cache = store.cache_dir("sources");
+        let deadline = std::time::Instant::now() + APPROVED_SOURCE_TIME;
+        for revision in self
+            .source
+            .recent_revisions(APPROVED_SOURCE_COMMITS, cache.as_deref())?
+        {
+            if std::time::Instant::now() >= deadline {
+                return Err("asking which commit is approved took too long".into());
+            }
+            if self.source.permits_registered_runner(&revision)? {
+                // The history is retained, so this reads no objects from the remote.
+                let snapshot = store.checkout_source(&self.source, &revision, true)?;
+                return Ok(Some(snapshot));
+            }
+        }
+        Ok(None)
+    }
+
     /// The configured inputs. A name the recipe declares is left out: the
     /// declaration replaces a setting of that name, also one written before
     /// the recipe declared it.
@@ -206,9 +239,25 @@ impl Project {
         } else {
             None
         };
-        let snapshot = self
+        let mut snapshot = self
             .source
             .observe_retained(store.cache_dir("sources").as_deref())?;
+        let mut passed_over = None;
+        if self.follow_approved_source
+            && !self.source.permits_registered_runner(&snapshot.revision)?
+        {
+            let tip = snapshot.revision.commit_sha.clone();
+            let Some(approved) = self.newest_approved(store)? else {
+                let reason = format!(
+                    "None of the newest {APPROVED_SOURCE_COMMITS} commits on `{}` is approved for a registered machine. Merge one through the Hamster project that lends the machine.",
+                    self.source.branch
+                );
+                store.hold_reconciliation(self, &tip, &reason)?;
+                return Err(Box::new(super::Refused(reason)));
+            };
+            snapshot = approved;
+            passed_over = Some(tip);
+        }
         if !self.source.permits_revision(store, &snapshot.revision)? {
             return Ok(None);
         }
@@ -345,6 +394,17 @@ impl Project {
             store.select_deployment_build(self, observation, &build.id)?;
         }
         transaction.commit()?;
+        if let Some(tip) = passed_over {
+            // Once for each new build: a repeated pass finds this build again above.
+            eprintln!(
+                "managed build {} of {}/{} uses commit {}: it is the newest one on `{}` that is approved for a registered machine, and the tip {tip} is not",
+                build.id,
+                self.source.tenant_id,
+                self.source.project_id,
+                snapshot.revision.commit_sha,
+                self.source.branch
+            );
+        }
         Ok(Some(build))
     }
 }

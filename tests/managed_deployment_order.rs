@@ -45,6 +45,7 @@ fn project(path: &Path) -> Project {
         variables: Default::default(),
         source_inputs: Default::default(),
         follow_source_inputs: false,
+        follow_approved_source: false,
         follow_artifact_inputs: false,
         artifact_inputs: Default::default(),
         secrets: Default::default(),
