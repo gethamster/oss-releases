@@ -24,7 +24,7 @@ const STORAGE_BUDGET: Duration = Duration::from_secs(60);
 /// The JSON artifact identity these endpoints take.
 const ARTIFACT_REQUEST_BYTES: usize = 64 * 1024;
 
-fn capability(api: &Api, tenant: &str, project: &str, id: &str, claim: &str) -> String {
+pub(super) fn capability(api: &Api, tenant: &str, project: &str, id: &str, claim: &str) -> String {
     let mut mac = Hmac::<Sha256>::new_from_slice(api.token.as_bytes()).expect("HMAC key");
     mac.update(
         &serde_json::to_vec(&("build-transfer-v1", tenant, project, id, claim)).expect("scope"),

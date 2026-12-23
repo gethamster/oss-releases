@@ -525,6 +525,9 @@ names a `track`, `release` (a build) or `rollout` of the scope, who placed it fr
 which thread, why, what ends it, and `expires_at`, a backstop. Releases keeps no
 holds itself and takes none from a request body: it reads them through the source
 broker and returns a read only when it is level 1 for exactly the requested scope.
+Only the service token reads holds. It may ask for a project that `--scopes` does not
+list, because a project that places holds need not be one Releases builds; the broker's
+routes and the owning Studio decide. Every other route still answers 403 for that project.
 Any failure to read the owning Studio, including a broker without the `holds`
 route, answers 502, never 404. A controller that fails to read keeps the holds of its last good
 read until each one's own expiry.
