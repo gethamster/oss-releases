@@ -5,7 +5,10 @@ use axum::{
     http::HeaderMap,
     routing::{get, post},
 };
-use releases::{managed::Project, store::Store};
+use releases::{
+    managed::{Project, artifact_input_receipt},
+    store::Store,
+};
 use reqwest::{Client, StatusCode};
 use serde_json::{Value, json};
 use sha2::{Digest, Sha384};
@@ -25,7 +28,18 @@ impl Drop for Server {
 }
 
 fn enqueue(store: &Store, project: &str, provider: &str, broker: Value, commit: char) -> String {
-    let config = json!({"mode":"build_only","revision":1,"repository_id":"repo","branch":"main",
+    enqueue_with(store, project, provider, broker, commit, json!({}))
+}
+
+fn enqueue_with(
+    store: &Store,
+    project: &str,
+    provider: &str,
+    broker: Value,
+    commit: char,
+    artifact_inputs: Value,
+) -> String {
+    let config = json!({"artifact_inputs":artifact_inputs,"mode":"build_only","revision":1,"repository_id":"repo","branch":"main",
         "recipe":"release.json","recipe_sha256":"c".repeat(64),"platform":"darwin/arm64","required_checks":["build"]});
     let mut settings = config.clone();
     settings["source"] = json!({"tenant_id":"t","project_id":project,"repository_id":"repo","branch":"main",
@@ -52,6 +66,7 @@ async fn start_broker(
     approval: Arc<Mutex<Value>>,
     health: Arc<Mutex<Value>>,
 ) -> String {
+    let lent = grant.clone();
     let broker = Router::new()
         .route(
             "/t/p/runner-health",
@@ -64,6 +79,10 @@ async fn start_broker(
             ),
         )
         .route(
+            "/t/user/execution",
+            get(move || async move { Json(json!({"connections":[lent.lock().unwrap().clone()]})) }),
+        )
+        .route(
             "/t/other/execution",
             get(|| async { Json(json!({"connections":[]})) }),
         )
@@ -72,7 +91,20 @@ async fn start_broker(
             post(move |Json(body): Json<Value>| async move {
                 assert_eq!(body["registered_runner"], true);
                 assert_eq!(body["tree_sha"], "b".repeat(40));
-                Json(approval.lock().unwrap().clone())
+                let mut answer = approval.lock().unwrap().clone();
+                // "status" is the HTTP status. "refuse" is the first letter of a commit
+                // that is not approved. Neither is part of the reply.
+                let fields = answer.as_object_mut().unwrap();
+                let status = fields.remove("status").and_then(|s| s.as_u64());
+                let refuse = fields.remove("refuse");
+                if refuse.is_some_and(|r| {
+                    let commit = body["commit_sha"].as_str().unwrap();
+                    commit.starts_with(r.as_str().unwrap())
+                }) {
+                    answer = json!({"approved":false});
+                }
+                let status = StatusCode::from_u16(status.unwrap_or(200) as u16).unwrap();
+                (status, Json(answer))
             }),
         )
         .route(
@@ -104,8 +136,8 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let database = root.join("db");
-    let scopes =
-        ["p", "other", "outside"].map(|project| json!({"tenant_id":"t","project_id":project}));
+    let scopes = ["p", "other", "outside", "input", "user"]
+        .map(|project| json!({"tenant_id":"t","project_id":project}));
     std::fs::write(root.join("scopes"), serde_json::to_vec(&scopes).unwrap()).unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -173,12 +205,57 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
                 .is_client_error()
         );
     }
+    // A retained input is another build's output: the source it was built from needs approval too.
+    let artifact = json!({"name":"worker","size":1,"sha256":"a".repeat(64)});
+    let owner = enqueue(&store, "input", "our_git", Value::Null, 'e');
+    let held = store
+        .claim_build("t", "input", &owner, "local", 1, 60)
+        .unwrap()
+        .unwrap();
+    let outcome = json!({"status":"succeeded","artifacts":[artifact],
+        "checks":[{"name":"build","passed":true,"evidence_sha256":"a".repeat(64)}]});
+    store
+        .finish_build(
+            "t",
+            "input",
+            &owner,
+            &held.token,
+            2,
+            serde_json::from_value(outcome).unwrap(),
+        )
+        .unwrap();
+    let built = store.find_build("t", "input", &owner).unwrap().unwrap();
+    let receipt = store.build_result("t", "input", &owner).unwrap().unwrap();
+    let digest = artifact_input_receipt(&built, &receipt).unwrap();
+    let inputs = json!({"worker":{"project_id":"input","build_id":owner,"artifacts":[artifact],
+        "receipt_sha256":hex::encode(sha2::Sha256::digest(digest))}});
+    let user = enqueue_with(&store, "user", "our_git", Value::Null, 'd', inputs);
+    let op = Uuid::new_v4();
+    *approval.lock().unwrap() = json!({"approved":true,"refuse":"e"});
+    let refused = claim("user", &user, op).await.unwrap().status();
+    assert_eq!(refused, StatusCode::FORBIDDEN);
+    *approval.lock().unwrap() = json!({"approved":true});
+    let granted = claim("user", &user, op).await.unwrap();
+    assert_eq!(granted.json::<Value>().await.unwrap()["build"]["id"], user);
+    // Give the one slot back.
+    rusqlite::Connection::open(&database)
+        .unwrap()
+        .execute("UPDATE managed_build_leases SET expires_at=0", [])
+        .unwrap();
     // Read with a stored token, as Foundry's own projects are: Studio still decides.
     let ids = ['a', 'c'].map(|c| enqueue(&store, "p", "our_git", Value::Null, c));
     let ops = [Uuid::new_v4(), Uuid::new_v4()];
     for (answer, refusal) in [
         (json!({"approved":false}), StatusCode::FORBIDDEN),
         (json!({}), StatusCode::BAD_GATEWAY),
+        (
+            json!({"status":401,"approved":true}),
+            StatusCode::BAD_GATEWAY,
+        ),
+        (
+            json!({"status":500,"approved":true}),
+            StatusCode::BAD_GATEWAY,
+        ),
     ] {
         *approval.lock().unwrap() = answer;
         assert_eq!(claim("p", &ids[0], ops[0]).await.unwrap().status(), refusal);

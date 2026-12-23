@@ -482,8 +482,10 @@ Releases checks the current grant and asks Studio for explicit
 `registered_runner: true` source approval for the frozen repository, branch,
 commit and tree of each input. Only accepted Our Git submissions qualify.
 It asks for every Our Git source, also one read with `credential_env`, so
-enable the `source-approval` route for each of these projects. Without an
-answer the claim is refused.
+enable the `source-approval` route for each of these projects (`oss-sre` sets it
+for Mac projects). Without an answer the claim is refused.
+A retained `artifact_inputs` build needs the same approval: its source, its
+source inputs, and every build it used in turn.
 Preparations, imports without accepted submissions, outside pull requests,
 and sources without Studio approval cannot run on a registered Mac.
 

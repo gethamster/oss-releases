@@ -88,6 +88,34 @@ pub(super) fn authorize_sources(api: &Api, store: &Store, build: &Build) -> Resu
     {
         return Err(StatusCode::FORBIDDEN);
     }
+    authorize_revisions(api, store, build)?;
+    // A retained input is code from another build: it needs the same approval, with
+    // everything that build was made from. The references are frozen, so they end.
+    let references = |build: &Build| -> Vec<(String, String)> {
+        let inputs = build.configuration.artifact_inputs.values();
+        inputs
+            .map(|input| (input.project_id.clone(), input.build_id.clone()))
+            .collect()
+    };
+    let mut waiting = references(build);
+    let mut seen = BTreeSet::new();
+    while let Some((project, id)) = waiting.pop() {
+        if !seen.insert(id.clone()) {
+            continue;
+        }
+        let owner = store
+            .find_build(&source.tenant_id, &project, &id)
+            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+            .filter(|owner| owner.configuration.preparation.is_none())
+            .ok_or(StatusCode::FORBIDDEN)?;
+        authorize_revisions(api, store, &owner)?;
+        waiting.extend(references(&owner));
+    }
+    Ok(())
+}
+
+fn authorize_revisions(api: &Api, store: &Store, build: &Build) -> Result<(), StatusCode> {
+    let source = &build.source;
     for revision in std::iter::once(source).chain(build.configuration.source_inputs.values()) {
         if revision.tenant_id != source.tenant_id
             || !api.allows(&(revision.tenant_id.clone(), revision.project_id.clone()))
