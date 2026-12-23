@@ -481,6 +481,9 @@ of Studio. A completed or reassigned build keeps its newer result or lease.
 Releases checks the current grant and asks Studio for explicit
 `registered_runner: true` source approval for the frozen repository, branch,
 commit and tree of each input. Only accepted Our Git submissions qualify.
+It asks for every Our Git source, also one read with `credential_env`, so
+enable the `source-approval` route for each of these projects. Without an
+answer the claim is refused.
 Preparations, imports without accepted submissions, outside pull requests,
 and sources without Studio approval cannot run on a registered Mac.
 

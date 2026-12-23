@@ -171,15 +171,13 @@ impl Source {
 
     /// Registered machines require a matching accepted Source submission.
     /// Ordinary merge evidence may include imports or outside pull requests.
+    /// Studio answers for every Our Git source, however this service reads it:
+    /// a source read with a stored token is not an approval, and neither is a
+    /// missing answer.
     pub fn permits_registered_runner(&self, revision: &MergedRevision) -> Result<bool> {
         self.check_scope(revision)?;
         revision.validate()?;
-        if !matches!(self.provider, Provider::OurGit)
-            || !matches!(
-                self.credential_broker,
-                Some(super::CredentialBroker::Studio)
-            )
-        {
+        if !matches!(self.provider, Provider::OurGit) {
             return Ok(false);
         }
         super::credentials::approved(self, revision, true)
