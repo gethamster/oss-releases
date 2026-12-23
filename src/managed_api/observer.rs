@@ -83,6 +83,7 @@ fn close_unfinishable(store: &Store, scope: &Scope, token: &str) {
     let now = chrono::Utc::now().timestamp();
     for result in [
         store.close_unfinishable_builds(tenant, project, now),
+        store.close_replaced_runner_builds(tenant, project, now),
         store.close_revoked_runner_builds(tenant, project, now, || {
             super::runner::grants(tenant, project, token)
         }),
