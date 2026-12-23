@@ -409,19 +409,7 @@ impl Source {
         if !crate::git::valid_sha(commit) {
             return Err("invalid source commit".into());
         }
-        let temporary;
-        // Two projects may ask about one repository in the same pass. A retained
-        // copy that cannot be refreshed now is not the answer: read the remote.
-        let retained = match cache.map(|root| cache::Cache::refresh(self, root, Request::History)) {
-            Some(Ok(directory)) => directory,
-            _ => {
-                temporary = tempfile::tempdir()?;
-                if cache.is_some() {
-                    Request::History.cache("fallback");
-                }
-                cache::Cache::refresh(self, temporary.path(), Request::History)?
-            }
-        };
+        let (retained, _temporary) = self.history(cache)?;
         let directory = retained.directory.as_path();
         // After a successful fetch these read only local objects: a failure
         // means the branch history does not contain the commit.
@@ -450,6 +438,79 @@ impl Source {
         };
         revision.validate()?;
         Ok(Some(revision))
+    }
+
+    /// The branch's own newest commits, tip first and at most `limit`. A merge
+    /// counts as one: the commits it brought in are not listed. The history is
+    /// kept under `cache` as for [`Source::revision_on_branch`].
+    pub(crate) fn recent_revisions(
+        &self,
+        limit: usize,
+        cache: Option<&Path>,
+    ) -> Result<Vec<MergedRevision>, Box<dyn Error>> {
+        let (retained, _temporary) = self.history(cache)?;
+        let listed = git(
+            &retained.directory,
+            &[
+                "log",
+                "--first-parent",
+                &format!("--max-count={limit}"),
+                "--format=%H %T",
+                cache::HEAD,
+            ],
+            self,
+        )?;
+        listed
+            .lines()
+            .map(|line| {
+                let (commit, tree) = line.split_once(' ').ok_or("invalid source history")?;
+                let revision = MergedRevision {
+                    schema_version: 1,
+                    tenant_id: self.tenant_id.clone(),
+                    project_id: self.project_id.clone(),
+                    repository_id: self.repository_id.clone(),
+                    branch_ref: format!("refs/heads/{}", self.branch),
+                    commit_sha: commit.to_owned(),
+                    tree_sha: tree.to_owned(),
+                };
+                revision.validate()?;
+                Ok(revision)
+            })
+            .collect()
+    }
+
+    /// Check out one of [`Source::recent_revisions`] from the retained history.
+    pub(crate) fn checkout_recent(
+        &self,
+        revision: &MergedRevision,
+        cache: Option<&Path>,
+    ) -> Result<Snapshot, Box<dyn Error>> {
+        let (retained, _temporary) = self.history(cache)?;
+        let snapshot = retained.materialize(self, Some(&revision.commit_sha), false)?;
+        if &snapshot.revision != revision {
+            return Err("source objects differ from the listed revision".into());
+        }
+        Ok(snapshot)
+    }
+
+    /// The branch's complete history, with the folder it lives in when it is not retained.
+    fn history(
+        &self,
+        cache: Option<&Path>,
+    ) -> Result<(cache::Cache, Option<tempfile::TempDir>), Box<dyn Error>> {
+        // Two projects may ask about one repository in the same pass. A retained
+        // copy that cannot be refreshed now is not the answer: read the remote.
+        match cache.map(|root| cache::Cache::refresh(self, root, Request::History)) {
+            Some(Ok(directory)) => Ok((directory, None)),
+            _ => {
+                let temporary = tempfile::tempdir()?;
+                if cache.is_some() {
+                    Request::History.cache("fallback");
+                }
+                let directory = cache::Cache::refresh(self, temporary.path(), Request::History)?;
+                Ok((directory, Some(temporary)))
+            }
+        }
     }
 
     pub(crate) fn validate(&self) -> Result<(), Box<dyn Error>> {
