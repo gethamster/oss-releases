@@ -136,7 +136,7 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let database = root.join("db");
-    let scopes = ["p", "other", "outside", "input", "user"]
+    let scopes = ["p", "other", "outside", "base", "input", "user"]
         .map(|project| json!({"tenant_id":"t","project_id":project}));
     std::fs::write(root.join("scopes"), serde_json::to_vec(&scopes).unwrap()).unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
@@ -206,34 +206,35 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
         );
     }
     // A retained input is another build's output: the source it was built from needs approval too.
-    let artifact = json!({"name":"worker","size":1,"sha256":"a".repeat(64)});
-    let owner = enqueue(&store, "input", "our_git", Value::Null, 'e');
-    let held = store
-        .claim_build("t", "input", &owner, "local", 1, 60)
-        .unwrap()
-        .unwrap();
-    let outcome = json!({"status":"succeeded","artifacts":[artifact],
-        "checks":[{"name":"build","passed":true,"evidence_sha256":"a".repeat(64)}]});
-    store
-        .finish_build(
-            "t",
-            "input",
-            &owner,
-            &held.token,
-            2,
-            serde_json::from_value(outcome).unwrap(),
-        )
-        .unwrap();
-    let built = store.find_build("t", "input", &owner).unwrap().unwrap();
-    let receipt = store.build_result("t", "input", &owner).unwrap().unwrap();
-    let digest = artifact_input_receipt(&built, &receipt).unwrap();
-    let inputs = json!({"worker":{"project_id":"input","build_id":owner,"artifacts":[artifact],
-        "receipt_sha256":hex::encode(sha2::Sha256::digest(digest))}});
+    // "input" is built from the output of "base", so this is a chain of two.
+    let finished = |project: &str, commit: char, inputs: Value| {
+        let artifact = json!({"name":"worker","size":1,"sha256":"a".repeat(64)});
+        let id = enqueue_with(&store, project, "our_git", Value::Null, commit, inputs);
+        let held = store
+            .claim_build("t", project, &id, "local", 1, 60)
+            .unwrap()
+            .unwrap();
+        let outcome = json!({"status":"succeeded","artifacts":[artifact],
+            "checks":[{"name":"build","passed":true,"evidence_sha256":"a".repeat(64)}]});
+        let outcome = serde_json::from_value(outcome).unwrap();
+        store
+            .finish_build("t", project, &id, &held.token, 2, outcome)
+            .unwrap();
+        let build = store.find_build("t", project, &id).unwrap().unwrap();
+        let receipt = store.build_result("t", project, &id).unwrap().unwrap();
+        let receipt = artifact_input_receipt(&build, &receipt).unwrap();
+        json!({"worker":{"project_id":project,"build_id":id,"artifacts":[artifact],
+            "receipt_sha256":hex::encode(sha2::Sha256::digest(receipt))}})
+    };
+    let base_input = finished("base", 'f', json!({}));
+    let inputs = finished("input", 'e', base_input);
     let user = enqueue_with(&store, "user", "our_git", Value::Null, 'd', inputs);
     let op = Uuid::new_v4();
-    *approval.lock().unwrap() = json!({"approved":true,"refuse":"e"});
-    let refused = claim("user", &user, op).await.unwrap().status();
-    assert_eq!(refused, StatusCode::FORBIDDEN);
+    for unapproved in ["d", "e", "f"] {
+        *approval.lock().unwrap() = json!({"approved":true,"refuse":unapproved});
+        let refused = claim("user", &user, op).await.unwrap().status();
+        assert_eq!(refused, StatusCode::FORBIDDEN, "{unapproved}");
+    }
     *approval.lock().unwrap() = json!({"approved":true});
     let granted = claim("user", &user, op).await.unwrap();
     assert_eq!(granted.json::<Value>().await.unwrap()["build"]["id"], user);

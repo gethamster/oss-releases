@@ -6,6 +6,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub(super) const LIMIT: usize = 8 * 1024 * 1024;
+/// Limits for the builds behind a job's retained inputs: how many, and how long
+/// Studio may take to answer for them. Past either, the claim is refused.
+const INPUT_BUILDS: usize = 16;
+const INPUT_APPROVALS: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The execution list omits offline Macs. Project health includes all active
 /// release grants, even while a runner reconnects.
@@ -80,17 +84,14 @@ pub(super) fn authorize_sources(api: &Api, store: &Store, build: &Build) -> Resu
         || !store
             .accepts_managed_build(build)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-        || store
-            .find_source(&source.tenant_id, &source.project_id, &build.source_id)
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
-            .as_ref()
-            != Some(source)
     {
         return Err(StatusCode::FORBIDDEN);
     }
     authorize_revisions(api, store, build)?;
     // A retained input is code from another build: it needs the same approval, with
     // everything that build was made from. The references are frozen, so they end.
+    // Its project's settings may have changed since, so they are not compared here.
+    let deadline = std::time::Instant::now() + INPUT_APPROVALS;
     let references = |build: &Build| -> Vec<(String, String)> {
         let inputs = build.configuration.artifact_inputs.values();
         inputs
@@ -102,6 +103,12 @@ pub(super) fn authorize_sources(api: &Api, store: &Store, build: &Build) -> Resu
     while let Some((project, id)) = waiting.pop() {
         if !seen.insert(id.clone()) {
             continue;
+        }
+        if seen.len() > INPUT_BUILDS {
+            return Err(StatusCode::FORBIDDEN);
+        }
+        if std::time::Instant::now() >= deadline {
+            return Err(StatusCode::BAD_GATEWAY);
         }
         let owner = store
             .find_build(&source.tenant_id, &project, &id)
@@ -116,6 +123,14 @@ pub(super) fn authorize_sources(api: &Api, store: &Store, build: &Build) -> Resu
 
 fn authorize_revisions(api: &Api, store: &Store, build: &Build) -> Result<(), StatusCode> {
     let source = &build.source;
+    if store
+        .find_source(&source.tenant_id, &source.project_id, &build.source_id)
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .as_ref()
+        != Some(source)
+    {
+        return Err(StatusCode::FORBIDDEN);
+    }
     for revision in std::iter::once(source).chain(build.configuration.source_inputs.values()) {
         if revision.tenant_id != source.tenant_id
             || !api.allows(&(revision.tenant_id.clone(), revision.project_id.clone()))
