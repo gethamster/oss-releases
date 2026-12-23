@@ -227,6 +227,7 @@ fn retirement_preserves_receipts_and_open_downloads() {
         .unwrap();
     let mut consumer = super::super::Project {
         follow_source_inputs: false,
+        follow_approved_source: false,
         follow_artifact_inputs: false,
         source: Source {
             project_id: "consumer".into(),

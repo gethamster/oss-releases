@@ -23,6 +23,18 @@ impl Store {
         project.source.validate()?;
 
         super::validate_source_inputs(&project.source.tenant_id, &project.source_inputs)?;
+        // Only a registered Mac needs this approval, and a deployment must never step back.
+        if project.follow_approved_source
+            && (project.mode == super::Mode::Deploy
+                || project.mode == super::Mode::Publish
+                || !project.platform.starts_with("darwin/")
+                || !matches!(project.source.provider, crate::source::Provider::OurGit))
+        {
+            return Err(
+                "follow_approved_source needs a build_only Mac project with an Our Git source"
+                    .into(),
+            );
+        }
         if project.mode == super::Mode::Deploy && project.deployment.is_none() {
             return Err("deployment requires a configured source-controlled step".into());
         }

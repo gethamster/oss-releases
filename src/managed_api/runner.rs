@@ -6,10 +6,10 @@ use serde_json::Value;
 use uuid::Uuid;
 
 pub(super) const LIMIT: usize = 8 * 1024 * 1024;
-/// Limits for the builds behind a job's retained inputs: how many, and how long
-/// Studio may take to answer for them. Past either, the claim is refused.
+/// Limits for the approval of one job: how many builds may stand behind its retained
+/// inputs, and how long Studio may take for all answers. Past either, the claim is refused.
 const INPUT_BUILDS: usize = 16;
-const INPUT_APPROVALS: std::time::Duration = std::time::Duration::from_secs(60);
+const APPROVALS: std::time::Duration = std::time::Duration::from_secs(60);
 
 /// The execution list omits offline Macs. Project health includes all active
 /// release grants, even while a runner reconnects.
@@ -80,6 +80,7 @@ pub(super) fn compatible(candidate: &Value, platform: &str) -> bool {
 
 pub(super) fn authorize_sources(api: &Api, store: &Store, build: &Build) -> Result<(), StatusCode> {
     let source = &build.source;
+    let deadline = std::time::Instant::now() + APPROVALS;
     if build.configuration.preparation.is_some()
         || !store
             .accepts_managed_build(build)
@@ -87,11 +88,10 @@ pub(super) fn authorize_sources(api: &Api, store: &Store, build: &Build) -> Resu
     {
         return Err(StatusCode::FORBIDDEN);
     }
-    authorize_revisions(api, store, build)?;
+    authorize_revisions(api, store, build, deadline)?;
     // A retained input is code from another build: it needs the same approval, with
     // everything that build was made from. The references are frozen, so they end.
     // Its project's settings may have changed since, so they are not compared here.
-    let deadline = std::time::Instant::now() + INPUT_APPROVALS;
     let references = |build: &Build| -> Vec<(String, String)> {
         let inputs = build.configuration.artifact_inputs.values();
         inputs
@@ -101,27 +101,29 @@ pub(super) fn authorize_sources(api: &Api, store: &Store, build: &Build) -> Resu
     let mut waiting = references(build);
     let mut seen = BTreeSet::new();
     while let Some((project, id)) = waiting.pop() {
-        if !seen.insert(id.clone()) {
+        if !seen.insert((project.clone(), id.clone())) {
             continue;
         }
         if seen.len() > INPUT_BUILDS {
             return Err(StatusCode::FORBIDDEN);
-        }
-        if std::time::Instant::now() >= deadline {
-            return Err(StatusCode::BAD_GATEWAY);
         }
         let owner = store
             .find_build(&source.tenant_id, &project, &id)
             .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
             .filter(|owner| owner.configuration.preparation.is_none())
             .ok_or(StatusCode::FORBIDDEN)?;
-        authorize_revisions(api, store, &owner)?;
+        authorize_revisions(api, store, &owner, deadline)?;
         waiting.extend(references(&owner));
     }
     Ok(())
 }
 
-fn authorize_revisions(api: &Api, store: &Store, build: &Build) -> Result<(), StatusCode> {
+fn authorize_revisions(
+    api: &Api,
+    store: &Store,
+    build: &Build,
+    deadline: std::time::Instant,
+) -> Result<(), StatusCode> {
     let source = &build.source;
     if store
         .find_source(&source.tenant_id, &source.project_id, &build.source_id)
@@ -132,6 +134,9 @@ fn authorize_revisions(api: &Api, store: &Store, build: &Build) -> Result<(), St
         return Err(StatusCode::FORBIDDEN);
     }
     for revision in std::iter::once(source).chain(build.configuration.source_inputs.values()) {
+        if std::time::Instant::now() >= deadline {
+            return Err(StatusCode::BAD_GATEWAY);
+        }
         if revision.tenant_id != source.tenant_id
             || !api.allows(&(revision.tenant_id.clone(), revision.project_id.clone()))
         {

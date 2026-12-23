@@ -238,11 +238,37 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
     *approval.lock().unwrap() = json!({"approved":true});
     let granted = claim("user", &user, op).await.unwrap();
     assert_eq!(granted.json::<Value>().await.unwrap()["build"]["id"], user);
-    // Give the one slot back.
-    rusqlite::Connection::open(&database)
-        .unwrap()
-        .execute("UPDATE managed_build_leases SET expires_at=0", [])
-        .unwrap();
+    let free_slot = || {
+        rusqlite::Connection::open(&database)
+            .unwrap()
+            .execute("UPDATE managed_build_leases SET expires_at=0", [])
+            .unwrap()
+    };
+    free_slot();
+    // At most 16 builds may stand behind a job, however they are nested.
+    let sixteen: serde_json::Map<_, _> = (0..16)
+        .map(|n| {
+            let project = ["base", "input"][n / 8];
+            let commit = char::from_digit(n as u32 % 8, 16).unwrap();
+            let input = finished(project, commit, json!({}))["worker"].take();
+            (format!("worker-{n}"), input)
+        })
+        .collect();
+    let nested = finished("input", '9', Value::Object(sixteen.clone()));
+    let user = enqueue_with(&store, "user", "our_git", Value::Null, '1', nested);
+    let refused = claim("user", &user, Uuid::new_v4()).await.unwrap().status();
+    assert_eq!(refused, StatusCode::FORBIDDEN, "17 builds");
+    let user = enqueue_with(
+        &store,
+        "user",
+        "our_git",
+        Value::Null,
+        '2',
+        Value::Object(sixteen),
+    );
+    let granted = claim("user", &user, Uuid::new_v4()).await.unwrap();
+    assert_eq!(granted.status(), StatusCode::OK, "16 builds");
+    free_slot();
     // Read with a stored token, as Foundry's own projects are: Studio still decides.
     let ids = ['a', 'c'].map(|c| enqueue(&store, "p", "our_git", Value::Null, c));
     let ops = [Uuid::new_v4(), Uuid::new_v4()];

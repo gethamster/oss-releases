@@ -482,10 +482,19 @@ Releases checks the current grant and asks Studio for explicit
 `registered_runner: true` source approval for the frozen repository, branch,
 commit and tree of each input. Only accepted Our Git submissions qualify.
 It asks for every Our Git source, also one read with `credential_env`, so
-enable the `source-approval` route for each of these projects (`oss-sre` sets it
-for Mac projects). Without an answer the claim is refused.
+enable the `source-approval` route for each of these projects. Without an
+answer the claim is refused.
 A retained `artifact_inputs` build needs the same approval: its source, its
-source inputs, and every build it used in turn.
+source inputs, and every build it used in turn. At most 16 builds may stand
+behind one job, and Studio has 60 seconds for all answers.
+A project with `follow_approved_source` builds the newest approved commit when
+the tip of its branch is not approved for a registered Mac. It asks about the
+newest 20 commits, counting a merge as one, and logs the commit it took and why.
+When none is approved, `GET .../hold` gives the reason and no build is queued.
+Only a `build_only` project for a Mac with an Our Git source may set it. It does
+not look for approved versions of the build's source inputs.
+Without this setting, a build of an unapproved tip stays queued until a new
+approved commit replaces it.
 Preparations, imports without accepted submissions, outside pull requests,
 and sources without Studio approval cannot run on a registered Mac.
 
@@ -519,6 +528,9 @@ names a `track`, `release` (a build) or `rollout` of the scope, who placed it fr
 which thread, why, what ends it, and `expires_at`, a backstop. Releases keeps no
 holds itself and takes none from a request body: it reads them through the source
 broker and returns a read only when it is level 1 for exactly the requested scope.
+Only the service token reads holds. It may ask for a project that `--scopes` does not
+list, because a project that places holds need not be one Releases builds; the broker's
+routes and the owning Studio decide. Every other route still answers 403 for that project.
 Any failure to read the owning Studio, including a broker without the `holds`
 route, answers 502, never 404. A controller that fails to read keeps the holds of its last good
 read until each one's own expiry.
