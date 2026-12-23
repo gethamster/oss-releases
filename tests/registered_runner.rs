@@ -63,9 +63,14 @@ fn enqueue_with(
 
 /// Save the project's settings again as a new revision, as an operator would.
 fn replace_settings(store: &Store, project: &str) {
+    replace_mode(store, project, "build_only");
+}
+
+fn replace_mode(store: &Store, project: &str, mode: &str) {
     let current = store.managed_project("t", project).unwrap().unwrap();
     let mut settings = serde_json::to_value(current).unwrap();
     settings["revision"] = json!(settings["revision"].as_u64().unwrap() + 1);
+    settings["mode"] = json!(mode);
     let next = serde_json::from_value::<Project>(settings).unwrap();
     store.configure_project(&next).unwrap();
 }
@@ -621,6 +626,11 @@ fn replaced_settings_free_the_mac_at_once_and_leave_other_work_alone() {
         }
     );
     assert!(claim("other", &waiting, Some(&capacity)).is_some());
+
+    replace_mode(&store, "other", "disabled");
+    let closed = close("other");
+    assert_eq!(closed.len(), 1);
+    assert_eq!(closed[0].code, "expired_project_disabled");
 }
 
 #[test]

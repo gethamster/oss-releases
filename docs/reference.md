@@ -476,7 +476,9 @@ Macs. If the Mac no longer has release access, Releases fails the build with
 `runner_access_revoked`. If the project's settings no longer allow the build,
 Releases fails it with one of the `expired_` codes under
 [Managed worker handoff](#managed-worker-handoff), even while its lease is live, because every call
-for it is already refused. The Mac is then free for other work.
+for it is already refused. That ends the reservation. The Mac takes its next
+build once it is done with the old one, or has stopped it because the
+controller was silent for ten minutes. It never runs two.
 The failed receipt and lease removal are atomic.
 Offline Macs retain their grants. If health is unavailable or inconsistent,
 Releases retries the check on the next pass. Lease expiry works independently

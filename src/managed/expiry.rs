@@ -100,9 +100,13 @@ impl Store {
             let Some(build) = self.find_build(tenant, project, &id)? else {
                 continue;
             };
-            let Some(code) = self.withdrawn_reason(&build)? else {
+            // The same question that every call for the build is refused by.
+            if self.accepts_managed_build(&build)? {
                 continue;
-            };
+            }
+            let code = self
+                .withdrawn_reason(&build)?
+                .unwrap_or(EXPIRED_SETTINGS_CHANGED);
             super::results::record_closure(&tx, build, CLOSED_BY_RELEASES, code, now)?;
             tx.commit()?;
             closed.push(ClosedBuild { id, code });
