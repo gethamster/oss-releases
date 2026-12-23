@@ -66,8 +66,15 @@ async fn start_broker(
     approval: Arc<Mutex<Value>>,
     health: Arc<Mutex<Value>>,
 ) -> String {
-    let lent = grant.clone();
-    let broker = Router::new()
+    let mut users = Router::new();
+    for project in ["user", "user-16", "user-17"] {
+        let lent = grant.clone();
+        users = users.route(
+            &format!("/t/{project}/execution"),
+            get(move || async move { Json(json!({"connections":[lent.lock().unwrap().clone()]})) }),
+        );
+    }
+    let broker = users
         .route(
             "/t/p/runner-health",
             get(move || async move { Json(health.lock().unwrap().clone()) }),
@@ -77,10 +84,6 @@ async fn start_broker(
             get(
                 move || async move { Json(json!({"connections":[grant.lock().unwrap().clone()]})) },
             ),
-        )
-        .route(
-            "/t/user/execution",
-            get(move || async move { Json(json!({"connections":[lent.lock().unwrap().clone()]})) }),
         )
         .route(
             "/t/other/execution",
@@ -136,8 +139,10 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
     let tmp = tempfile::tempdir().unwrap();
     let root = tmp.path();
     let database = root.join("db");
-    let scopes = ["p", "other", "outside", "base", "input", "user"]
-        .map(|project| json!({"tenant_id":"t","project_id":project}));
+    let scopes = [
+        "p", "other", "outside", "base", "base-2", "input", "nested", "user", "user-16", "user-17",
+    ]
+    .map(|project| json!({"tenant_id":"t","project_id":project}));
     std::fs::write(root.join("scopes"), serde_json::to_vec(&scopes).unwrap()).unwrap();
     let addr = std::net::TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -248,25 +253,28 @@ async fn registered_runner_requires_current_grant_approved_source_and_live_lease
     // At most 16 builds may stand behind a job, however they are nested.
     let sixteen: serde_json::Map<_, _> = (0..16)
         .map(|n| {
-            let project = ["base", "input"][n / 8];
+            let project = ["base", "base-2"][n / 8];
             let commit = char::from_digit(n as u32 % 8, 16).unwrap();
             let input = finished(project, commit, json!({}))["worker"].take();
             (format!("worker-{n}"), input)
         })
         .collect();
-    let nested = finished("input", '9', Value::Object(sixteen.clone()));
-    let user = enqueue_with(&store, "user", "our_git", Value::Null, '1', nested);
-    let refused = claim("user", &user, Uuid::new_v4()).await.unwrap().status();
+    let nested = finished("nested", '9', Value::Object(sixteen.clone()));
+    let user = enqueue_with(&store, "user-17", "our_git", Value::Null, '1', nested);
+    let refused = claim("user-17", &user, Uuid::new_v4())
+        .await
+        .unwrap()
+        .status();
     assert_eq!(refused, StatusCode::FORBIDDEN, "17 builds");
     let user = enqueue_with(
         &store,
-        "user",
+        "user-16",
         "our_git",
         Value::Null,
         '2',
         Value::Object(sixteen),
     );
-    let granted = claim("user", &user, Uuid::new_v4()).await.unwrap();
+    let granted = claim("user-16", &user, Uuid::new_v4()).await.unwrap();
     assert_eq!(granted.status(), StatusCode::OK, "16 builds");
     free_slot();
     // Read with a stored token, as Foundry's own projects are: Studio still decides.
