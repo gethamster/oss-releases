@@ -53,28 +53,45 @@ pub struct Project {
 /// How many of a branch's newest commits `follow_approved_source` asks about, and
 /// for how long it starts another question.
 const APPROVED_SOURCE_COMMITS: usize = 20;
-const APPROVED_SOURCE_TIME: std::time::Duration = std::time::Duration::from_secs(60);
+const APPROVED_SOURCE_TIME: std::time::Duration = std::time::Duration::from_secs(20);
 
 impl Project {
     /// The newest commit of the branch approved for a registered machine, or
     /// `None` when none of the newest ones is. No answer is an error, not a no.
-    fn newest_approved(&self, store: &Store) -> Result<Option<Snapshot>, Box<dyn Error>> {
+    /// `tip` was asked about already.
+    fn newest_approved(
+        &self,
+        store: &Store,
+        tip: &str,
+    ) -> Result<Option<Snapshot>, Box<dyn Error>> {
         let cache = store.cache_dir("sources");
         let deadline = std::time::Instant::now() + APPROVED_SOURCE_TIME;
         for revision in self
             .source
             .recent_revisions(APPROVED_SOURCE_COMMITS, cache.as_deref())?
+            .into_iter()
+            .filter(|revision| revision.commit_sha != tip)
         {
             if std::time::Instant::now() >= deadline {
                 return Err("asking which commit is approved took too long".into());
             }
             if self.source.permits_registered_runner(&revision)? {
-                // The history is retained, so this reads no objects from the remote.
-                let snapshot = store.checkout_source(&self.source, &revision, true)?;
-                return Ok(Some(snapshot));
+                return self
+                    .source
+                    .checkout_recent(&revision, cache.as_deref())
+                    .map(Some);
             }
         }
         Ok(None)
+    }
+
+    /// The place of this project's newest build in the queue, to see whether one was added.
+    fn newest_build(&self, store: &Store) -> Result<Option<i64>, Box<dyn Error>> {
+        Ok(store.conn.query_row(
+            "SELECT MAX(rowid) FROM managed_builds WHERE tenant_id=?1 AND project_id=?2",
+            rusqlite::params![self.source.tenant_id, self.source.project_id],
+            |row| row.get(0),
+        )?)
     }
 
     /// The configured inputs. A name the recipe declares is left out: the
@@ -239,6 +256,7 @@ impl Project {
         } else {
             None
         };
+        let newest_build = self.newest_build(store)?;
         let mut snapshot = self
             .source
             .observe_retained(store.cache_dir("sources").as_deref())?;
@@ -247,7 +265,7 @@ impl Project {
             && !self.source.permits_registered_runner(&snapshot.revision)?
         {
             let tip = snapshot.revision.commit_sha.clone();
-            let Some(approved) = self.newest_approved(store)? else {
+            let Some(approved) = self.newest_approved(store, &tip)? else {
                 let reason = format!(
                     "None of the newest {APPROVED_SOURCE_COMMITS} commits on `{}` is approved for a registered machine. Merge one through the Hamster project that lends the machine.",
                     self.source.branch
@@ -354,6 +372,11 @@ impl Project {
         {
             return Ok(None);
         }
+        // The search above takes time. A build that another pass queued meanwhile is
+        // of a newer commit, and one queued after it would replace it for good.
+        if passed_over.is_some() && self.newest_build(store)? != newest_build {
+            return Ok(None);
+        }
         if let Some(fingerprint) = &fingerprint {
             use rusqlite::OptionalExtension;
             // Reuse only the project's newest build. Inputs reverted to an earlier
@@ -393,9 +416,9 @@ impl Project {
         if let Some(observation) = &observation {
             store.select_deployment_build(self, observation, &build.id)?;
         }
+        let queued = self.newest_build(store)? != newest_build;
         transaction.commit()?;
-        if let Some(tip) = passed_over {
-            // Once for each new build: a repeated pass finds this build again above.
+        if let Some(tip) = passed_over.filter(|_| queued) {
             eprintln!(
                 "managed build {} of {}/{} uses commit {}: it is the newest one on `{}` that is approved for a registered machine, and the tip {tip} is not",
                 build.id,

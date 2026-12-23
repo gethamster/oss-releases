@@ -479,6 +479,20 @@ impl Source {
             .collect()
     }
 
+    /// Check out one of [`Source::recent_revisions`] from the retained history.
+    pub(crate) fn checkout_recent(
+        &self,
+        revision: &MergedRevision,
+        cache: Option<&Path>,
+    ) -> Result<Snapshot, Box<dyn Error>> {
+        let (retained, _temporary) = self.history(cache)?;
+        let snapshot = retained.materialize(self, Some(&revision.commit_sha), false)?;
+        if &snapshot.revision != revision {
+            return Err("source objects differ from the listed revision".into());
+        }
+        Ok(snapshot)
+    }
+
     /// The branch's complete history, with the folder it lives in when it is not retained.
     fn history(
         &self,

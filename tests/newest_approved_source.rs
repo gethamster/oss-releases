@@ -57,6 +57,11 @@ async fn an_unapproved_tip_yields_to_the_newest_approved_commit() {
         r#"{"schema_version":1,"module":".","build":"build","checks":{},"source_paths":["input"]}"#,
     )
     .unwrap();
+    std::fs::write(
+        source.join("whole.json"),
+        r#"{"schema_version":1,"module":".","build":"build","checks":{}}"#,
+    )
+    .unwrap();
     let first = commit(&source, "first");
     let second = commit(&source, "second");
     // A commit a merge brought in is never taken, even if it were approved.
@@ -72,11 +77,23 @@ async fn an_unapproved_tip_yields_to_the_newest_approved_commit() {
     // The commits Studio approves; None stands for an answer that fails.
     let approved: Arc<Mutex<Option<Vec<String>>>> = Arc::new(Mutex::new(Some(Vec::new())));
     let answers = approved.clone();
+    // Holds the answer about one commit until the test lets it go.
+    type Slow = Option<(String, Arc<tokio::sync::Notify>, Arc<tokio::sync::Notify>)>;
+    let slow: Arc<Mutex<Slow>> = Arc::new(Mutex::new(None));
+    let held_answer = slow.clone();
     let broker = Router::new().route(
         "/t/{project}/source-approval",
         post(move |Json(body): Json<Value>| async move {
             assert_eq!(body["registered_runner"], true);
             let commit = body["commit_sha"].as_str().unwrap().to_owned();
+            let wait = held_answer
+                .lock()
+                .unwrap()
+                .take_if(|(name, ..)| *name == commit);
+            if let Some((_, reached, gate)) = wait {
+                reached.notify_one();
+                gate.notified().await;
+            }
             match answers.lock().unwrap().as_ref() {
                 Some(list) => (
                     StatusCode::OK,
@@ -90,7 +107,7 @@ async fn an_unapproved_tip_yields_to_the_newest_approved_commit() {
     let broker_url = format!("http://{}", listener.local_addr().unwrap());
     tokio::spawn(async move { axum::serve(listener, broker).await.unwrap() });
 
-    let scopes: Vec<_> = ["follows", "plain"]
+    let scopes: Vec<_> = ["follows", "plain", "whole"]
         .map(|project| json!({"tenant_id":"t","project_id":project}))
         .into();
     std::fs::write(
@@ -135,13 +152,31 @@ async fn an_unapproved_tip_yields_to_the_newest_approved_commit() {
         assert!(tokio::time::Instant::now() < deadline);
         tokio::time::sleep(Duration::from_millis(20)).await;
     }
-    for (project, follow) in [("follows", true), ("plain", false)] {
-        let mut settings = json!({"mode":"build_only","revision":1,"recipe":"release.json",
+    for (project, follow) in [("follows", true), ("plain", false), ("whole", true)] {
+        // "whole" has a recipe without source_paths.
+        let recipe = if project == "whole" {
+            "whole.json"
+        } else {
+            "release.json"
+        };
+        let mut settings = json!({"mode":"build_only","revision":1,"recipe":recipe,
             "platform":"darwin/arm64","required_checks":[],
             "source":{"provider":"our_git","tenant_id":"t","project_id":project,"repository_id":"repo",
                 "remote":source.to_str().unwrap(),"branch":"main"}});
         if follow {
             settings["follow_approved_source"] = json!(true);
+            for (field, value) in [("platform", "linux/amd64"), ("mode", "publish")] {
+                let mut wrong = settings.clone();
+                wrong[field] = json!(value);
+                let refused = client
+                    .put(url(project, "configuration"))
+                    .bearer_auth(&auth)
+                    .json(&wrong)
+                    .send()
+                    .await
+                    .unwrap();
+                assert!(!refused.status().is_success(), "{field}");
+            }
         }
         let configured = client
             .put(url(project, "configuration"))
@@ -195,6 +230,18 @@ async fn an_unapproved_tip_yields_to_the_newest_approved_commit() {
     assert_eq!(taken.len(), 1, "{lines}");
     assert!(taken[0].contains(&second) && taken[0].contains(&tip));
 
+    // Also without source_paths, where a repeated pass finds the build another way.
+    for _ in 0..3 {
+        let (_, build) = reconcile("whole").await;
+        assert_eq!(build["source"]["commit_sha"], second);
+    }
+    let lines = std::fs::read_to_string(&log).unwrap();
+    let count = lines
+        .lines()
+        .filter(|line| line.contains("t/whole uses commit"))
+        .count();
+    assert_eq!(count, 1, "{lines}");
+
     // Another project keeps following the tip.
     let (_, plain) = reconcile("plain").await;
     assert_eq!(plain["source"]["commit_sha"], tip);
@@ -203,5 +250,35 @@ async fn an_unapproved_tip_yields_to_the_newest_approved_commit() {
     approved.lock().unwrap().as_mut().unwrap().push(tip.clone());
     let (_, newest) = reconcile("follows").await;
     assert_eq!(newest["source"]["commit_sha"], tip);
+
+    // A newer commit is approved and queued while a slow pass still looks for an
+    // approved one: the slow pass must not queue an older commit behind it.
+    let older = commit(&source, "older approved");
+    let unapproved = commit(&source, "unapproved tip");
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let reached = Arc::new(tokio::sync::Notify::new());
+    approved
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .push(older.clone());
+    *slow.lock().unwrap() = Some((older.clone(), reached.clone(), gate.clone()));
+    let pass = tokio::spawn(reconcile("whole"));
+    reached.notified().await;
+    let latest = commit(&source, "latest approved");
+    approved
+        .lock()
+        .unwrap()
+        .as_mut()
+        .unwrap()
+        .push(latest.clone());
+    let (_, fast) = reconcile("whole").await;
+    assert_eq!(fast["source"]["commit_sha"], latest, "tip was {unapproved}");
+    gate.notify_one();
+    assert_eq!(pass.await.unwrap(), (StatusCode::OK, Value::Null));
+    let (_, after) = reconcile("whole").await;
+    assert_eq!(after["id"], fast["id"]);
+    assert_eq!(after["state"], "queued");
     drop(server);
 }

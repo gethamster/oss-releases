@@ -488,6 +488,8 @@ A project with `follow_approved_source` builds the newest approved commit when
 the tip of its branch is not approved for a registered Mac. It asks about the
 newest 20 commits, counting a merge as one, and logs the commit it took and why.
 When none is approved, `GET .../hold` gives the reason and no build is queued.
+Only a `build_only` project for a Mac with an Our Git source may set it. It does
+not look for approved versions of the build's source inputs.
 Without this setting, a build of an unapproved tip stays queued until a new
 approved commit replaces it.
 Preparations, imports without accepted submissions, outside pull requests,
