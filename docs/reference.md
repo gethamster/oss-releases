@@ -484,6 +484,9 @@ commit and tree of each input. Only accepted Our Git submissions qualify.
 It asks for every Our Git source, also one read with `credential_env`, so
 enable the `source-approval` route for each of these projects. Without an
 answer the claim is refused.
+A retained `artifact_inputs` build needs the same approval: its source, its
+source inputs, and every build it used in turn. At most 16 builds may stand
+behind one job, and Studio has 60 seconds for all answers.
 A project with `follow_approved_source` builds the newest approved commit when
 the tip of its branch is not approved for a registered Mac. It asks about the
 newest 20 commits, counting a merge as one, and logs the commit it took and why.
