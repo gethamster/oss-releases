@@ -7,6 +7,7 @@ use dagger_sdk::{
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 use std::{
+    cell::Cell,
     collections::BTreeMap,
     error::Error,
     fmt, fs,
@@ -22,12 +23,33 @@ const HEALTH_TIMEOUT: Duration = Duration::from_secs(10);
 const GIT_IMAGE: &str =
     "alpine/git@sha256:062a01ad7a0eb17cff382bc5e26086b4d710e56dfdfdf001109a49b6d9bd378c";
 
-#[derive(Debug)]
-pub struct SessionUnavailable;
+/// How a session ended without a result of the build. The build's log is dropped when the
+/// operation runs again, so this is all that stays of it. The words are fixed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SessionUnavailable {
+    NotConnected,
+    /// The engine did not answer for this long.
+    Silent(Duration),
+    /// The connection broke this long after the engine last answered.
+    Broken(Duration),
+    /// Releases did not take the finished artifacts.
+    TransferUnavailable,
+}
 
 impl fmt::Display for SessionUnavailable {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("Dagger session unavailable; retry the same managed operation")
+        formatter.write_str("Dagger session unavailable (")?;
+        match self {
+            Self::NotConnected => formatter.write_str("it did not connect")?,
+            Self::Silent(time) => write!(formatter, "no answer for {} s", time.as_secs())?,
+            Self::Broken(time) => write!(
+                formatter,
+                "connection broke {} s after the last answer",
+                time.as_secs()
+            )?,
+            Self::TransferUnavailable => formatter.write_str("artifact transfer unavailable")?,
+        }
+        formatter.write_str("); retry the same managed operation")
     }
 }
 
@@ -88,8 +110,8 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         CliSession::new().connect(&config, &request.cli),
     )
     .await
-    .map_err(|_| SessionUnavailable)?
-    .map_err(|_| SessionUnavailable)?;
+    .map_err(|_| SessionUnavailable::NotConnected)?
+    .map_err(|_| SessionUnavailable::NotConnected)?;
     let process = Arc::new(process);
     let client = Query {
         proc: Some(process.clone()),
@@ -108,14 +130,15 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
         selection: Selection::default(),
         graphql_client: Arc::new(DefaultGraphQLClient::new(&connection, &health_config)),
     };
+    let answered = Cell::new(Instant::now());
     let result = tokio::select! {
         biased;
         result = invoke(&client, request) => result,
-        result = watch_session(&health, HEALTH_INTERVAL, HEALTH_TIMEOUT) => result,
+        result = watch_session(&health, HEALTH_INTERVAL, HEALTH_TIMEOUT, &answered) => result,
     };
     let result = result.map_err(|error| {
         if transport_error(error.as_ref()) {
-            Box::new(SessionUnavailable) as Box<dyn Error>
+            Box::new(SessionUnavailable::Broken(answered.get().elapsed())) as Box<dyn Error>
         } else {
             error
         }
@@ -150,22 +173,35 @@ async fn watch_session(
     client: &Query,
     interval: Duration,
     timeout: Duration,
+    answered: &Cell<Instant>,
 ) -> Result<(), Box<dyn Error>> {
     // A saturated transfer can delay one health request. Confirm the failure
     // before cancelling an invocation that is still making progress.
     let mut failed = false;
     loop {
         tokio::time::sleep(interval).await;
-        match tokio::time::timeout(timeout, client.version()).await {
-            Ok(Ok(_)) => failed = false,
-            _ if failed => {
-                eprintln!("Dagger health query failed again; retrying the managed operation");
-                return Err(SessionUnavailable.into());
+        let answer = tokio::time::timeout(timeout, client.version()).await;
+        let since = answered.get().elapsed();
+        if matches!(answer, Ok(Ok(_))) {
+            if failed {
+                // Kept in the build's log: how long an engine can be silent and still go on.
+                eprintln!(
+                    "Dagger session answered again after {} s without an answer",
+                    since.as_secs()
+                );
             }
-            _ => {
-                eprintln!("Dagger health query failed; checking the session again");
-                failed = true;
+            failed = false;
+            answered.set(Instant::now());
+        } else if failed {
+            eprintln!("Dagger health query failed again; retrying the managed operation");
+            return Err(match answer {
+                Err(_) => SessionUnavailable::Silent(since),
+                Ok(_) => SessionUnavailable::Broken(since),
             }
+            .into());
+        } else {
+            eprintln!("Dagger health query failed; checking the session again");
+            failed = true;
         }
     }
 }
@@ -441,7 +477,7 @@ print(json.dumps(artifacts))
         .with_exec(vec!["python3", "-c", SCRIPT]).stdout().await
         .map_err(|error| -> Box<dyn Error> {
             if transfer_unavailable(&error) {
-                Box::new(SessionUnavailable)
+                Box::new(SessionUnavailable::TransferUnavailable)
             } else {
                 Box::new(error)
             }
@@ -670,12 +706,74 @@ mod tests {
         let (client, server) = client(router).await;
         let result = tokio::time::timeout(
             Duration::from_secs(1),
-            watch_session(&client, Duration::from_millis(5), Duration::from_millis(20)),
+            watch_session(
+                &client,
+                Duration::from_millis(5),
+                Duration::from_millis(20),
+                &Cell::new(Instant::now()),
+            ),
         )
         .await
         .unwrap();
-        assert!(result.unwrap_err().is::<SessionUnavailable>());
+        let ended = *result
+            .unwrap_err()
+            .downcast::<SessionUnavailable>()
+            .unwrap();
+        assert!(
+            matches!(ended, SessionUnavailable::Silent(time) if time >= Duration::from_millis(40))
+        );
         server.abort();
+    }
+
+    #[tokio::test]
+    async fn a_refused_health_query_is_a_broken_connection_and_not_a_silence() {
+        let router = axum::Router::new().route(
+            "/query",
+            axum::routing::post(|| async { axum::http::StatusCode::SERVICE_UNAVAILABLE }),
+        );
+        let (client, server) = client(router).await;
+        let answered = Cell::new(Instant::now());
+        let ended = tokio::time::timeout(
+            Duration::from_secs(5),
+            watch_session(
+                &client,
+                Duration::from_millis(5),
+                Duration::from_secs(2),
+                &answered,
+            ),
+        )
+        .await
+        .unwrap()
+        .unwrap_err();
+        assert!(matches!(
+            *ended.downcast::<SessionUnavailable>().unwrap(),
+            SessionUnavailable::Broken(_)
+        ));
+        server.abort();
+    }
+
+    #[test]
+    fn a_lost_session_says_how_it_ended() {
+        for (ended, words) in [
+            (SessionUnavailable::NotConnected, "it did not connect"),
+            (
+                SessionUnavailable::Silent(Duration::from_millis(50_900)),
+                "no answer for 50 s",
+            ),
+            (
+                SessionUnavailable::Broken(Duration::from_secs(4)),
+                "connection broke 4 s after the last answer",
+            ),
+            (
+                SessionUnavailable::TransferUnavailable,
+                "artifact transfer unavailable",
+            ),
+        ] {
+            assert_eq!(
+                ended.to_string(),
+                format!("Dagger session unavailable ({words}); retry the same managed operation")
+            );
+        }
     }
 
     #[tokio::test]
@@ -690,7 +788,12 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(250),
-                watch_session(&client, Duration::from_millis(5), Duration::from_secs(2)),
+                watch_session(
+                    &client,
+                    Duration::from_millis(5),
+                    Duration::from_secs(2),
+                    &Cell::new(Instant::now()),
+                ),
             )
             .await
             .is_err()
@@ -720,7 +823,12 @@ mod tests {
         assert!(
             tokio::time::timeout(
                 Duration::from_millis(250),
-                watch_session(&client, Duration::from_millis(5), Duration::from_secs(2)),
+                watch_session(
+                    &client,
+                    Duration::from_millis(5),
+                    Duration::from_secs(2),
+                    &Cell::new(Instant::now()),
+                ),
             )
             .await
             .is_err()
