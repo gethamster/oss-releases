@@ -122,9 +122,7 @@ pub async fn run() -> Result<(), Box<dyn Error>> {
     let function = request.function.clone();
     // The CLI can keep its local HTTP request open after losing its engine.
     // A separate bounded query detects that loss while an invocation is waiting.
-    let health_config = Config::builder()
-        .execute_timeout_ms(HEALTH_TIMEOUT.as_millis() as u64)
-        .build();
+    let health_config = health_config(HEALTH_TIMEOUT);
     let health = Query {
         proc: Some(process.clone()),
         selection: Selection::default(),
@@ -167,6 +165,14 @@ fn transport_error(error: &(dyn Error + 'static)) -> bool {
         // The SDK also calls an undecodable GraphQL response an HTTP error.
         // Retrying it as a lost connection can repeat a failed function forever.
         if !message.starts_with("Failed to parse response:"))
+}
+
+/// The query's own limit is longer than the TIMEOUT of the watch: otherwise it ends first, and
+/// a silent engine looks like a broken connection.
+fn health_config(timeout: Duration) -> Config {
+    Config::builder()
+        .execute_timeout_ms(timeout.as_millis() as u64 * 2)
+        .build()
 }
 
 async fn watch_session(
@@ -656,6 +662,13 @@ mod tests {
     }
 
     async fn client(router: axum::Router) -> (Query, tokio::task::JoinHandle<()>) {
+        client_with(router, &Config::builder().build()).await
+    }
+
+    async fn client_with(
+        router: axum::Router,
+        config: &Config,
+    ) -> (Query, tokio::task::JoinHandle<()>) {
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
         let connection = ConnectParams {
             port: u64::from(listener.local_addr().unwrap().port()),
@@ -667,10 +680,7 @@ mod tests {
         let client = Query {
             proc: None,
             selection: Selection::default(),
-            graphql_client: Arc::new(DefaultGraphQLClient::new(
-                &connection,
-                &Config::builder().build(),
-            )),
+            graphql_client: Arc::new(DefaultGraphQLClient::new(&connection, config)),
         };
         (client, server)
     }
@@ -703,13 +713,14 @@ mod tests {
                 std::future::pending::<axum::Json<serde_json::Value>>().await
             }),
         );
-        let (client, server) = client(router).await;
+        let silence = Duration::from_millis(100);
+        let (client, server) = client_with(router, &health_config(silence)).await;
         let result = tokio::time::timeout(
-            Duration::from_secs(1),
+            Duration::from_secs(5),
             watch_session(
                 &client,
                 Duration::from_millis(5),
-                Duration::from_millis(20),
+                silence,
                 &Cell::new(Instant::now()),
             ),
         )
@@ -719,9 +730,7 @@ mod tests {
             .unwrap_err()
             .downcast::<SessionUnavailable>()
             .unwrap();
-        assert!(
-            matches!(ended, SessionUnavailable::Silent(time) if time >= Duration::from_millis(40))
-        );
+        assert!(matches!(ended, SessionUnavailable::Silent(time) if time >= silence * 2));
         server.abort();
     }
 
