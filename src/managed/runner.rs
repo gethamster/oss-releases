@@ -93,6 +93,30 @@ fn run_session(
     }
 }
 
+/// The session's own last line in LOG, which says how it ended. A step's output is in the same
+/// log, so only the few fixed words of that line are passed on.
+fn session_ended(log: &mut fs::File) -> Result<String, Box<dyn Error>> {
+    const UNAVAILABLE: &str = "Dagger session unavailable";
+    const RETRY: &str = "; retry the same managed operation";
+    let size = log.metadata()?.len();
+    log.seek(SeekFrom::Start(size.saturating_sub(4096)))?;
+    let mut bytes = Vec::new();
+    log.read_to_end(&mut bytes)?;
+    let text = String::from_utf8_lossy(&bytes);
+    let words = text
+        .lines()
+        .rev()
+        .find_map(|line| line.strip_prefix(UNAVAILABLE)?.strip_suffix(RETRY))
+        .filter(|words| {
+            words.len() <= 80
+                && words
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b" ()".contains(&b))
+        })
+        .unwrap_or_default();
+    Ok(format!("{UNAVAILABLE}{words}{RETRY}"))
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Execution {
@@ -682,7 +706,7 @@ impl DaggerRunner {
             deadline,
         )?;
         if !native && status.code() == Some(75) {
-            return Err("Dagger session unavailable; retry the same managed operation".into());
+            return Err(session_ended(&mut log)?.into());
         }
         if log.metadata()?.len() > 4 * 1024 * 1024 {
             return Err("Dagger log exceeds its allowance".into());
@@ -821,6 +845,26 @@ mod tests {
         ] {
             assert!(!valid_engine(engine), "{engine}");
         }
+    }
+
+    #[test]
+    fn the_worker_passes_on_only_the_fixed_words_of_how_a_session_ended() {
+        let ended = |text: &str| {
+            let mut log = tempfile::tempfile().unwrap();
+            log.write_all(text.as_bytes()).unwrap();
+            session_ended(&mut log).unwrap()
+        };
+        let plain = "Dagger session unavailable; retry the same managed operation";
+        let silent =
+            "Dagger session unavailable (no answer for 50 s); retry the same managed operation";
+        let long = "x".repeat(9000);
+        assert_eq!(ended(&format!("{long}\n{silent}\n")), silent);
+        assert_eq!(ended(plain), plain);
+        assert_eq!(ended("a step's output\n"), plain);
+        assert_eq!(
+            ended("Dagger session unavailable (key=abc/+); retry the same managed operation\n"),
+            plain
+        );
     }
 
     #[cfg(unix)]

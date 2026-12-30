@@ -132,12 +132,12 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     }
     if matches!(cli.command, Command::DaggerSession) {
         let result = dagger_sdk_worker::run().await;
-        if result
+        if let Some(ended) = result
             .as_ref()
             .err()
-            .is_some_and(|error| error.is::<dagger_sdk_worker::SessionUnavailable>())
+            .and_then(|error| error.downcast_ref::<dagger_sdk_worker::SessionUnavailable>())
         {
-            eprintln!("{}", dagger_sdk_worker::SessionUnavailable);
+            eprintln!("{ended}");
             std::process::exit(75);
         }
         return result;
